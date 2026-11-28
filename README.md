@@ -149,7 +149,7 @@ and `gh auth login`; the release key from the one-time setup below. The frontend
 1. Set the same version `X.Y.Z` in the workspace `Cargo.toml` and the frontend's `package.json`,
    and rename `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) and in
    `../cloudillo/CHANGELOG.md` to `## [X.Y.Z] - YYYY-MM-DD`, keeping their **Security** sections.
-   The frontend section is drafted from the release post in `../cloudillo/claude-docs/POSTS.txt`,
+   The frontend section is drafted from the release post,
    keeping only what the web client implements. `release.sh` publishes a GitHub release in both
    repositories from these sections.
 2. Push the same annotated tag to both repositories, the frontend first (the image build clones

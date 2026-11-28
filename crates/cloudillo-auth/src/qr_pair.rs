@@ -135,8 +135,7 @@ pub struct PairStatusQuery {
 	timeout: Option<u64>,
 }
 
-/// Flattened on purpose, per the pairing contract (`claude-docs/desktop-sync-design.md`):
-/// the result fields sit beside `status`, unlike QR login's nested `login`.
+/// Flattened on purpose: the result fields sit beside `status`, unlike QR login's nested `login`.
 #[derive(Serialize)]
 pub struct PairStatusResponse {
 	status: &'static str,

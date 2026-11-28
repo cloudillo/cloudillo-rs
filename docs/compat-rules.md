@@ -1,7 +1,6 @@
 # Cross-version compatibility rules (effective from 1.0)
 
-Background and rationale: `claude-docs/version-compat/prd.md` (r3). Unknown actions:
-`claude-docs/version-compat/unknown-actions-decision.md` (dropped with 422).
+Unknown actions are dropped with 422.
 
 **Window.** All supported releases (latest patch of: N, N-1, current LTS, previous LTS during its
 6-month overlap) must interoperate. Worst-case gap is about 2.5 years. Every rule below is

@@ -13,8 +13,8 @@
 //! - `FORMATS.md` — this layout, for the person opening the archive
 //!
 //! State lives next to the ZIP in a status sidecar, both under fixed names (see
-//! [`zip_path`]). One export per tenant at a time; the ZIP is deleted on its first download,
-//! and is unavailable 24 h after it was requested.
+//! [`zip_path`]). One export per tenant at a time; the ZIP can be downloaded repeatedly until it
+//! expires 24 h after it was requested, when it is removed.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Write};
