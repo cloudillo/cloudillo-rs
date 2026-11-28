@@ -127,7 +127,7 @@ async fn find_as(
 	fts_cl: bool,
 ) -> Vec<SearchRow> {
 	let o = SearchOptions {
-		visible_levels: Some(vec!['P', 'V', '2', 'F']),
+		visible_levels: Some(vec!['P', 'V', 'F']),
 		viewer_id_tag: Some(viewer.into()),
 		..opts(q, fts_cl)
 	};
@@ -472,7 +472,7 @@ one_mode! {
 		// `abac::check_visibility` draw — a disagreement here either leaks snippets
 		// `GET /api/files` hides, or hides rows it shows.
 		let connected =
-			SearchOptions { visible_levels: Some(vec!['P', 'V', '2', 'F', 'C']), ..opts("secret", fts_cl) };
+			SearchOptions { visible_levels: Some(vec!['P', 'V', 'F', 'C']), ..opts("secret", fts_cl) };
 		let hits = adapter.search(tn_id, &connected).await.expect("search");
 		let mut ids: Vec<&str> = hits.iter().map(|h| h.obj_id.as_ref()).collect();
 		ids.sort_unstable();
@@ -1255,7 +1255,7 @@ one_mode! {
 		);
 
 		let o = SearchOptions {
-			visible_levels: Some(vec!['P', 'V', '2', 'F']),
+			visible_levels: Some(vec!['P', 'V', 'F']),
 			viewer_id_tag: Some("bob.example".into()),
 			viewer_relation: ProfileRelation { follower: true, ..Default::default() },
 			..opts("kovetoknek", fts_cl)
@@ -1535,7 +1535,7 @@ one_mode! {
 		// alice searching this tenant is still just a follower-level caller.
 		assert!(find_as(&adapter, tn_id, "kozos", "alice", fts_cl).await.is_empty());
 		let o = SearchOptions {
-			visible_levels: Some(vec!['P', 'V', '2', 'F', 'C']),
+			visible_levels: Some(vec!['P', 'V', 'F', 'C']),
 			viewer_id_tag: Some("alice".into()),
 			..opts("kozos", fts_cl)
 		};
@@ -1892,7 +1892,7 @@ one_mode! {
 		.await;
 
 		let viewer = SearchOptions {
-			visible_levels: Some(vec!['P', 'V', '2', 'F']),
+			visible_levels: Some(vec!['P', 'V', 'F']),
 			viewer_id_tag: Some("bob".into()),
 			..opts("titkos", fts_cl)
 		};
@@ -3606,7 +3606,7 @@ one_mode! {
 			.expect("index");
 
 		let member = SearchOptions {
-			visible_levels: Some(vec!['P', 'V', '2', 'F', 'C']),
+			visible_levels: Some(vec!['P', 'V', 'F', 'C']),
 			role_grant: true,
 			..opts("hajnal", fts_cl)
 		};

@@ -136,7 +136,7 @@ async fn search_ids(adapter: &MetaAdapterSqlite, enterable: Option<Vec<Box<str>>
 	let opts = SearchOptions {
 		q: "report".into(),
 		limit: 20,
-		visible_levels: follower.then(|| vec!['P', 'V', '2', 'F']),
+		visible_levels: follower.then(|| vec!['P', 'V', 'F']),
 		viewer_id_tag: follower.then(|| "bob".into()),
 		enterable_channels: enterable,
 		..Default::default()

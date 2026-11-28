@@ -461,8 +461,8 @@ pub async fn patch_reader_state(
 	if !cloudillo_core::abac::is_tenant_account(&auth, &id_tag) {
 		return Err(Error::PermissionDenied);
 	}
-	// Decoded here so a bad body (`readAt: null`) names the reader-state patch in its 400.
-	// Unknown fields are ignored.
+	// Decoded here so a bad body (`readAt: null`, a non-RFC3339 time) names the reader-state
+	// patch in its 400. Unknown fields are ignored.
 	let patch: meta_adapter::PatchReaderState = serde_json::from_value(body)
 		.map_err(|e| Error::ValidationError(format!("invalid reader-state patch: {e}")))?;
 	let (kind, ref_) = if kind == "A" || kind.starts_with("A:") {
@@ -599,6 +599,11 @@ pub struct CreateActionRequest {
 	pub visibility: Option<char>,
 	#[serde(default, with = "cloudillo_types::api_enums::flags::opt")]
 	pub flags: Option<Box<str>>,
+	/// Free-form extension object; stored as `CreateAction.x`. A body key `x` is ignored.
+	pub extra: Option<serde_json::Value>,
+	/// RFC3339 only (`CreateAction`'s own `Timestamp` also takes integers).
+	pub expires_at: Option<types::ApiTime>,
+	pub publish_at: Option<types::ApiTime>,
 	#[serde(flatten)]
 	pub action: CreateAction,
 }
@@ -611,7 +616,14 @@ pub async fn post_action(
 	Auth(auth): Auth,
 	JsonBody(req): JsonBody<CreateActionRequest>,
 ) -> ClResult<axum::response::Response> {
-	let mut action = CreateAction { visibility: req.visibility, flags: req.flags, ..req.action };
+	let mut action = CreateAction {
+		visibility: req.visibility,
+		flags: req.flags,
+		x: req.extra,
+		expires_at: req.expires_at.map(Into::into),
+		publish_at: req.publish_at.map(Into::into),
+		..req.action
+	};
 	// Defense-in-depth: apkg:publish scoped keys can only create APKG actions
 	if let Some(ref scope) = auth.scope
 		&& scope.as_ref() == "apkg:publish"
@@ -2161,6 +2173,48 @@ mod verify_tests {
 			matches!(p.publish_at, Patch::Value(t) if t.to_iso_string() == "2026-11-09T12:00:00Z")
 		);
 		assert!(serde_json::from_str::<PatchActionRequest>(r#"{"publishAt":1700000000}"#).is_err());
+		Ok(())
+	}
+
+	#[test]
+	fn create_and_reader_state_times_are_rfc3339_only() -> Result<(), serde_json::Error> {
+		let base = r#""type":"POST","content":"hi""#;
+		let req: CreateActionRequest = serde_json::from_str(&format!(
+			r#"{{{base},"expiresAt":"2026-11-09T12:00:00Z","publishAt":"2026-11-10T12:00:00Z"}}"#
+		))?;
+		let action = CreateAction {
+			expires_at: req.expires_at.map(Into::into),
+			publish_at: req.publish_at.map(Into::into),
+			..req.action
+		};
+		assert_eq!(
+			action.expires_at.map(|t| t.to_iso_string()).as_deref(),
+			Some("2026-11-09T12:00:00Z")
+		);
+		assert_eq!(
+			action.publish_at.map(|t| t.to_iso_string()).as_deref(),
+			Some("2026-11-10T12:00:00Z")
+		);
+		for key in ["expiresAt", "publishAt"] {
+			let body = format!(r#"{{{base},"{key}":1700000000}}"#);
+			assert!(serde_json::from_str::<CreateActionRequest>(&body).is_err(), "{key}");
+		}
+
+		let t: meta_adapter::PatchReaderState =
+			serde_json::from_str(r#"{"readAt":"2026-11-09T12:00:00Z"}"#)?;
+		assert!(t.read_at.is_some() && matches!(t.notify_until, Patch::Undefined));
+		let t: meta_adapter::PatchReaderState = serde_json::from_str(r#"{"notifyUntil":null}"#)?;
+		assert!(t.read_at.is_none() && matches!(t.notify_until, Patch::Null));
+		for body in [
+			r#"{"readAt":null}"#,
+			r#"{"readAt":1700000000}"#,
+			r#"{"notifyUntil":1700000000}"#,
+		] {
+			assert!(
+				serde_json::from_str::<meta_adapter::PatchReaderState>(body).is_err(),
+				"{body}"
+			);
+		}
 		Ok(())
 	}
 

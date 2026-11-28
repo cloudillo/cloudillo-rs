@@ -217,7 +217,7 @@ async fn load_action_attrs(
 
 	// The reader's relation to *this tenant*: `follower` is "they follow us", which is what the
 	// visibility rules mean. Same value and same guard as `cloudillo_file::perm::load_file_attrs`
-	// — only the SecondDegree/Follower/Connected rungs consult it. `filter::
+	// — only the Follower/Connected rungs consult it. `filter::
 	// filter_actions_by_visibility` reads the same pair, so the single-item and list views of one
 	// action can never disagree.
 	let rel = if abac::visibility_needs_relation(VisibilityLevel::from_char(action_view.visibility))

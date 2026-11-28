@@ -36,6 +36,16 @@ pub enum FileAccessError {
 	InternalError(String),
 }
 
+impl From<FileAccessError> for Error {
+	fn from(e: FileAccessError) -> Self {
+		match e {
+			FileAccessError::NotFound => Error::NotFound,
+			FileAccessError::AccessDenied => Error::PermissionDenied,
+			FileAccessError::InternalError(m) => Error::Internal(m),
+		}
+	}
+}
+
 /// The drive scope (`file:__root__|~name|*:{R|W}`) `scope` carries, with its level cap.
 /// `None` for no scope and for every other scope.
 pub fn drive_scope(scope: Option<&str>) -> Option<(DriveTarget, AccessLevel)> {
@@ -1158,7 +1168,7 @@ async fn visibility_level(
 ) -> AccessLevel {
 	let ctx = &ctx.visibility_subject();
 	let is_real_auth = !ctx.user_id_tag.is_empty() && ctx.user_id_tag != "guest";
-	// Only 'F'/'C'/'2' need the profile row; 'V' is settled by authentication alone.
+	// Only 'F'/'C' need the profile row; 'V' is settled by authentication alone.
 	let rel = if is_real_auth
 		&& abac::visibility_needs_relation(abac::VisibilityLevel::from_char(file.visibility))
 	{

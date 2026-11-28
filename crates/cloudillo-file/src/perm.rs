@@ -241,7 +241,7 @@ async fn load_file_attrs(
 
 	// The subject's relationship **to the tenant**: `follower` is "they follow us", which is
 	// what the visibility rules mean. (`following` is the opposite direction.) Only the
-	// SecondDegree/Follower/Connected rungs consult it, and ABAC's read branch returns on
+	// Follower/Connected rungs consult it, and ABAC's read branch returns on
 	// `can_read()` first — same guard `apkg.rs` and `check_file_access` apply.
 	let rel = if !access_level.can_read() && abac::visibility_needs_relation(vis_level) {
 		abac::subject_relation_to_tenant(app, tn_id, subject_id_tag).await?

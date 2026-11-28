@@ -8,7 +8,7 @@
 //! the local TLS cert is healthy.
 
 use axum::{Json, extract::State, http::StatusCode};
-use cloudillo_types::types::ApiResponse;
+use cloudillo_types::types::{ApiResponse, ApiTime};
 use serde::Serialize;
 use serde_with::skip_serializing_none;
 
@@ -19,12 +19,14 @@ use crate::prelude::*;
 #[serde(rename_all = "camelCase")]
 pub struct CertStatusResponse {
 	pub domain: String,
-	pub expires_at: String,
+	pub expires_at: ApiTime,
 	pub days_until_expiry: i64,
-	pub last_renewal_attempt_at: Option<String>,
+	pub last_renewal_attempt_at: Option<ApiTime>,
 	pub last_renewal_error: Option<String>,
 	pub failure_count: u32,
-	pub notified_at: Option<String>,
+	pub notified_at: Option<ApiTime>,
+	/// Tenant status word (`active` / `suspended` / `purging`; `api_enums::tenant_status`).
+	#[serde(with = "cloudillo_types::api_enums::tenant_status::opt_text")]
 	pub tenant_status: Option<String>,
 }
 
@@ -49,12 +51,12 @@ pub async fn get_cert_status(
 
 	let response = CertStatusResponse {
 		domain: cert.domain.to_string(),
-		expires_at: cert.expires_at.to_iso_string(),
+		expires_at: cert.expires_at.into(),
 		days_until_expiry,
-		last_renewal_attempt_at: cert.last_renewal_attempt_at.map(|t| t.to_iso_string()),
+		last_renewal_attempt_at: cert.last_renewal_attempt_at.map(Into::into),
 		last_renewal_error: cert.last_renewal_error.map(|s| s.to_string()),
 		failure_count: cert.failure_count,
-		notified_at: cert.notified_at.map(|t| t.to_iso_string()),
+		notified_at: cert.notified_at.map(Into::into),
 		tenant_status,
 	};
 

@@ -117,7 +117,8 @@ pub struct PatchFileRequest {
 /// the requested drive (default: the current one). `None` when the patch is not a placement move.
 async fn move_target(
 	app: &App,
-	tn_id: TnId,
+	auth: &cloudillo_types::auth_adapter::AuthCtx,
+	tenant_id_tag: &str,
 	file: &meta_adapter::FileView,
 	parent_id: &Patch<String>,
 	channel: &Patch<String>,
@@ -136,14 +137,35 @@ async fn move_target(
 			return Err(Error::ValidationError("use DELETE to trash a file".into()));
 		}
 		(Patch::Value(p), Patch::Undefined) => {
-			let parent = app
-				.meta_adapter
-				.read_file(tn_id, p)
-				.await?
-				.ok_or_else(|| Error::ValidationError("parent folder not found".into()))?;
+			let parent = read_target_parent(app, auth, tenant_id_tag, p).await?;
 			Some((Some(parent.entry_id.to_string()), parent.channel))
 		}
 		(Patch::Undefined, Patch::Undefined) => None,
+	})
+}
+
+/// A move/restore target folder the caller can read. Missing and unreadable answer the same
+/// 404, so the later write gate's 403 never reveals existence to a caller without read; a
+/// content id naming several readable entries is 409.
+async fn read_target_parent(
+	app: &App,
+	auth: &cloudillo_types::auth_adapter::AuthCtx,
+	tenant_id_tag: &str,
+	parent_id: &str,
+) -> ClResult<meta_adapter::FileView> {
+	let ctx = file_access::FileAccessCtx::from_auth(Some(auth), tenant_id_tag);
+	file_access::resolve_placement(
+		app,
+		auth.tn_id,
+		parent_id,
+		&ctx,
+		cloudillo_types::types::AccessLevel::Read,
+	)
+	.await
+	.map(|r| r.file_view)
+	.map_err(|e| match e {
+		Error::PermissionDenied => Error::NotFound,
+		e => e,
 	})
 }
 
@@ -317,7 +339,8 @@ pub async fn patch_file(
 
 	// A move goes first; the rest of the patch follows.
 	let reindex = opts.affects_search_index();
-	let target = move_target(&app, auth.tn_id, &file, &opts.parent_id, &req.channel).await?;
+	let target =
+		move_target(&app, &auth, &tenant_id_tag, &file, &opts.parent_id, &req.channel).await?;
 	let relocation = target.as_ref().filter(|(parent, channel)| {
 		*channel != file.channel || parent.as_deref() != file.parent_id.as_deref()
 	});
@@ -518,11 +541,7 @@ pub async fn restore_file(
 	// entry goes back to the root of its drive — the main drive when that room is gone.
 	let entry_id = file.entry_id.to_string();
 	let (target_parent_id, channel) = if let Some(p) = req.parent_id.as_deref() {
-		let parent = app
-			.meta_adapter
-			.read_file(auth.tn_id, p)
-			.await?
-			.ok_or_else(|| Error::ValidationError("parent folder not found".into()))?;
+		let parent = read_target_parent(&app, &auth, &tenant_id_tag, p).await?;
 		(Some(parent.entry_id.to_string()), parent.channel)
 	} else {
 		let room = file
@@ -736,11 +755,7 @@ pub async fn duplicate_file(
 	let ctx = file_access::FileAccessCtx::from_auth(Some(&auth), &tenant_id_tag);
 	let access = file_access::check_file_access(&app, tn_id, &file_id, &ctx, None)
 		.await
-		.map_err(|e| match e {
-			file_access::FileAccessError::NotFound => Error::NotFound,
-			file_access::FileAccessError::AccessDenied => Error::PermissionDenied,
-			file_access::FileAccessError::InternalError(m) => Error::Internal(m),
-		})?;
+		.map_err(Error::from)?;
 	file_access::require_entry_id(&access.file_view, &file_id)?;
 
 	// A scoped (share-link) caller needs editor access, and only within its own scope —

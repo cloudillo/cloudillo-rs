@@ -57,13 +57,16 @@ fn verify_jwt_signature(token: &str, public_key: &str) -> ClResult<ActionToken> 
 	validation.validate_aud = false;
 	validation.set_required_spec_claims(&["iss"]);
 
-	let action: ActionToken = jwt::decode(
+	let mut action: ActionToken = jwt::decode(
 		token,
 		&jwt::DecodingKey::from_ec_pem(public_key_pem.as_bytes())
 			.inspect_err(|err| error!("from_ec_pem err: {}", err))?,
 		&validation,
 	)?
 	.claims;
+
+	// Legacy peers may still sign the removed second-degree rung; it always meant Followers.
+	action.v = helpers::legacy_visibility(action.v);
 
 	Ok(action)
 }
@@ -569,35 +572,14 @@ async fn process_inbound_action_token_inner(
 		visibility
 	} else {
 		// Type default first (e.g. RCPT → 'D', CONV → 'S'), as `task::create_action` does.
-		let visibility = visibility.or(definition.behavior.default_visibility);
-		let visibility = if visibility.is_some() {
-			visibility
-		} else {
-			match app.settings.get_string(tn_id, "profile.default_visibility").await {
-				Ok(default_vis) => default_vis.chars().next(),
-				Err(Error::SettingNotFound(_)) => Some('F'),
-				Err(e) => return Err(e),
-			}
+		let visibility = match visibility.or(definition.behavior.default_visibility) {
+			Some(v) => v,
+			None => crate::task::default_visibility(app, tn_id).await?,
 		};
 
 		match app.settings.get_string(tn_id, "profile.visibility_cap").await {
-			Ok(cap_str) => {
-				if let Some(cap_char) = cap_str.chars().next() {
-					let vis = visibility.unwrap_or('F');
-					let vis_level = VisibilityLevel::from_char(Some(vis));
-					let cap_level = VisibilityLevel::from_char(Some(cap_char));
-					// `to_char()` returns `None` only for `Direct`; `'D'` is
-					// the canonical storage character (see migration v25 and
-					// the actions table default). Falling back to the input
-					// `vis` would silently re-introduce a non-canonical
-					// character if a future caller passes anything other
-					// than `'D'` for Direct.
-					Some(vis_level.max(cap_level).to_char().unwrap_or('D'))
-				} else {
-					visibility
-				}
-			}
-			Err(Error::SettingNotFound(_)) => visibility,
+			Ok(cap_str) => Some(capped_visibility(tn_id, visibility, &cap_str)),
+			Err(Error::SettingNotFound(_)) => Some(visibility),
 			Err(e) => return Err(e),
 		}
 	};
@@ -2394,13 +2376,36 @@ async fn process_related_actions(
 	}
 }
 
-// vim: ts=4
+/// Apply the stored `profile.visibility_cap` word to an inbound action's visibility.
+/// Fails closed: an unreadable cap word caps at connected (the most restrictive post level).
+fn capped_visibility(tn_id: TnId, visibility: char, cap_word: &str) -> char {
+	let cap_char =
+		cloudillo_types::api_enums::visibility::from_word(cap_word).unwrap_or_else(|| {
+			warn!("tenant {tn_id}: bad profile.visibility_cap {cap_word:?}, capping at connected");
+			'C'
+		});
+	let vis_level = VisibilityLevel::from_char(Some(visibility));
+	let cap_level = VisibilityLevel::from_char(Some(cap_char));
+	// `to_char()` returns `None` only for `Direct`; `'D'` is the canonical storage character
+	// (see migration v25 and the actions table default).
+	vis_level.max(cap_level).to_char().unwrap_or('D')
+}
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 
 	const US: &str = "host.example";
+
+	#[test]
+	fn visibility_cap_fails_closed() {
+		let tn = TnId(1);
+		assert_eq!(capped_visibility(tn, 'P', "followers"), 'F');
+		assert_eq!(capped_visibility(tn, 'C', "followers"), 'C');
+		// Unreadable cap word → connected, never "no cap".
+		assert_eq!(capped_visibility(tn, 'P', "bogus"), 'C');
+		assert_eq!(capped_visibility(tn, 'P', "F"), 'C');
+	}
 
 	#[test]
 	fn key_alg_prefix() {
@@ -2441,3 +2446,5 @@ mod tests {
 		assert!(classify_inbound_channel(Some("@host.example~"), None, US, None).is_err());
 	}
 }
+
+// vim: ts=4

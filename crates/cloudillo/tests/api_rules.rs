@@ -16,6 +16,7 @@
 	clippy::cast_possible_wrap
 )]
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -89,10 +90,11 @@ fn fail(rule: &str, hits: &[String]) {
 	assert!(hits.is_empty(), "{rule}:\n  {}", hits.join("\n  "));
 }
 
-/// Files whose serde items may reach the REST wire, outside `cloudillo-types` (whose wire types
-/// carry their own tests): a file with an axum `Json`/`Query` extractor or response, or any
-/// `src/types.rs` (view/request types kept apart from their handlers). Not every `crates/*/src`
-/// file: that pulled in 30+ scheduler payloads, DSL config and ffmpeg probe structs, none REST.
+/// Files whose serde items may reach the REST wire, outside `cloudillo-types` (whose items
+/// [`rest_items`] adds one by one, when a REST signature names them): a file with an axum
+/// `Json`/`Query` extractor or response, or any `src/types.rs` (view/request types kept apart
+/// from their handlers). Not every `crates/*/src` file: that pulled in 30+ scheduler payloads,
+/// DSL config and ffmpeg probe structs, none REST.
 fn in_rest_scope(rel: &str, lines: &[String]) -> bool {
 	rel.starts_with("crates/")
 		&& !rel.starts_with("crates/cloudillo-types/")
@@ -279,8 +281,176 @@ fn field(line: &str) -> Option<(&str, &str)> {
 	.then_some((name, ty))
 }
 
-/// Rule 2: wire keys are camelCase. A serde struct in a handler file whose multi-word field is
-/// neither under `rename_all = "camelCase"` nor individually `rename`d fails, and so does an enum
+/// Attribute text with the spaces taken out, so `rename_all = "x"` and `rename_all="x"` match.
+fn squash(s: &str) -> String {
+	s.replace(' ', "")
+}
+
+/// Whether `ty` names `word` as a whole identifier (`Option<char>` yes, `Timestamped` no).
+fn has_word(ty: &str, word: &str) -> bool {
+	let ident = |c: char| c.is_alphanumeric() || c == '_';
+	ty.match_indices(word)
+		.any(|(at, m)| !ty[..at].ends_with(ident) && !ty[at + m.len()..].starts_with(ident))
+}
+
+/// The capitalised identifiers in `s` — the type names it mentions.
+fn type_names(s: &str) -> impl Iterator<Item = &str> {
+	s.split(|c: char| !c.is_alphanumeric() && c != '_')
+		.filter(|w| w.starts_with(|c: char| c.is_ascii_uppercase()))
+}
+
+/// Every serde item that may reach the REST wire, with the field names serde never fills from
+/// it. In scope: each item of an [`in_rest_scope`] file, and each `cloudillo-types` item named
+/// in a REST signature anywhere in the workspace (`JsonBody<T>`, `Query<T>`, `ApiResponse<T>`,
+/// `ApiResponse::new(T …)`) or, transitively, in a member type of an item already in scope
+/// (nested views, and `#[serde(flatten)]` storage structs such as `CreateAction`). The `Vec`
+/// is the fields serde never fills from the item: those an outer struct declares beside its
+/// `#[serde(flatten)]` of it, since serde hands those keys to the outer field. It is the
+/// intersection over every member that names the item, and any non-flatten use contributes
+/// nothing, so a field is exempt only when every reference flattens it beside that field.
+fn rest_items() -> Vec<(String, SerdeItem, Vec<String>)> {
+	rest_items_from(sources())
+}
+
+fn rest_items_from(src: Vec<(String, Vec<String>)>) -> Vec<(String, SerdeItem, Vec<String>)> {
+	let mut names: HashSet<String> = HashSet::new();
+	for line in src.iter().flat_map(|(_, lines)| lines) {
+		for marker in ["JsonBody<", "Query<", "ApiResponse<", "ApiResponse::new("] {
+			for (at, m) in line.match_indices(marker) {
+				let rest = &line[at + m.len()..];
+				let mut depth = 1;
+				let end = rest
+					.find(|c: char| {
+						depth += match c {
+							'<' | '(' => 1,
+							'>' | ')' => -1,
+							_ => 0,
+						};
+						depth == 0
+					})
+					.unwrap_or(rest.len());
+				names.extend(type_names(&rest[..end]).map(str::to_owned));
+			}
+		}
+	}
+	let in_types = |rel: &str| rel.starts_with("crates/cloudillo-types/");
+	let files: Vec<(String, bool, Vec<SerdeItem>)> = src
+		.into_iter()
+		.map(|(rel, lines)| {
+			let scoped = in_rest_scope(&rel, &lines);
+			(rel, scoped, serde_items(&lines))
+		})
+		.collect();
+	let mut shadowed: HashMap<String, Vec<String>> = HashMap::new();
+	loop {
+		let before = names.len();
+		let mut found = Vec::new();
+		for (rel, scoped, items) in &files {
+			for item in items {
+				if !(*scoped || (in_types(rel) && names.contains(&item.name))) {
+					continue;
+				}
+				let own: Vec<String> = item
+					.members
+					.iter()
+					.filter_map(|(_, m, _)| field(m))
+					.map(|(n, _)| n.to_owned())
+					.collect();
+				for (_, m, pre) in &item.members {
+					let ty = field(m).map_or(m.as_str(), |(_, ty)| ty);
+					let flat = squash(pre).contains("flatten");
+					for name in type_names(ty) {
+						// Intersection over every use: a non-flatten use hides nothing.
+						let new: &[String] = if flat { &own } else { &[] };
+						shadowed
+							.entry(name.to_owned())
+							.and_modify(|e| e.retain(|f| new.contains(f)))
+							.or_insert_with(|| new.to_vec());
+						found.push(name.to_owned());
+					}
+				}
+			}
+		}
+		names.extend(found);
+		if names.len() == before {
+			break;
+		}
+	}
+	let mut out = Vec::new();
+	for (rel, scoped, items) in files {
+		for item in items {
+			if scoped || (in_types(&rel) && names.contains(&item.name)) {
+				let hidden = shadowed.get(&item.name).cloned().unwrap_or_default();
+				out.push((rel.clone(), item, hidden));
+			}
+		}
+	}
+	out
+}
+
+/// [`rest_items_from`] on a fixture: transitive closure into `cloudillo-types`, and the
+/// flatten-shadowing intersection.
+#[test]
+fn rest_items_closure_and_shadowing() {
+	let file = |rel: &str, src: &str| (rel.to_owned(), src.lines().map(str::to_owned).collect());
+	let types = "#[derive(Deserialize)]
+struct Inner {
+	a: u32,
+	b: u32,
+	n: Nested,
+}
+#[derive(Deserialize)]
+struct Nested {
+	c: u32,
+}
+#[derive(Deserialize)]
+struct Unused {
+	d: u32,
+}";
+	let outer = "fn h(_: Json<Outer>) {}
+#[derive(Deserialize)]
+struct Outer {
+	a: u32,
+	#[serde(flatten)]
+	inner: Inner,
+}";
+	let hidden = |src: Vec<(String, Vec<String>)>| -> HashMap<String, Vec<String>> {
+		rest_items_from(src).into_iter().map(|(_, item, h)| (item.name, h)).collect()
+	};
+	let got = hidden(vec![
+		file("crates/x/src/h.rs", outer),
+		file("crates/cloudillo-types/src/x.rs", types),
+	]);
+	assert!(got.contains_key("Nested"), "closure misses Nested: {got:?}");
+	assert!(!got.contains_key("Unused"), "Unused pulled in: {got:?}");
+	let inner = &got["Inner"];
+	assert!(inner.contains(&"a".to_owned()) && !inner.contains(&"b".to_owned()), "{inner:?}");
+
+	// A second, non-flatten reference to Inner exposes every field again.
+	let plain = "fn g(_: Json<Plain>) {}
+#[derive(Deserialize)]
+struct Plain {
+	inner: Inner,
+}";
+	let got = hidden(vec![
+		file("crates/x/src/h.rs", outer),
+		file("crates/y/src/g.rs", plain),
+		file("crates/cloudillo-types/src/x.rs", types),
+	]);
+	assert!(got["Inner"].is_empty(), "{:?}", got["Inner"]);
+}
+
+/// `(name, type)` of a struct member that is on the wire: not `#[serde(skip)]`, and not
+/// shadowed by an outer struct's field (see [`rest_items`]).
+fn wire_field<'a>(m: &'a str, pre: &str, shadowed: &[String]) -> Option<(&'a str, &'a str)> {
+	let skip = squash(pre)
+		.split(|c: char| !c.is_alphanumeric() && c != '_')
+		.any(|w| w == "skip");
+	field(m).filter(|(name, _)| !skip && !shadowed.iter().any(|s| s == name))
+}
+
+/// Rule 2: wire keys are camelCase. A REST serde struct whose multi-word field is neither
+/// under `rename_all = "camelCase"` nor individually `rename`d fails, and so does an enum
 /// with a multi-word variant and no `rename_all`/`untagged`. Single-word items are exempt: the
 /// attribute would be a no-op there, and the test catches the item once it gains a second word.
 #[test]
@@ -297,38 +467,32 @@ fn handler_serde_items_are_camel_case() {
 		("crates/cloudillo-file/src/export.rs", "ExportTask"),
 	];
 	check_allow("handler_serde_items_are_camel_case", &["struct", "enum"], ALLOW);
-	let squash = |s: &str| s.replace(' ', "");
 	// An explicit per-member `rename = "…"` (not `rename_all`).
 	let renamed = |pre: &str| squash(pre).contains("rename=\"");
 	let mut hits = Vec::new();
-	for (rel, lines) in sources() {
-		if !in_rest_scope(&rel, &lines) {
+	for (rel, item, _) in rest_items() {
+		if ALLOW.contains(&(rel.as_str(), item.name.as_str())) {
 			continue;
 		}
-		for item in serde_items(&lines) {
-			if ALLOW.contains(&(rel.as_str(), item.name.as_str())) {
-				continue;
-			}
-			let attrs = squash(&item.attrs);
-			let bad = if item.is_enum {
-				// `lowercase` yields one-word wire words; anything else but camelCase does not.
-				!attrs.contains("rename_all=\"camelCase\"")
-					&& !attrs.contains("rename_all=\"lowercase\"")
-					&& !attrs.contains("untagged")
-					&& item.members.iter().any(|(_, m, pre)| {
-						let v: String = m.chars().take_while(char::is_ascii_alphanumeric).collect();
-						v.chars().filter(char::is_ascii_uppercase).count() > 1 && !renamed(pre)
-					})
-			} else {
-				!attrs.contains("rename_all=\"camelCase\"")
-					&& item.members.iter().any(|(_, m, pre)| {
-						field(m).is_some_and(|(n, _)| n.trim_matches('_').contains('_'))
-							&& !renamed(pre)
-					})
-			};
-			if bad {
-				hits.push(format!("{rel}:{} {}", item.line, item.name));
-			}
+		let attrs = squash(&item.attrs);
+		let bad = if item.is_enum {
+			// `lowercase` yields one-word wire words; anything else but camelCase does not.
+			!attrs.contains("rename_all=\"camelCase\"")
+				&& !attrs.contains("rename_all=\"lowercase\"")
+				&& !attrs.contains("untagged")
+				&& item.members.iter().any(|(_, m, pre)| {
+					let v: String = m.chars().take_while(char::is_ascii_alphanumeric).collect();
+					v.chars().filter(char::is_ascii_uppercase).count() > 1 && !renamed(pre)
+				})
+		} else {
+			!attrs.contains("rename_all=\"camelCase\"")
+				&& item.members.iter().any(|(_, m, pre)| {
+					field(m).is_some_and(|(n, _)| n.trim_matches('_').contains('_'))
+						&& !renamed(pre)
+				})
+		};
+		if bad {
+			hits.push(format!("{rel}:{} {}", item.line, item.name));
 		}
 	}
 	fail("serde item with snake_case/PascalCase wire keys (add rename_all = \"camelCase\")", &hits);
@@ -348,26 +512,130 @@ fn rest_structs_use_api_time() {
 	];
 	check_allow("rest_structs_use_api_time", &["struct"], ALLOW);
 	let mut hits = Vec::new();
-	for (rel, lines) in sources() {
-		if !in_rest_scope(&rel, &lines) {
+	for (rel, item, shadowed) in rest_items() {
+		if item.is_enum || ALLOW.contains(&(rel.as_str(), item.name.as_str())) {
 			continue;
 		}
-		for item in serde_items(&lines) {
-			if item.is_enum || ALLOW.contains(&(rel.as_str(), item.name.as_str())) {
-				continue;
-			}
-			for (line, m, _) in &item.members {
-				let Some((name, ty)) = field(m) else { continue };
-				let bare = ty
-					.match_indices("Timestamp")
-					.any(|(at, _)| !ty[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'));
-				if bare {
-					hits.push(format!("{rel}:{line} {}.{name}", item.name));
-				}
+		for (line, m, pre) in &item.members {
+			let Some((name, ty)) = wire_field(m, pre, &shadowed) else { continue };
+			if has_word(ty, "Timestamp") {
+				hits.push(format!("{rel}:{line} {}.{name}", item.name));
 			}
 		}
 	}
 	fail("bare Timestamp in a REST struct (use ApiTime)", &hits);
+}
+
+/// Rule 6: no letter code on the wire. A `char` field of a REST struct (bare, or inside
+/// `Option` / `Patch` / `Vec`) goes through a word module of `cloudillo_types::api_enums`
+/// (`with = "…::api_enums::visibility::opt"`, `deserialize_with = "…::patch::deserialize"`).
+#[test]
+fn rest_char_fields_use_api_enums() {
+	/// `(file, item)` — why its `char` fields may stay letters on the wire.
+	const ALLOW: &[(&str, &str)] = &[];
+	check_allow("rest_char_fields_use_api_enums", &["struct"], ALLOW);
+	let mut hits = Vec::new();
+	for (rel, item, shadowed) in rest_items() {
+		if item.is_enum || ALLOW.contains(&(rel.as_str(), item.name.as_str())) {
+			continue;
+		}
+		for (line, m, pre) in &item.members {
+			let Some((name, ty)) = wire_field(m, pre, &shadowed) else { continue };
+			if has_word(ty, "char") && !pre.contains("api_enums::") {
+				hits.push(format!("{rel}:{line} {}.{name}", item.name));
+			}
+		}
+	}
+	fail(
+		"letter-code char field in a REST struct (use a cloudillo_types::api_enums module)",
+		&hits,
+	);
+}
+
+/// Rule 7: a time-named REST field (`*_at`, `ts`) is `ApiTime`, not a string or an integer.
+/// Rule 3 catches a bare `Timestamp` whatever the field is called; this one catches the
+/// `String` / `str` / `i64` / `u64` times that bypass `ApiTime` parsing and formatting.
+#[test]
+fn rest_time_fields_are_api_time() {
+	/// `(file, item)` — why its time-named field is not an instant.
+	const ALLOW: &[(&str, &str)] = &[
+		// `splitAt` is an iCalendar RECURRENCE-ID (a DATE, or a floating / TZID local time).
+		("crates/cloudillo-calendar/src/types.rs", "SplitSeriesRequest"),
+	];
+	check_allow("rest_time_fields_are_api_time", &["struct"], ALLOW);
+	let mut hits = Vec::new();
+	for (rel, item, shadowed) in rest_items() {
+		if item.is_enum || ALLOW.contains(&(rel.as_str(), item.name.as_str())) {
+			continue;
+		}
+		for (line, m, pre) in &item.members {
+			let Some((name, ty)) = wire_field(m, pre, &shadowed) else { continue };
+			let timed = name.ends_with("_at") || name == "ts";
+			if timed && ["String", "str", "i64", "u64"].iter().any(|w| has_word(ty, w)) {
+				hits.push(format!("{rel}:{line} {}.{name}", item.name));
+			}
+		}
+	}
+	fail("string or integer time in a REST struct (use ApiTime)", &hits);
+}
+
+/// The name of the fn a line declares: `fn <ident>` after optional `pub`, `pub(crate)`,
+/// `async`, `const` or `unsafe` tokens. Comments are not headers.
+fn fn_header(line: &str) -> Option<&str> {
+	let mut rest = line.trim_start();
+	if rest.starts_with("//") {
+		return None;
+	}
+	while let Some(r) = ["pub(crate) ", "pub ", "async ", "const ", "unsafe "]
+		.iter()
+		.find_map(|p| rest.strip_prefix(p))
+	{
+		rest = r.trim_start();
+	}
+	let rest = rest.strip_prefix("fn ")?;
+	let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(rest.len());
+	(end > 0).then(|| &rest[..end])
+}
+
+/// Rule 8: no `Debug` output on the wire. A `format!` with `{:?}` in a REST file couples the
+/// response to Rust variant names (`Tenant`, `User`); use serde words or an `as_str()`.
+#[test]
+fn rest_values_not_debug_formatted() {
+	/// `(file, fn)` — why it may format with `Debug`.
+	const ALLOW: &[(&str, &str)] = &[];
+	check_allow("rest_values_not_debug_formatted", &["fn"], ALLOW);
+	let mut hits = Vec::new();
+	for (rel, lines) in sources() {
+		if !in_rest_scope(&rel, &lines) {
+			continue;
+		}
+		let mut func = String::new();
+		// Paren depth inside a `format!(` call that spans lines; 0 = outside one.
+		let mut depth = 0i32;
+		for (i, line) in lines.iter().enumerate() {
+			if let Some(name) = fn_header(line) {
+				func = name.to_owned();
+			}
+			let start = if depth > 0 { Some(0) } else { line.find("format!(") };
+			let mut in_format = depth > 0;
+			if let Some(at) = start {
+				in_format = true;
+				for c in line[at..].chars() {
+					depth += match c {
+						'(' => 1,
+						')' => -1,
+						_ => 0,
+					};
+				}
+				depth = depth.max(0);
+			}
+			let debug = line.contains(":?}") || line.contains(":#?}");
+			if debug && in_format && !ALLOW.contains(&(rel.as_str(), func.as_str())) {
+				hits.push(format!("{rel}:{} {func}", i + 1));
+			}
+		}
+	}
+	fail("format!(\"{:?}\") in a REST file (emit a serde word or an as_str())", &hits);
 }
 
 /// Rule 4: `cloudillo-types/src/error.rs` is the only source of error codes — no `"E-` string

@@ -662,9 +662,21 @@ fn room_recipients(
 		.collect()
 }
 
+/// Map the removed second-degree rung `'2'` to `'F'`: it always meant Followers.
+pub(crate) fn legacy_visibility(v: Option<char>) -> Option<char> {
+	if v == Some('2') { Some('F') } else { v }
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn legacy_second_degree_is_followers() {
+		assert_eq!(legacy_visibility(Some('2')), Some('F'));
+		assert_eq!(legacy_visibility(Some('C')), Some('C'));
+		assert_eq!(legacy_visibility(None), None);
+	}
 
 	#[test]
 	fn parse_mentions_tokens() {

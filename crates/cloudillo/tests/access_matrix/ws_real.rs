@@ -174,7 +174,7 @@ async fn ws_file_changes_scope() {
 	tokio::time::sleep(Duration::from_millis(200)).await;
 	let owner = bearer(fx.subject("owner@alice")).map(str::to_owned);
 	let mkdir = async |name: &str, parent: Option<&str>| {
-		let body = serde_json::json!({ "fileTp": "FLDR", "fileName": name, "parentId": parent });
+		let body = serde_json::json!({ "fileType": "FLDR", "fileName": name, "parentId": parent });
 		let req = req(ALICE, Method::POST, "/api/files", owner.as_deref(), body.to_string().into());
 		let (st, b) = call(&fx.api, req).await;
 		find_str(&b, "id").unwrap_or_else(|| panic!("mkdir {name}: {st} {b}"))

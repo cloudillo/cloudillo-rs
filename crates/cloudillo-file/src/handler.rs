@@ -950,7 +950,9 @@ pub struct PostFileQuery {
 	tags: Option<Vec<String>>,
 	/// File name of an upload (`POST /api/uploads/{preset}?name=…`). Required there.
 	name: Option<String>,
-	/// Visibility level: P=Public, V=Verified, F=Follower, C=Connected, NULL=Direct
+	/// Visibility word (`api_enums::visibility`): public, verified, followers,
+	/// connected, subscribed; direct = omitted
+	#[serde(default, with = "cloudillo_types::api_enums::visibility::opt")]
 	visibility: Option<char>,
 	/// Absolute channel (`@tenant~name`) the file is uploaded into.
 	channel: Option<String>,
@@ -995,7 +997,7 @@ impl PostFileQuery {
 
 #[derive(Deserialize)]
 pub struct PostFileRequest {
-	#[serde(rename = "fileTp")]
+	#[serde(rename = "fileType")]
 	file_tp: String, // Required parameter
 	#[serde(rename = "contentType")]
 	content_type: Option<String>, // Optional, defaults to application/json
@@ -1009,7 +1011,9 @@ pub struct PostFileRequest {
 	#[serde(rename = "createdAt")]
 	created_at: Option<types::ApiTime>,
 	tags: Option<String>,
-	/// Visibility level: P=Public, V=Verified, F=Follower, C=Connected, NULL=Direct
+	/// Visibility word (`api_enums::visibility`): public, verified, followers,
+	/// connected, subscribed; direct = omitted
+	#[serde(default, with = "cloudillo_types::api_enums::visibility::opt")]
 	visibility: Option<char>,
 	/// Absolute channel (`@tenant~name`) the file is created in.
 	channel: Option<String>,
@@ -1617,7 +1621,7 @@ async fn handle_post_raw_stream(
 /// POST /api/files - File creation for non-blob types (CRDT, RTDB, etc.)
 /// Accepts JSON body with metadata:
 /// {
-///   "fileTp": "CRDT" | "RTDB" | etc.,
+///   "fileType": "CRDT" | "RTDB" | etc.,
 ///   "createdAt": optional timestamp,
 ///   "tags": optional comma-separated tags
 /// }
@@ -1712,7 +1716,7 @@ async fn resolve_child_channel_in(
 
 /// A new document-tree part under `root_id`: the root must be a top-level file the caller may
 /// write. Returns the root entry's drive, which the part joins — tree scopes reach only parts in
-/// the root's drive.
+/// the root's drive. Missing and unreadable answer the same 404; readable but not writable is 403.
 async fn check_tree_root(
 	app: &App,
 	tn_id: TnId,
@@ -1723,11 +1727,8 @@ async fn check_tree_root(
 	let ctx = file_access::FileAccessCtx::from_auth(Some(auth), tenant_id_tag);
 	let root = file_access::check_file_access(app, tn_id, root_id, &ctx, None).await.map_err(
 		|e| match e {
-			file_access::FileAccessError::NotFound => {
-				Error::ValidationError(format!("root file '{}' not found", root_id))
-			}
-			file_access::FileAccessError::AccessDenied => Error::PermissionDenied,
-			file_access::FileAccessError::InternalError(m) => Error::Internal(m),
+			file_access::FileAccessError::AccessDenied => Error::NotFound,
+			e => Error::from(e),
 		},
 	)?;
 	if !root.access_level.can_write() {
@@ -1752,7 +1753,7 @@ pub async fn post_file(
 	Auth(auth): Auth,
 	JsonBody(req): JsonBody<PostFileRequest>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<meta_adapter::FileView>>)> {
-	info!("POST /api/files - Creating file with fileTp={}", req.file_tp);
+	info!("POST /api/files - Creating file with fileType={}", req.file_tp);
 
 	// Scope check first: cross-context placements have no `root_id`, so a
 	// scoped token (share link, scope `file:<id>:W`) cannot create them — and a
@@ -1815,7 +1816,6 @@ pub async fn post_file(
 		None => None,
 	};
 
-	// Create file metadata with specified fileTp
 	let content_type = req.content_type.clone().unwrap_or_else(|| "application/json".to_string());
 	let created = app
 		.meta_adapter
@@ -1842,7 +1842,7 @@ pub async fn post_file(
 		)
 		.await?;
 
-	info!("Created file metadata for fileTp={} by {}", req.file_tp, auth.id_tag);
+	info!("Created file metadata for fileType={} by {}", req.file_tp, auth.id_tag);
 	cloudillo_core::search_index_file(&app, tn_id, &file_id);
 	if req.file_tp == "FLDR" {
 		crate::notify_files_changed(&app, tn_id, &[&created.entry_id]).await;
@@ -2145,11 +2145,7 @@ pub async fn refresh_file(
 	let ctx = file_access::FileAccessCtx::from_auth(Some(&auth), &tenant_id_tag);
 	let existing = file_access::check_file_access(&app, tn_id, &file_id, &ctx, None)
 		.await
-		.map_err(|e| match e {
-			file_access::FileAccessError::NotFound => Error::NotFound,
-			file_access::FileAccessError::AccessDenied => Error::PermissionDenied,
-			file_access::FileAccessError::InternalError(m) => Error::Internal(m),
-		})?
+		.map_err(Error::from)?
 		.file_view;
 	// Refresh addresses one placement: a content id may name a local entry and a reference at
 	// once, so only the entry id is unambiguous.
@@ -2341,7 +2337,8 @@ pub struct BlobCheckRequest {
 #[serde(rename_all = "camelCase")]
 pub struct BlobCheckHit {
 	blob_id: Box<str>,
-	file_id: Box<str>,
+	/// Entry id of the matching file (`FileView.id`).
+	id: Box<str>,
 }
 
 #[derive(Serialize)]
@@ -2427,7 +2424,7 @@ pub async fn post_blob_check(
 		.find_files_by_orig_blob(tn_id, &parent_id, &ids, rooms.as_deref())
 		.await?
 		.into_iter()
-		.map(|(blob_id, file_id)| BlobCheckHit { blob_id, file_id })
+		.map(|(blob_id, id)| BlobCheckHit { blob_id, id })
 		.collect();
 	Ok(Json(ApiResponse::new(BlobCheckResponse { known })))
 }
@@ -2584,13 +2581,9 @@ pub async fn get_file_changes(
 		}
 		ChangesRoot::Room(channel)
 	} else {
-		let root = file_access::check_file_access(&app, tn_id, &q.root, &ctx, None).await.map_err(
-			|e| match e {
-				file_access::FileAccessError::NotFound => Error::NotFound,
-				file_access::FileAccessError::AccessDenied => Error::PermissionDenied,
-				file_access::FileAccessError::InternalError(m) => Error::Internal(m),
-			},
-		)?;
+		let root = file_access::check_file_access(&app, tn_id, &q.root, &ctx, None)
+			.await
+			.map_err(Error::from)?;
 		file_access::require_entry_id(&root.file_view, &q.root)?;
 		if !root.access_level.can_read() {
 			return Err(Error::PermissionDenied);
@@ -2933,7 +2926,7 @@ async fn store_blob_upload(
 		Some(class) if preset.allowed_media_classes.contains(&class) => class,
 		Some(class) => {
 			return Err(Error::ValidationError(format!(
-				"preset '{}' does not allow {:?} uploads",
+				"preset '{}' does not allow {} uploads",
 				preset.name, class
 			)));
 		}
@@ -3354,6 +3347,14 @@ mod tests {
 		assert!(matches!(res, Err(Error::ValidationError(_))), "got {res:?}");
 		let ok = read_capped(Body::from(vec![0u8; max]), max).await;
 		assert!(matches!(ok, Ok(b) if b.len() == max));
+	}
+
+	#[test]
+	fn post_file_takes_file_type_not_file_tp() -> Result<(), serde_json::Error> {
+		assert!(serde_json::from_str::<PostFileRequest>(r#"{"fileTp":"CRDT"}"#).is_err());
+		let req: PostFileRequest = serde_json::from_str(r#"{"fileType":"CRDT"}"#)?;
+		assert_eq!(req.file_tp, "CRDT");
+		Ok(())
 	}
 }
 

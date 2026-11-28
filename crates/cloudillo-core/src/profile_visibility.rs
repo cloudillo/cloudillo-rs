@@ -104,9 +104,10 @@ impl SectionVisibility {
 	/// should treat that as "hide" (secure by default).
 	pub fn parse(s: &str) -> Option<Self> {
 		match s {
-			"public" | "world" => Some(Self::Public),
+			"public" => Some(Self::Public),
 			"verified" => Some(Self::Verified),
-			"follower" => Some(Self::Follower),
+			// `followers` from the profile editor, `follower` from the community role floor
+			"follower" | "followers" => Some(Self::Follower),
 			"connected" => Some(Self::Connected),
 			other => CommunityRole::parse(other).map(Self::Role),
 		}
@@ -217,9 +218,9 @@ mod tests {
 	#[test]
 	fn parse_known_labels() {
 		assert_eq!(SectionVisibility::parse("public"), Some(SectionVisibility::Public));
-		assert_eq!(SectionVisibility::parse("world"), Some(SectionVisibility::Public));
 		assert_eq!(SectionVisibility::parse("verified"), Some(SectionVisibility::Verified));
 		assert_eq!(SectionVisibility::parse("follower"), Some(SectionVisibility::Follower));
+		assert_eq!(SectionVisibility::parse("followers"), Some(SectionVisibility::Follower));
 		assert_eq!(SectionVisibility::parse("connected"), Some(SectionVisibility::Connected));
 		assert_eq!(
 			SectionVisibility::parse("supporter"),
@@ -243,6 +244,7 @@ mod tests {
 	fn parse_unknown_returns_none() {
 		assert_eq!(SectionVisibility::parse(""), None);
 		assert_eq!(SectionVisibility::parse("banana"), None);
+		assert_eq!(SectionVisibility::parse("world"), None);
 		assert_eq!(SectionVisibility::parse("Public"), None);
 		assert_eq!(SectionVisibility::parse("LEADER"), None);
 	}

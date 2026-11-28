@@ -56,7 +56,7 @@ pub async fn put_file_tag(
 ) -> ClResult<Json<ApiResponse<FileView>>> {
 	// Validate tag - no forbidden characters
 	if tag.chars().any(|c| TAG_FORBIDDEN_CHARS.contains(&c)) {
-		return Err(Error::PermissionDenied);
+		return Err(Error::ValidationError("tag contains forbidden characters".into()));
 	}
 
 	let entry_id: String = file.entry_id.into();

@@ -398,7 +398,7 @@ pub(crate) fn push_action_visibility_predicate(
 	// Connected implies follower-level access, as in `SubjectAccessLevel`.
 	query.push(format!(
 		"({alias}.visibility = 'P' OR {alias}.visibility = 'V' \
-		 OR ({alias}.visibility IN ('2','F') AND "
+		 OR ({alias}.visibility = 'F' AND "
 	));
 	query.push_bind(rel.follower || rel.connected);
 	query.push(format!(") OR ({alias}.visibility = 'C' AND "));
@@ -2999,14 +2999,13 @@ mod tests {
 		.expect("insert subs membership");
 	}
 
-	// Seed one row per visibility level ('P','V','2','F','C','S','D') from
+	// Seed one row per visibility level ('P','V','F','C','S','D') from
 	// VIS_ISSUER, plus own-issuer and addressed-audience rows (both Direct, so they
 	// match only via the issuer/audience arms). The 'S' row's action_id is its
 	// container id.
 	async fn seed_vis_rows(db: &SqlitePool, tn_id: TnId) {
 		insert_vis(db, tn_id, "a1~p", VIS_ISSUER, None, "P").await;
 		insert_vis(db, tn_id, "a1~v", VIS_ISSUER, None, "V").await;
-		insert_vis(db, tn_id, "a1~2", VIS_ISSUER, None, "2").await;
 		insert_vis(db, tn_id, "a1~f", VIS_ISSUER, None, "F").await;
 		insert_vis(db, tn_id, "a1~c", VIS_ISSUER, None, "C").await;
 		insert_vis(db, tn_id, VIS_CONTAINER, VIS_ISSUER, None, "S").await;
@@ -3058,16 +3057,16 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn count_guard_following_adds_second_and_follower() {
+	async fn count_guard_following_adds_follower() {
 		let dir = tempfile::tempdir().expect("tempdir");
 		let db = test_pool(dir.path()).await;
 		let tn_id = TnId(1);
 		seed_vis_rows(&db, tn_id).await;
-		// A reader who follows the tenant sees the '2' (2nd-degree) and 'F' rows.
+		// A reader who follows the tenant sees the 'F' row.
 		let rel = ProfileRelation { follower: true, ..Default::default() };
 		let guard = Patch::Value(VIS_VIEWER.to_string());
 		let n = count(&db, tn_id, &vis_count_opts_rel(guard, rel)).await.expect("count");
-		assert_eq!(n, 6, "following adds the 2nd-degree and follower rows");
+		assert_eq!(n, 5, "following adds the follower row");
 	}
 
 	#[tokio::test]
@@ -3076,12 +3075,12 @@ mod tests {
 		let db = test_pool(dir.path()).await;
 		let tn_id = TnId(1);
 		seed_vis_rows(&db, tn_id).await;
-		// Connected satisfies the 2nd-degree/follower OR-arm AND the connected
-		// arm: P, V, own, aud, 2, F, C.
+		// Connected satisfies the follower OR-arm AND the connected
+		// arm: P, V, own, aud, F, C.
 		let rel = ProfileRelation { connected: true, ..Default::default() };
 		let guard = Patch::Value(VIS_VIEWER.to_string());
 		let n = count(&db, tn_id, &vis_count_opts_rel(guard, rel)).await.expect("count");
-		assert_eq!(n, 7, "connected adds the 2nd-degree, follower, and connected rows");
+		assert_eq!(n, 6, "connected adds the follower and connected rows");
 	}
 
 	#[tokio::test]
@@ -3111,7 +3110,7 @@ mod tests {
 
 		// Patch::Undefined (tenant/owner see-all): every seeded POST row counts.
 		let n = count(&db, tn_id, &vis_count_opts(Patch::Undefined)).await.expect("count");
-		assert_eq!(n, 9, "tenant see-all counts every row regardless of visibility");
+		assert_eq!(n, 8, "tenant see-all counts every row regardless of visibility");
 	}
 
 	// The listed-group discovery arm admits a community member (a stored role above

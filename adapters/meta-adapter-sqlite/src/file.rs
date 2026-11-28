@@ -392,7 +392,7 @@ fn push_access_filter(q: &mut sqlx::QueryBuilder<sqlx::Sqlite>, access: &[String
 			// Mirrors the `VisibilityLevel` match in cloudillo-file `access.rs`; the access-matrix
 			// scenario `access_filter_agrees_with_access_endpoint` checks both, exhaustively.
 			"network" => {
-				q.push("(e.visibility IN ('V','2','F','C','S') AND e.channel IS NULL)");
+				q.push("(e.visibility IN ('V','F','C','S') AND e.channel IS NULL)");
 			}
 			"people" => live_user_share(q),
 			"link" => live_link(q),

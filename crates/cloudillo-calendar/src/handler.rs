@@ -694,7 +694,7 @@ pub async fn put_exception(
 	body.recurrence_id = Some(rid);
 	let out = write_object(&app, tn_id, cal_id, body).await?;
 	let resp = ApiResponse::new(out);
-	Ok((StatusCode::CREATED, Json(resp)))
+	Ok((StatusCode::OK, Json(resp)))
 }
 
 pub async fn patch_exception(

@@ -93,23 +93,20 @@ use crate::prelude::*;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PutDocFormat {
-	/// `publisherTag` is the pre-rename key, kept so an older shell's registration still
-	/// carries its publisher.
-	#[serde(rename = "publisherIdTag", alias = "publisherTag")]
+	#[serde(rename = "publisherIdTag")]
 	pub publisher_tag: String,
 	pub app_name: String,
 	/// Encoded document format version, `MMMmmmppp` — three decimal digits for each
 	/// of `major.minor.patch`, so `2.1` patch `42` is `2_001_042`. Registrations are
 	/// ordered by it; see the module docs.
 	pub format_version: Option<i64>,
-	/// `"RTDB"` | `"CRDT"` | `"BLOB"`. `storeTp` is the pre-rename key (see `publisherTag`).
-	#[serde(rename = "storeType", alias = "storeTp")]
+	/// `"RTDB"` | `"CRDT"` | `"BLOB"`.
+	#[serde(rename = "storeType")]
 	pub store_tp: Option<String>,
 	/// Deep-link query param name, e.g. `"nav"`.
 	pub nav_param: Option<String>,
 	pub search: Option<serde_json::Value>,
-	/// `x` is the pre-rename key (see `publisherTag`).
-	#[serde(rename = "extra", alias = "x")]
+	#[serde(rename = "extra")]
 	pub x: Option<serde_json::Value>,
 }
 

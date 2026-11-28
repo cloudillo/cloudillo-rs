@@ -309,13 +309,13 @@ pub async fn publish_site(
 	app.meta_adapter
 		.read_file(tn_id, &body.doc_file_id)
 		.await?
-		.ok_or_else(|| Error::ValidationError("source document not found".into()))?;
+		.ok_or(Error::NotFound)?;
 	// A re-uploaded identical container dedups onto the same content: its id then names several
 	// entries, any public site entry of which will do.
 	let entries =
 		cloudillo_core::file_access::access_entries(&app, tn_id, &body.container_file_id).await?;
 	if entries.is_empty() {
-		return Err(Error::ValidationError("container not found".into()));
+		return Err(Error::NotFound);
 	}
 	if !entries.iter().any(|e| e.preset.as_deref() == Some("site")) {
 		return Err(Error::ValidationError("container is not a site container".into()));
@@ -494,7 +494,7 @@ pub async fn mount_site_doc(
 	app.meta_adapter
 		.read_file(tn_id, &body.doc_file_id)
 		.await?
-		.ok_or_else(|| Error::ValidationError("document not found".into()))?;
+		.ok_or(Error::NotFound)?;
 
 	// One canonical spelling per served path: `/blog` and `/blog/` would both pass the
 	// unique index and then fight over the same prefix.
@@ -551,12 +551,12 @@ pub async fn unmount_site_doc(
 		.meta_adapter
 		.read_site_doc(tn_id, &doc_file_id)
 		.await?
-		.ok_or_else(|| Error::ValidationError("document is not part of the site".into()))?;
+		.ok_or(Error::NotFound)?;
 
 	// Kept for the concurrent-delete case: the read above raced someone else's
 	// unmount of the same document.
 	if !app.meta_adapter.delete_site_mount(tn_id, &doc_file_id).await? {
-		return Err(Error::ValidationError("document is not part of the site".into()));
+		return Err(Error::NotFound);
 	}
 	info!("User {} removed document {} from the site", auth.id_tag, doc_file_id);
 

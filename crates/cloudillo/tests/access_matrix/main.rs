@@ -209,11 +209,12 @@ async fn management() {
 		assert!(status.is_success(), "seed zqm/held on {host}: {status} {body}");
 	}
 	let alice_x = concat!(
-		r#"{"x":{"zqmconn":"zqm","zqmconn.vis":"connected","#,
+		r#"{"extra":{"zqmconn":"zqm","zqmconn.vis":"connected","#,
 		r#""zqmfollow":"zqm","zqmfollow.vis":"follower","#,
+		r#""zqmfollows":"zqm","zqmfollows.vis":"followers","#,
 		r#""zqmbad":"zqm","zqmbad.vis":"zqm-unknown"}}"#,
 	);
-	let club_x = r#"{"x":{"zqmrole":"zqm","zqmrole.vis":"supporter"}}"#;
+	let club_x = r#"{"extra":{"zqmrole":"zqm","zqmrole.vis":"supporter"}}"#;
 	for (host, x) in [(ALICE, alice_x), (CLUB, club_x)] {
 		let r = req(host, Method::PATCH, "/api/me", bearer(owner(host)), Body::from(x));
 		let (status, body) = call(&fx.api, r).await;
@@ -1658,14 +1659,14 @@ async fn room_drives() {
 	let mk = |n: &'static str, v: serde_json::Value| send(n, Method::POST, "/api/files".into(), v);
 	let (st, body) = mk(
 		"owner@club",
-		serde_json::json!({ "fileTp": "FLDR", "fileName": "zqm-room-dir", "channel": room }),
+		serde_json::json!({ "fileType": "FLDR", "fileName": "zqm-room-dir", "channel": room }),
 	)
 	.await;
 	assert!(st.is_success(), "room folder: {st} {body}");
 	let dir = find_str(&body, "id").expect("folder id");
 	let child = |name: &str| {
 		serde_json::json!({
-			"fileTp": "CRDT", "contentType": "cloudillo/quillo", "fileName": name, "parentId": dir,
+			"fileType": "CRDT", "contentType": "cloudillo/quillo", "fileName": name, "parentId": dir,
 		})
 	};
 
@@ -1747,7 +1748,7 @@ async fn room_drives() {
 	let closed = "@club.test~closed-w";
 	let (st, body) = mk(
 		"owner@club",
-		serde_json::json!({ "fileTp": "FLDR", "fileName": "zqm-closed-dir", "channel": closed }),
+		serde_json::json!({ "fileType": "FLDR", "fileName": "zqm-closed-dir", "channel": closed }),
 	)
 	.await;
 	assert!(st.is_success(), "closed-w folder: {st} {body}");
@@ -1791,7 +1792,7 @@ async fn file_change_feed() {
 		assert!(st.is_success(), "{n} creates: {st} {body}");
 		find_str(&body, "id").expect("entry id")
 	};
-	let fldr = |name: &str, parent: Option<&str>| json!({ "fileTp": "FLDR", "fileName": name, "parentId": parent });
+	let fldr = |name: &str, parent: Option<&str>| json!({ "fileType": "FLDR", "fileName": name, "parentId": parent });
 	// Every change under `root` since `since`, all pages.
 	let feed = |host: &'static str, n: &'static str, root: String, since: i64| async move {
 		let mut out = Vec::new();
@@ -2008,7 +2009,7 @@ async fn inherited_shares_take_the_closest_ancestor() {
 	};
 	let mk = |tp: &str, name: &str, parent: Option<&str>| {
 		let v = serde_json::json!({
-			"fileTp": tp, "contentType": "cloudillo/quillo", "fileName": name, "parentId": parent,
+			"fileType": tp, "contentType": "cloudillo/quillo", "fileName": name, "parentId": parent,
 		});
 		async move {
 			let (st, body) = send("owner@alice", Method::POST, "/api/files".into(), v).await;
@@ -2105,7 +2106,7 @@ async fn access_reports_effective_grants() {
 	};
 	let mk = |tp: &str, name: &str, parent: Option<&str>| {
 		let v = serde_json::json!({
-			"fileTp": tp, "contentType": "cloudillo/quillo", "fileName": name, "parentId": parent,
+			"fileType": tp, "contentType": "cloudillo/quillo", "fileName": name, "parentId": parent,
 		});
 		async move {
 			let (st, body) = send("owner@alice", Method::POST, "/api/files".into(), v).await;
@@ -2219,7 +2220,7 @@ async fn browse_filters_keep_the_gates() {
 	};
 	let doc = |name: &str, parent: Option<&str>| {
 		serde_json::json!({
-			"fileTp": "CRDT",
+			"fileType": "CRDT",
 			"contentType": "cloudillo/quillo",
 			"fileName": name,
 			"parentId": parent,
@@ -2227,7 +2228,7 @@ async fn browse_filters_keep_the_gates() {
 	};
 	let dir = |name: &str, parent: Option<&str>| {
 		serde_json::json!({
-			"fileTp": "FLDR",
+			"fileType": "FLDR",
 			"fileName": name,
 			"parentId": parent,
 		})
@@ -2275,7 +2276,7 @@ async fn browse_filters_keep_the_gates() {
 
 	// FC-228: a `closed-w` folder shared `R` to the off-roster supporter.
 	let closed = "@club.test~closed-w";
-	let v = serde_json::json!({ "fileTp": "FLDR", "fileName": "zqm-bf-room", "channel": closed });
+	let v = serde_json::json!({ "fileType": "FLDR", "fileName": "zqm-bf-room", "channel": closed });
 	let room_dir = mk("owner@club", v).await;
 	let room_doc = mk("owner@club", doc("zqm-bf-room-doc", Some(&room_dir))).await;
 	share(club, CLUB, room_dir.clone(), id_tag("m-supporter@club.test"), 'R').await;
@@ -2312,12 +2313,12 @@ async fn subtree_owner_moves_across_drives() {
 		call(&fx.api, req(CLUB, m, &uri, bearer(s), Body::from(v.to_string()))).await
 	};
 	let room = "@club.test~open-contrib";
-	let v = serde_json::json!({ "fileTp": "FLDR", "fileName": "zqm-own-dir", "channel": room });
+	let v = serde_json::json!({ "fileType": "FLDR", "fileName": "zqm-own-dir", "channel": room });
 	let (st, body) = send(Method::POST, "/api/files".into(), v).await;
 	assert!(st.is_success(), "own room folder: {st} {body}");
 	let dir = find_str(&body, "id").expect("id");
 	let v = serde_json::json!({
-		"fileTp": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-own-kid", "parentId": dir,
+		"fileType": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-own-kid", "parentId": dir,
 	});
 	let (st, body) = send(Method::POST, "/api/files".into(), v).await;
 	assert!(st.is_success(), "own child: {st} {body}");
@@ -2344,7 +2345,7 @@ async fn same_drive_moves() {
 	};
 	let mk = |tp: &str, name: &str, parent: Option<&str>| {
 		let v = serde_json::json!({
-			"fileTp": tp, "contentType": "cloudillo/quillo", "fileName": name, "parentId": parent,
+			"fileType": tp, "contentType": "cloudillo/quillo", "fileName": name, "parentId": parent,
 		});
 		async move {
 			let (st, body) = send("owner@alice", Method::POST, "/api/files".into(), v).await;
@@ -2382,7 +2383,14 @@ async fn same_drive_moves() {
 	let doc = mk("CRDT", "zqm-mv-doc", Some(&dir)).await;
 	share("g-folder@alice.test", dir.clone(), 'W').await;
 
+	// An unreadable target answers like a missing one (404); a readable one without Write is 403.
 	let (st, body) = move_to("g-folder@alice.test", &doc, &other).await;
+	assert_eq!(st, StatusCode::NOT_FOUND, "move into a folder it cannot read: {body}");
+	let (st, body) = move_to("g-folder@alice.test", &doc, "zqm-mv-missing").await;
+	assert_eq!(st, StatusCode::NOT_FOUND, "move into a missing folder: {body}");
+	let readable = mk("FLDR", "zqm-mv-readable", None).await;
+	share("g-folder@alice.test", readable.clone(), 'R').await;
+	let (st, body) = move_to("g-folder@alice.test", &doc, &readable).await;
 	assert_eq!(st, StatusCode::FORBIDDEN, "move into a folder without Write: {body}");
 	assert_eq!(parent_of(doc.clone()).await.as_deref(), Some(dir.as_str()), "doc unmoved");
 
@@ -2435,8 +2443,9 @@ async fn same_drive_moves() {
 	}
 	assert_eq!(parent_of(dir.clone()).await, None, "dir unmoved");
 
-	// Out of the trash into a folder the caller cannot write. An Admin grantee still sees the
-	// trashed entry (a Write grantee gets 404, so it never reaches the target check).
+	// Out of the trash into a folder the caller cannot write: an unreadable target is 404, a
+	// readable one without Write is 403. An Admin grantee still sees the trashed entry (a Write
+	// grantee gets 404, so it never reaches the target check).
 	let loose = mk("CRDT", "zqm-mv-trashed", None).await;
 	share("g-admin@alice.test", loose.clone(), 'A').await;
 	let (st, body) =
@@ -2444,7 +2453,10 @@ async fn same_drive_moves() {
 			.await;
 	assert!(st.is_success(), "trash: {st} {body}");
 	let (st, body) = move_to("g-admin@alice.test", &loose, &other).await;
-	assert_eq!(st, StatusCode::FORBIDDEN, "leave the trash into a non-writable folder: {body}");
+	assert_eq!(st, StatusCode::NOT_FOUND, "leave the trash into an unreadable folder: {body}");
+	share("g-admin@alice.test", readable.clone(), 'R').await;
+	let (st, body) = move_to("g-admin@alice.test", &loose, &readable).await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "leave the trash into a folder without Write: {body}");
 	assert_eq!(parent_of(loose).await.as_deref(), Some("__trash__"), "still trashed");
 
 	// A move to the root is a create there: a folder-scoped write link stays inside its folder,
@@ -2496,7 +2508,7 @@ async fn patch_status_is_lifecycle_gated() {
 	};
 	let mk = |tp: &str, name: &str, parent: Option<&str>| {
 		let v = serde_json::json!({
-			"fileTp": tp, "contentType": "cloudillo/quillo", "fileName": name, "parentId": parent,
+			"fileType": tp, "contentType": "cloudillo/quillo", "fileName": name, "parentId": parent,
 		});
 		async move {
 			let (st, body) = send("owner@alice", Method::POST, "/api/files".into(), v).await;
@@ -2604,7 +2616,7 @@ async fn duplicating_a_tree_part_is_refused_and_writes_nothing() {
 		call(&fx.api, req(ALICE, Method::POST, uri, bearer(owner), Body::from(v.to_string())))
 	};
 	let doc = serde_json::json!({
-		"fileTp": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-m4-doc"
+		"fileType": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-m4-doc"
 	});
 	let (st, body) = send("/api/files", doc).await;
 	assert!(st.is_success(), "doc: {st} {body}");
@@ -4262,7 +4274,7 @@ async fn doc_link_stays_inside_its_tree_and_drive() {
 		call(&fx.api, r).await
 	};
 	let doc_json = serde_json::json!({
-		"fileTp": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-h1-doc"
+		"fileType": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-h1-doc"
 	});
 	let (st, body) = post(owner, ALICE, doc_json).await;
 	assert!(st.is_success(), "doc: {st} {body}");
@@ -4321,14 +4333,14 @@ async fn doc_link_stays_inside_its_tree_and_drive() {
 	let club_room = "@club.test~mods";
 	let club_owner = subj("owner@club");
 	let doc_json = serde_json::json!({
-		"fileTp": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-h1-club-doc",
+		"fileType": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-h1-club-doc",
 		"channel": club_room
 	});
 	let (st, body) = post(club_owner, CLUB, doc_json).await;
 	assert!(st.is_success(), "club doc: {st} {body}");
 	let club_doc = find_str(&body, "contentId").expect("club doc contentId");
 	let child = serde_json::json!({
-		"fileTp": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-h1-child",
+		"fileType": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-h1-child",
 		"rootId": club_doc
 	});
 	for n in ["m-contributor@club.test", "stranger@club.test", "sharelink-w@club"] {
@@ -5095,7 +5107,7 @@ async fn room_doc_meta_joins_its_drive() {
 	};
 	let room = "@club.test~open-contrib";
 	let v = serde_json::json!({
-		"fileTp": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-meta-doc",
+		"fileType": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-meta-doc",
 		"channel": room,
 	});
 	let (st, body) = send(Method::POST, "/api/files".into(), v).await;
@@ -5571,7 +5583,7 @@ async fn mirror_badge_follows_the_live_grant() {
 /// Create a file on alice as its owner (`POST /api/files`): its `id` (entry id).
 async fn owner_creates(fx: &Fixture, tp: &str, name: &str, parent: Option<&str>) -> String {
 	let v = serde_json::json!({
-		"fileTp": tp, "contentType": "cloudillo/quillo", "fileName": name, "parentId": parent,
+		"fileType": tp, "contentType": "cloudillo/quillo", "fileName": name, "parentId": parent,
 	});
 	let owner = fx.subject("owner@alice");
 	let r = req(ALICE, Method::POST, "/api/files", bearer(owner), Body::from(v.to_string()));
@@ -5637,21 +5649,12 @@ async fn access_filter_agrees_with_access_endpoint() {
 	let fixture = |v: V| match v {
 		V::Public => "tenant-blob-p-active",
 		V::Verified => "tenant-blob-v-active",
-		V::SecondDegree => "tenant-blob-2-active",
 		V::Follower => "tenant-blob-f-active",
 		V::Connected => "tenant-blob-c-active",
 		V::Subscribed => "tenant-blob-s-active",
 		V::Direct => "tenant-blob-d-active",
 	};
-	let levels = [
-		V::Public,
-		V::Verified,
-		V::SecondDegree,
-		V::Follower,
-		V::Connected,
-		V::Subscribed,
-		V::Direct,
-	];
+	let levels = [V::Public, V::Verified, V::Follower, V::Connected, V::Subscribed, V::Direct];
 	let objects = levels.map(|v| (ALICE, fixture(v))).into_iter().chain([
 		(ALICE, "folderchild-blob-d-active"),
 		(CLUB, "tenant-blob-d-active"),
@@ -5677,7 +5680,7 @@ async fn access_filter_agrees_with_access_endpoint() {
 			"owner" => "private",
 			"members" | "room" => "audience",
 			"public" => "public",
-			"verified" | "secondDegree" | "followers" | "connected" | "subscribed" => "network",
+			"verified" | "followers" | "connected" | "subscribed" => "network",
 			other => panic!("FC-252 {name}@{host}: unmapped audience {other}: {b}"),
 		};
 		let uri = format!("/api/files?contentId={id}&access={filter}");
@@ -5833,6 +5836,34 @@ async fn subject_bridge_and_subscriber_status() {
 			.await
 			.unwrap_or_default();
 		assert_eq!(rows.contains_key(invt), want, "{id}: {who} lists the INVT");
+	}
+}
+
+/// A Subscribed action admits its audience (`abac::check_visibility`'s audience clause): the
+/// audience reads it (FC-279); a follower (FC-280) and a stranger (FC-281) do not. Exercises the
+/// action GET path, whose `audience_tag` attribute `cloudillo_action::perm` builds.
+#[tokio::test]
+async fn subscribed_audience_reads() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let direct = fx.subject("direct@alice.test").facts.id_tag.clone().unwrap();
+	let id = "a1~zqm-sub-aud";
+	let a = cloudillo::meta_adapter::Action {
+		visibility: Some('S'),
+		audience_tag: Some(direct.as_str()),
+		..row(id, "POST", ALICE)
+	};
+	seed_row(fx, alice, &a, None).await;
+	let uri = format!("/api/actions/{id}");
+	for (rule, who, want) in [
+		("FC-279", "direct@alice.test", Actual::Allow),
+		("FC-280", "follower@alice.test", Actual::Deny),
+		("FC-281", "stranger@alice.test", Actual::Deny),
+	] {
+		let s = fx.subject(who);
+		let (st, b) = call(&fx.api, req(ALICE, Method::GET, &uri, bearer(s), Body::empty())).await;
+		assert_eq!(ops::status_class(st), want, "{rule}: {who} on a Subscribed action: {st} {b}");
 	}
 }
 

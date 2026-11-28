@@ -93,7 +93,7 @@ pub async fn get_container_content(
 		let vis_level = VisibilityLevel::from_char(file.visibility);
 		let visibility: Box<str> = vis_level.as_str().into();
 
-		// Only the SecondDegree/Follower/Connected rungs consult these, and ABAC's read
+		// Only the Follower/Connected rungs consult these, and ABAC's read
 		// branch returns on `access_level.can_read()` before reaching them at all — so on
 		// the app/site asset path this query almost never changes the answer. Same guard
 		// `file_access::check_file_access` applies.

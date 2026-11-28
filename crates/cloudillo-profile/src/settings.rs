@@ -42,12 +42,27 @@ fn badge_key_ok(key: &str) -> bool {
 	})
 }
 
-fn validate_visibility(v: &SettingValue) -> ClResult<()> {
+fn validate_section_visibility(v: &SettingValue) -> ClResult<()> {
 	match v {
 		SettingValue::String(s) if SectionVisibility::parse(s).is_some() => Ok(()),
 		_ => Err(Error::ValidationError(
 			"Visibility must be public, verified, follower, connected or a role".into(),
 		)),
+	}
+}
+
+/// Post visibility words for `profile.default_visibility` / `profile.visibility_cap`.
+fn validate_post_visibility(v: &SettingValue) -> ClResult<()> {
+	match v {
+		SettingValue::String(s)
+			if cloudillo_types::api_enums::visibility::from_word(s)
+				.is_some_and(|c| matches!(c, 'P' | 'C' | 'F')) =>
+		{
+			Ok(())
+		}
+		_ => {
+			Err(Error::ValidationError("Visibility must be public, connected or followers".into()))
+		}
 	}
 }
 
@@ -66,38 +81,22 @@ pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 	// Default post visibility
 	registry.register(
 		SettingDefinition::builder("profile.default_visibility")
-			.description("Default visibility for new posts (P=Public, C=Connected, F=Followers)")
-			.default(SettingValue::String("F".into()))
+			.description("Default visibility for new posts: public, connected or followers")
+			.default(SettingValue::String("followers".into()))
 			.scope(SettingScope::Tenant)
 			.permission(PermissionLevel::User)
-			.validator(|v| {
-				if let SettingValue::String(s) = v
-					&& ["P", "C", "F"].contains(&s.as_str())
-				{
-					return Ok(());
-				}
-				Err(Error::ValidationError("Visibility must be P, C, or F".into()))
-			})
+			.validator(validate_post_visibility)
 			.build()?,
 	)?;
 
 	// Maximum allowed visibility for posts (used to cap community member posts)
 	registry.register(
 		SettingDefinition::builder("profile.visibility_cap")
-			.description(
-				"Maximum allowed visibility for posts (P=Public, F=Followers, C=Connected)",
-			)
-			.default(SettingValue::String("P".into()))
+			.description("Maximum allowed visibility for posts: public, followers or connected")
+			.default(SettingValue::String("public".into()))
 			.scope(SettingScope::Tenant)
 			.permission(PermissionLevel::User)
-			.validator(|v| {
-				if let SettingValue::String(s) = v
-					&& ["P", "F", "C"].contains(&s.as_str())
-				{
-					return Ok(());
-				}
-				Err(Error::ValidationError("Visibility cap must be P, F, or C".into()))
-			})
+			.validator(validate_post_visibility)
 			.build()?,
 	)?;
 
@@ -122,7 +121,7 @@ pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 			.default(SettingValue::String("connected".into()))
 			.scope(SettingScope::Tenant)
 			.permission(PermissionLevel::User)
-			.validator(validate_visibility)
+			.validator(validate_section_visibility)
 			.build()?,
 	)?;
 	for (typ, what) in [("person", "person connections (members)"), ("community", "communities")] {
@@ -132,7 +131,7 @@ pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 				.scope(SettingScope::Tenant)
 				.permission(PermissionLevel::User)
 				.optional(true)
-				.validator(validate_visibility)
+				.validator(validate_section_visibility)
 				.build()?,
 		)?;
 	}
@@ -259,6 +258,16 @@ mod tests {
 		assert!(v(serde_json::json!(["Club.Test:STD"])).is_err(), "non-canonical idTag");
 		assert!(v(serde_json::json!(["club.test:XYZ"])).is_err(), "unknown slot");
 		assert!(validate_badges(&SettingValue::String("a.test:STD".into())).is_err(), "not array");
+	}
+
+	#[test]
+	fn post_visibility_takes_words_not_letters() {
+		for w in ["public", "connected", "followers"] {
+			assert!(validate_post_visibility(&SettingValue::String(w.into())).is_ok(), "{w}");
+		}
+		for bad in ["P", "F", "C", "follower", "direct"] {
+			assert!(validate_post_visibility(&SettingValue::String(bad.into())).is_err(), "{bad}");
+		}
 	}
 }
 

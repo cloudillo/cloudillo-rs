@@ -38,6 +38,8 @@ use cloudillo_types::utils::is_control_or_invisible;
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionView {
+	/// The version's content id (`FileView.contentId`).
+	#[serde(rename = "contentId")]
 	pub file_id: Box<str>,
 	/// `None` for the current row.
 	pub replaced_at: Option<ApiTime>,

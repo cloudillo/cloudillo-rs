@@ -1282,6 +1282,7 @@ fn fileshare_definition() -> ActionDefinition {
 							items: None,
 						},
 					);
+					// Federation wire key (FSHR content): stays `fileTp` although REST says `fileType`.
 					props.insert(
 						"fileTp".to_string(),
 						SchemaField {

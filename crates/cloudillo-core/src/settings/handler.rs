@@ -28,8 +28,8 @@ use cloudillo_types::{
 pub struct SettingResponse {
 	pub key: String,
 	pub value: SettingValue,
-	pub scope: String,
-	pub permission: String,
+	pub scope: SettingScope,
+	pub permission: PermissionLevel,
 	pub description: String,
 }
 
@@ -41,8 +41,8 @@ impl SettingResponse {
 		Self {
 			key,
 			value,
-			scope: format!("{:?}", definition.scope),
-			permission: format!("{:?}", definition.permission),
+			scope: definition.scope,
+			permission: definition.permission,
 			description: definition.description.clone(),
 		}
 	}

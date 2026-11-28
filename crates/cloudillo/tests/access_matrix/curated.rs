@@ -766,7 +766,7 @@ pub const FC: &[Row] = &[
 		Call(
 			"POST",
 			"/api/files",
-			r#"{"fileTp":"CRDT","contentType":"cloudillo/quillo","fileName":"zqm-part","rootId":"{obj}"}"#,
+			r#"{"fileType":"CRDT","contentType":"cloudillo/quillo","fileName":"zqm-part","rootId":"{obj}"}"#,
 		),
 		"Allow",
 	),
@@ -1118,7 +1118,7 @@ const BDG_STD_NO_EXP: Route = Call(
 const BDG_STD_FAR_EXP: Route = Call(
 	"POST",
 	"/api/actions",
-	r#"{"type":"BDG:STD","audienceTag":"m-follower.test","content":{"b":"verified"},"expiresAt":32503680000}"#,
+	r#"{"type":"BDG:STD","audienceTag":"m-follower.test","content":{"b":"verified"},"expiresAt":"3000-01-01T00:00:00Z"}"#,
 );
 const BDG_DEL: Route = Call(
 	"POST",
@@ -1441,7 +1441,8 @@ const RS_LIST: Route = Get("/api/reader-state?kind=P:MSG,A:CONV&include=ref");
 const RS_LIST_BAD_KIND: Route = Get("/api/reader-state?kind=bogus");
 /// `PATCH /api/reader-state/A/{obj}`: a forward-only read watermark (in the past: a future
 /// one is clamped to now).
-const RS_READ: Route = Call("PATCH", "/api/reader-state/A/{obj}", r#"{"readAt":1700000000}"#);
+const RS_READ: Route =
+	Call("PATCH", "/api/reader-state/A/{obj}", r#"{"readAt":"2023-11-14T22:13:20Z"}"#);
 /// Same, the notification level (Watching).
 const RS_NOTIFY: Route = Call("PATCH", "/api/reader-state/A/{obj}", r#"{"notify":"all"}"#);
 /// Same, clearing the notification level back to the kind's default.
@@ -1630,7 +1631,7 @@ const REF_SHARE: Route = Call(
 );
 const REF_WELCOME: Route = Call("POST", "/api/refs", r#"{"type":"welcome"}"#);
 const REF_DEL: Route = Call("DELETE", "/api/refs/zqref-alice-r", "");
-const ME_PATCH: Route = Call("PATCH", "/api/me", r#"{"x":{"zqm":"1"}}"#);
+const ME_PATCH: Route = Call("PATCH", "/api/me", r#"{"extra":{"zqm":"1"}}"#);
 const IDP_STATUS: Route = Call("GET", "/api/me/idp-status", "");
 const ME_IMAGE: Route = Call("PUT", "/api/me/image", "");
 const ME_COVER: Route = Call("PUT", "/api/me/cover", "");
@@ -2117,8 +2118,8 @@ pub const MG: &[Row] = &[
 	// `/api/me/full` sections by tier: `zqmconn` is seeded `connected`.
 	("MG-261", "anon@alice", "", ME_FULL, "Clean"),
 	("MG-262", "stranger@alice", "", ME_FULL, "Clean"),
-	("MG-263", "connected@alice", "", ME_FULL, "Leak:x.zqmconn"),
-	("MG-264", "owner@alice", "", ME_FULL, "Leak:x.zqmconn"),
+	("MG-263", "connected@alice", "", ME_FULL, "Leak:extra.zqmconn"),
+	("MG-264", "owner@alice", "", ME_FULL, "Leak:extra.zqmconn"),
 	// Pinned: the installed-app listing is public (the managing `/api/apps/installed` is not).
 	("MG-265", "anon@alice", "", Get("/api/apps"), "Allow"),
 	// Ref edits and revocation: the named file's share managers (MG-252 for a stranger).
@@ -2400,7 +2401,8 @@ pub const MG: &[Row] = &[
 	("MG-373", "m_contributor@club", "", SITE_UNMOUNT, "Deny"),
 	("MG-374", "m_contributor@club", "", SITE_ROLLBACK, "Deny"),
 	("MG-375", "m_leader@club", "", SITE_MOUNT, "Allow*"),
-	("MG-376", "m_leader@club", "", SITE_UNMOUNT, "Allow*"),
+	// No `zqm` site doc: past the gate a 404 (a gate refusal is 403).
+	("MG-376", "m_leader@club", "", SITE_UNMOUNT, "404"),
 	("MG-377", "m_leader@club", "", SITE_ROLLBACK, "Allow*"),
 	// Revoking a welcome ref is the tenant's (the Deny runs first, so the Allow is real).
 	("MG-378", "m_leader@club", "", REF_WELCOME2_DEL, "Deny"),
@@ -2528,14 +2530,35 @@ pub const MG: &[Row] = &[
 	// this optional-auth route (the `GUEST6` rule), so it gets the reduced view (MG-128).
 	("MG-487", "sharelink-r@alice", "", REF_FIELDS, "Clean"),
 	("MG-488", "idp-ident@alice", "", REF_FIELDS, "Leak:resourceId"),
-	// `/api/me/full` `x` sections by tier (seeded by the layer): `follower` reaches followers,
+	// `/api/me/full` `x` sections by tier (seeded by the layer): `follower` (role-floor name)
+	// and `followers` (visibility word) both reach followers,
 	// an unknown tier fails closed to the owner tier, a role tier reaches that role and above.
-	("MG-490", "follower@alice", "", Fields("/api/me/full", &["x.zqmfollow"]), "Leak:x.zqmfollow"),
-	("MG-491", "stranger@alice", "", Fields("/api/me/full", &["x.zqmfollow"]), "Clean"),
-	("MG-492", "connected@alice", "", Fields("/api/me/full", &["x.zqmbad"]), "Clean"),
-	("MG-493", "owner@alice", "", Fields("/api/me/full", &["x.zqmbad"]), "Leak:x.zqmbad"),
-	("MG-494", "m_supporter@club", "", Fields("/api/me/full", &["x.zqmrole"]), "Leak:x.zqmrole"),
-	("MG-495", "m_follower@club", "", Fields("/api/me/full", &["x.zqmrole"]), "Clean"),
+	(
+		"MG-490",
+		"follower@alice",
+		"",
+		Fields("/api/me/full", &["extra.zqmfollow"]),
+		"Leak:extra.zqmfollow",
+	),
+	("MG-491", "stranger@alice", "", Fields("/api/me/full", &["extra.zqmfollow"]), "Clean"),
+	(
+		"MG-830",
+		"follower@alice",
+		"",
+		Fields("/api/me/full", &["extra.zqmfollows"]),
+		"Leak:extra.zqmfollows",
+	),
+	("MG-831", "stranger@alice", "", Fields("/api/me/full", &["extra.zqmfollows"]), "Clean"),
+	("MG-492", "connected@alice", "", Fields("/api/me/full", &["extra.zqmbad"]), "Clean"),
+	("MG-493", "owner@alice", "", Fields("/api/me/full", &["extra.zqmbad"]), "Leak:extra.zqmbad"),
+	(
+		"MG-494",
+		"m_supporter@club",
+		"",
+		Fields("/api/me/full", &["extra.zqmrole"]),
+		"Leak:extra.zqmrole",
+	),
+	("MG-495", "m_follower@club", "", Fields("/api/me/full", &["extra.zqmrole"]), "Clean"),
 	// Audit and TOTP: the account reads its own; SADM reads all through the admin routes;
 	// a community leader is not the account (MG-496..506 deny the rest).
 	("MG-507", "owner@alice", "", Get("/api/auth/audit"), "Allow"),
@@ -2637,7 +2660,7 @@ pub const MG: &[Row] = &[
 			"/api/site/mounts",
 			r#"{"docFileId":"f1~zqm-alice-tenant-crdt-d-active","mountPath":"/zqm"}"#,
 		),
-		"400",
+		"404",
 	),
 	// The quota override is SADM's alone (MG-610 covers the rest of [`ADMIN_DENIED`]); set
 	// then clear, so trash keeps no override.
@@ -2938,7 +2961,65 @@ pub const MG: &[Row] = &[
 	("MG-792", "sadm-visit@alice", "", SELF_REVOKE, "Deny"),
 	("MG-793", "stranger@alice", "", SELF_REVOKE, "Deny"),
 	("MG-794", "anon@alice", "", SELF_REVOKE, "Deny"),
+	// A move/restore target folder answers 404 whether it is missing or merely unreadable, so
+	// the write gate's 403 never confirms it exists. `g_write` writes the tenant BLOB but holds
+	// no share on the Direct canonical folder.
+	("MG-822", "owner@alice", "tenant-blob-d-active@alice", MOVE_TO_MISSING, "404"),
+	("MG-823", "g_write@alice", "tenant-blob-d-active@alice", MOVE_TO_MISSING, "404"),
+	("MG-824", "g_write@alice", "tenant-blob-d-active@alice", MOVE_TO_FOLDER, "404"),
+	("MG-825", "owner@alice", "tenant-blob-p-trashed@alice", RESTORE_TO_MISSING, "404"),
+	// Restore is the tenant's (FC-08), and every subject that may restore reads every folder,
+	// so "exists but unreadable" is unreachable here; a guest naming that folder is refused at
+	// the lifecycle gate before any parent lookup.
+	("MG-826", "g_write@alice", "tenant-blob-p-trashed@alice", RESTORE_TO_FOLDER, "Deny"),
+	// A new tree part under a missing root is 404, and an unreadable root answers like a missing
+	// one (`check_tree_root`), so the 403 never confirms it exists. A stranger never gets that
+	// far: the create gate refuses it first (MG-828).
+	("MG-827", "owner@alice", "", PART_UNDER_MISSING, "404"),
+	("MG-828", "stranger@alice", "root@alice", PART_UNDER_OBJ, "403"),
+	("MG-832", "m_moderator@club", "cur-chan-closed-w-crdt@club", PART_UNDER_OBJ, "404"),
+	// Mounting a document that does not exist: past the leader gate, a 404.
+	("MG-829", "m_leader@club", "", MOUNT_MISSING, "404"),
+	// Share links and `idp_` keys carry alice's id_tag without being alice.
+	("MG-833", "sharelink-r@alice", "tenant-blob-d-active@alice", MOVE_TO_FOLDER, "Deny"),
+	("MG-834", "sharelink-w@alice", "tenant-blob-d-active@alice", MOVE_TO_FOLDER, "Deny"),
+	("MG-835", "idp-key@alice", "tenant-blob-d-active@alice", MOVE_TO_FOLDER, "Deny"),
+	("MG-836", "sharelink-r@alice", "tenant-blob-p-trashed@alice", RESTORE_TO_FOLDER, "Deny"),
+	("MG-837", "sharelink-w@alice", "tenant-blob-p-trashed@alice", RESTORE_TO_FOLDER, "Deny"),
+	("MG-838", "idp-key@alice", "tenant-blob-p-trashed@alice", RESTORE_TO_FOLDER, "Deny"),
+	("MG-839", "sharelink-r@alice", "root@alice", PART_UNDER_OBJ, "Deny"),
+	// The write link is scoped to `root@alice`, so a part under it is allowed by design; under
+	// another root it is refused.
+	("MG-840", "sharelink-w@alice", "tenant-crdt-p-active@alice", PART_UNDER_OBJ, "Deny"),
+	("MG-841", "idp-key@alice", "root@alice", PART_UNDER_OBJ, "Deny"),
+	("MG-842", "sharelink-r@alice", "", MOUNT_MISSING, "Deny"),
+	("MG-843", "sharelink-w@alice", "", MOUNT_MISSING, "Deny"),
+	("MG-844", "idp-key@alice", "", MOUNT_MISSING, "Deny"),
 ];
+
+/// Placement targets: a parent / root that does not exist, alice's Direct canonical folder.
+const MOVE_TO_MISSING: Route = Call("PATCH", "/api/files/{entry}", r#"{"parentId":"zqm-missing"}"#);
+const MOVE_TO_FOLDER: Route =
+	Call("PATCH", "/api/files/{entry}", r#"{"parentId":"f1~zqm-alice-folder-blob-d-active"}"#);
+const RESTORE_TO_MISSING: Route =
+	Call("POST", "/api/files/{entry}/restore", r#"{"parentId":"zqm-missing"}"#);
+const RESTORE_TO_FOLDER: Route = Call(
+	"POST",
+	"/api/files/{entry}/restore",
+	r#"{"parentId":"f1~zqm-alice-folder-blob-d-active"}"#,
+);
+const PART_UNDER_MISSING: Route = Call(
+	"POST",
+	"/api/files",
+	r#"{"fileType":"CRDT","contentType":"cloudillo/quillo","fileName":"zqm-part","rootId":"zqm-missing"}"#,
+);
+const PART_UNDER_OBJ: Route = Call(
+	"POST",
+	"/api/files",
+	r#"{"fileType":"CRDT","contentType":"cloudillo/quillo","fileName":"zqm-part","rootId":"{obj}"}"#,
+);
+const MOUNT_MISSING: Route =
+	Call("POST", "/api/site/mounts", r#"{"docFileId":"zqm-missing","mountPath":"/zqm"}"#);
 
 /// Lifecycle routes on `{entry}`: a rename, a move to the tenant top level, a permanent delete.
 const RENAME: Route = Call("PATCH", "/api/files/{entry}", r#"{"fileName":"zqm-renamed"}"#);
@@ -2964,7 +3045,7 @@ const MOVE_TO_CF: Route = Call(
 );
 /// A CRDT created at the main drive's top level (no parent, no channel).
 const MAIN_CREATE: &str =
-	r#"{"fileTp":"CRDT","contentType":"cloudillo/quillo","fileName":"zqm-drive-main"}"#;
+	r#"{"fileType":"CRDT","contentType":"cloudillo/quillo","fileName":"zqm-drive-main"}"#;
 
 /// The change feed on a folder root (`folder@alice`) the credential cannot read, or holds
 /// scoped to something other than that folder (doc link, doc `file:` key, app token), or as a
@@ -3078,7 +3159,7 @@ const POST_ZQM: Route = Call("POST", "/api/actions", r#"{"type":"POST","content"
 const REF_REGISTER: Route = Call("POST", "/api/refs", r#"{"type":"register"}"#);
 const FORMAT_HELD_DEL: Route = Call("DELETE", "/api/doc-formats/zqm%2Fheld", "");
 const MFA_BOGUS: &str = r#"{"mfaToken":"zqm-bogus","code":"123456"}"#;
-const ME_FULL: Route = Fields("/api/me/full", &["x.zqmconn"]);
+const ME_FULL: Route = Fields("/api/me/full", &["extra.zqmconn"]);
 
 /// `/api/admin/*` routes beyond the two listings, each refused to every [`ADMIN_DENIED`]
 /// credential. Ids continue [`MG`]; bodies are empty, as the gate refuses before any handler.
@@ -4323,7 +4404,7 @@ fn request(s: &Subject, route: Route, tgt: &Tgt) -> Request<Body> {
 		}
 		(ChanUpload(ch), _) => {
 			let body = json!({
-				"fileTp": "CRDT",
+				"fileType": "CRDT",
 				"contentType": "cloudillo/quillo",
 				"fileName": "zqm-chan",
 				"channel": ch,

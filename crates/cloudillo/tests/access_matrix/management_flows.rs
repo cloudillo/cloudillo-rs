@@ -726,7 +726,7 @@ async fn me_patch_edits_the_tenant_record() {
 	let _g = FIXTURE_LOCK.write().await;
 	let fx = setup().await;
 	let leader = fx.subject("m-leader@club.test");
-	let (st, b) = send(fx, leader, Method::PATCH, "/api/me", r#"{"x":{"zqm":"2"}}"#).await;
+	let (st, b) = send(fx, leader, Method::PATCH, "/api/me", r#"{"extra":{"zqm":"2"}}"#).await;
 	assert!(st.is_success(), "leader PATCH /api/me: {st} {b}");
 	assert_eq!(find_str(&b, "idTag").as_deref(), Some(CLUB), "edited record: {b}");
 }
@@ -1507,7 +1507,7 @@ async fn link_share_audit_omits_secret() {
 		.await
 		.unwrap();
 
-	let body = r#"{"fileTp":"CRDT","contentType":"cloudillo/quillo","fileName":"zqm-link"}"#;
+	let body = r#"{"fileType":"CRDT","contentType":"cloudillo/quillo","fileName":"zqm-link"}"#;
 	let (st, b) = send(fx, owner, Method::POST, "/api/files", body).await;
 	let file_id = find_str(&b, "id").unwrap_or_else(|| panic!("create file: {st} {b}"));
 	let link = "zqm-link-secret-0001";
@@ -2118,7 +2118,7 @@ async fn scoped_lifecycle_inside_root() {
 		let (st, b) = send(fx, owner, Method::PATCH, &uri, &up).await;
 		assert!(st.is_success(), "owner moves {a} into the root: {st} {b}");
 		let dir = serde_json::json!({
-			"fileTp": "FLDR", "fileName": format!("zqm-p5-dir-{i}"), "parentId": root,
+			"fileType": "FLDR", "fileName": format!("zqm-p5-dir-{i}"), "parentId": root,
 		});
 		let (st, b) = send(fx, owner, Method::POST, "/api/files", &dir.to_string()).await;
 		let dir = find_str(&b, "id").unwrap_or_else(|| panic!("subfolder: {st} {b}"));
@@ -2892,7 +2892,7 @@ async fn replace_content(
 	content_of(fx, tn, entry).await
 }
 
-/// The `fileId`s of `GET /api/files/{entry}/versions`, newest first.
+/// The `contentId`s of `GET /api/files/{entry}/versions`, newest first.
 async fn versions_of(fx: &Fixture, s: &Subject, entry: &str) -> Vec<String> {
 	let (st, b) = send(fx, s, Method::GET, &format!("/api/files/{entry}/versions"), "").await;
 	assert!(st.is_success(), "versions of {entry}: {st} {b}");
@@ -2900,7 +2900,7 @@ async fn versions_of(fx: &Fixture, s: &Subject, entry: &str) -> Vec<String> {
 		.as_array()
 		.unwrap()
 		.iter()
-		.filter_map(|v| find_str(v, "fileId"))
+		.filter_map(|v| find_str(v, "contentId"))
 		.collect()
 }
 
@@ -3016,7 +3016,7 @@ async fn content_replace_and_versions_flow() {
 	let (st, got) = send(fx, owner, Method::GET, &format!("/api/files/{a}/versions"), "").await;
 	assert!(st.is_success(), "versions: {st} {got}");
 	let rows = got["data"].as_array().unwrap();
-	assert_eq!(find_str(&rows[0], "fileId").as_deref(), Some(a0), "newest version: {got}");
+	assert_eq!(find_str(&rows[0], "contentId").as_deref(), Some(a0), "newest version: {got}");
 	assert!(rows[0]["replacedBy"].is_null(), "share-link replace names nobody: {got}");
 	assert!(rows[1]["replacedBy"].is_string(), "owner restore names the owner: {got}");
 
@@ -3030,8 +3030,8 @@ async fn content_replace_and_versions_flow() {
 	let (st, got) = send(fx, owner, Method::GET, &uri, "").await;
 	assert!(st.is_success(), "versions?current=true: {st} {got}");
 	let rows = got["data"].as_array().unwrap();
-	assert_eq!(find_str(&rows[0], "fileId").as_deref(), Some(b1.as_str()), "current: {got}");
-	let h = rows.iter().find(|v| find_str(v, "fileId").as_deref() == Some(b0)).unwrap();
+	assert_eq!(find_str(&rows[0], "contentId").as_deref(), Some(b1.as_str()), "current: {got}");
+	let h = rows.iter().find(|v| find_str(v, "contentId").as_deref() == Some(b0)).unwrap();
 	assert_eq!(find_str(h, "name").as_deref(), Some("keep"), "name listed: {got}");
 	let (st, body) = send(fx, owner, Method::DELETE, &ver_b0, "").await;
 	assert_eq!(st, StatusCode::CONFLICT, "delete a named version: {body}");

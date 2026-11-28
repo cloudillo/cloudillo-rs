@@ -54,7 +54,7 @@ pub struct ActionToken {
 	/// Flags - capability flags for this action
 	pub f: Option<Box<str>>,
 
-	/// Visibility - P=Public, V=Verified, 2=2ndDegree, F=Follower, C=Connected, None=Direct
+	/// Visibility - P=Public, V=Verified, F=Follower, C=Connected, None=Direct
 	pub v: Option<char>,
 
 	/// Hat - id_tag of the community whose role the issuer acts in (relayed and endorsed by it).

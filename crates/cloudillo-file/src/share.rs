@@ -139,6 +139,16 @@ pub async fn list_shares(
 	Ok((StatusCode::OK, Json(response)))
 }
 
+/// `POST /api/files/{file_id}/shares` body: [`CreateShareEntry`] with `expiresAt` as RFC3339
+/// only (the adapter type's `Timestamp` also takes integers).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateShareRequest {
+	pub expires_at: Option<ApiTime>,
+	#[serde(flatten)]
+	pub entry: CreateShareEntry,
+}
+
 /// POST /api/files/{file_id}/shares — Create a share entry
 pub async fn create_share(
 	State(app): State<App>,
@@ -147,8 +157,9 @@ pub async fn create_share(
 	IdTag(tenant_id_tag): IdTag,
 	tn_id: TnId,
 	Path(file_id): Path<String>,
-	JsonBody(mut input): JsonBody<CreateShareEntry>,
+	JsonBody(req): JsonBody<CreateShareRequest>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<ShareEntry>>)> {
+	let mut input = CreateShareEntry { expires_at: req.expires_at.map(Into::into), ..req.entry };
 	// Authorization before body validation, per the ordering convention in
 	// `cloudillo_core::share_access`.
 	let authority = require_share_manager(&app, tn_id, &file_id, &auth, &tenant_id_tag).await?;

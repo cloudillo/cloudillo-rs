@@ -392,7 +392,7 @@ fn file_req(op: FileOp, f: &FileObj) -> (Method, String, Body) {
 				("RTDB", "cloudillo/todollo")
 			};
 			let body =
-				json!({ "fileTp": tp, "contentType": ct, "fileName": "zqm-new", "parentId": id });
+				json!({ "fileType": tp, "contentType": ct, "fileName": "zqm-new", "parentId": id });
 			(Method::POST, "/api/files".into(), j(body))
 		}
 	}

@@ -61,7 +61,7 @@ struct AccessOwner {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AccessAudience {
-	/// `owner` | `members` | `room` | `shared` | `public` | `verified` | `secondDegree` |
+	/// `owner` | `members` | `room` | `shared` | `public` | `verified` |
 	/// `followers` | `connected` | `subscribed`
 	kind: &'static str,
 	#[serde(skip_serializing_if = "Option::is_none")]

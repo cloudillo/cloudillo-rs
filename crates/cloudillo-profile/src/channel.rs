@@ -45,6 +45,7 @@ pub struct PorchEntry {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PorchAdmin {
+	#[serde(with = "cloudillo_types::api_enums::visibility::opt")]
 	visibility: Option<char>,
 }
 
@@ -64,7 +65,9 @@ pub struct CreateChannelRequest {
 	name: String,
 	title: Option<String>,
 	descr: Option<String>,
-	/// VisibilityLevel char; absent/`null` = Direct (a secret room).
+	/// Visibility word (`api_enums::visibility`): public, verified, followers,
+	/// connected; absent/`null`/`direct` = Direct (a secret room).
+	#[serde(default, with = "cloudillo_types::api_enums::visibility::opt")]
 	visibility: Option<char>,
 	/// Role floor; absent/`null` = `public`.
 	min_role: Option<String>,
@@ -82,7 +85,10 @@ pub struct PatchChannelRequest {
 	title: Patch<String>,
 	#[serde(default)]
 	descr: Patch<String>,
-	#[serde(default)]
+	#[serde(
+		default,
+		deserialize_with = "cloudillo_types::api_enums::visibility::patch::deserialize"
+	)]
 	visibility: Patch<char>,
 	#[serde(default)]
 	min_role: Patch<String>,
@@ -131,8 +137,8 @@ async fn require_room_creator(app: &App, auth: &AuthCtx) -> ClResult<()> {
 }
 
 /// `S` (Subscribed) is left out: a channel has no container subscribers, so it would be Direct.
-fn validate_visibility(c: char) -> ClResult<()> {
-	if matches!(c, 'P' | 'V' | '2' | 'F' | 'C') {
+fn validate_channel_visibility(c: char) -> ClResult<()> {
+	if matches!(c, 'P' | 'V' | 'F' | 'C') {
 		Ok(())
 	} else {
 		Err(Error::ValidationError(format!("invalid channel visibility: {c}")))
@@ -243,7 +249,7 @@ pub async fn post_channel(
 		return Err(Error::ValidationError(format!("invalid channel name: {}", req.name)));
 	}
 	if let Some(c) = req.visibility {
-		validate_visibility(c)?;
+		validate_channel_visibility(c)?;
 	}
 	if let Some(r) = &req.min_role {
 		validate_min_role(r)?;
@@ -278,7 +284,7 @@ pub async fn patch_channel(
 		return Err(Error::ValidationError("channel name is immutable".into()));
 	}
 	if let Patch::Value(c) = req.visibility {
-		validate_visibility(c)?;
+		validate_channel_visibility(c)?;
 	}
 	if let Patch::Value(r) = &req.min_role {
 		validate_min_role(r)?;

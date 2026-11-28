@@ -379,7 +379,7 @@ pub struct ReaderState {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchReaderState {
-	#[serde(default, deserialize_with = "deserialize_some")]
+	#[serde(default, deserialize_with = "api_time_some")]
 	pub read_at: Option<Timestamp>,
 	#[serde(default)]
 	pub pinned: Patch<bool>,
@@ -392,17 +392,18 @@ pub struct PatchReaderState {
 	/// `all` | `mentions` | `none` → stored `W` | `T` | `M`; `null` clears (other words → error).
 	#[serde(default, deserialize_with = "crate::api_enums::notify::patch_nullable::deserialize")]
 	pub notify: Patch<char>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "api_time_patch")]
 	pub notify_until: Patch<Timestamp>,
 }
 
-/// A present value must be non-null: `null` fails instead of reading as `None`.
-fn deserialize_some<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
-where
-	D: serde::Deserializer<'de>,
-	T: Deserialize<'de>,
-{
-	T::deserialize(d).map(Some)
+/// A present RFC3339 time (an [`ApiTime`]); `null` fails instead of reading as `None`.
+fn api_time_some<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Timestamp>, D::Error> {
+	ApiTime::deserialize(d).map(|t| Some(t.into()))
+}
+
+/// A [`Patch`] of an RFC3339 time (an [`ApiTime`]).
+fn api_time_patch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Patch<Timestamp>, D::Error> {
+	Patch::<ApiTime>::deserialize(d).map(|p| p.map(Into::into))
 }
 
 /// Options for [`MetaAdapter::list_reader_state`]. Sorted
@@ -901,7 +902,7 @@ pub struct Action<S: AsRef<str>> {
 	pub subject: Option<S>,
 	pub created_at: Timestamp,
 	pub expires_at: Option<Timestamp>,
-	pub visibility: Option<char>, // None: Direct, P: Public, V: Verified, 2: 2nd degree, F: Follower, C: Connected
+	pub visibility: Option<char>, // None: Direct, P: Public, V: Verified, F: Follower, C: Connected
 	pub flags: Option<S>,         // Action flags: R/r (reactions), C/c (comments), O/o (open)
 	pub x: Option<serde_json::Value>, // Extensible metadata (x.role for SUBS, etc.)
 	/// Community whose hat the issuer wore (the signed `h` claim).
@@ -1069,7 +1070,7 @@ pub enum ActionId<S: AsRef<str>> {
 }
 
 /// File status enum
-/// Note: Mutability is determined by fileTp (BLOB=immutable, CRDT/RTDB=mutable)
+/// Note: Mutability is determined by the file type (BLOB=immutable, CRDT/RTDB=mutable)
 /// Stored as one char (mapped by hand in the SQLite adapter); serde = REST wire word, the same
 /// table as `api_enums::file_status`.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -1163,7 +1164,7 @@ pub struct FileView {
 	pub status: FileStatus,
 	#[serde(default)]
 	pub tags: Option<Vec<Box<str>>>,
-	/// Stored char (None: Direct, P: Public, V: Verified, 2: 2nd degree, F: Follower,
+	/// Stored char (None: Direct, P: Public, V: Verified, F: Follower,
 	/// C: Connected); wire word via `api_enums::visibility`, `direct` for NULL.
 	#[serialize_always]
 	#[serde(default, with = "crate::api_enums::visibility::opt")]
@@ -1508,7 +1509,7 @@ pub struct CreateFile {
 	pub created_at: Option<Timestamp>,
 	pub tags: Option<Vec<Box<str>>>,
 	pub x: Option<serde_json::Value>,
-	pub visibility: Option<char>, // None: Direct (default), P: Public, V: Verified, 2: 2nd degree, F: Follower, C: Connected
+	pub visibility: Option<char>, // None: Direct (default), P: Public, V: Verified, F: Follower, C: Connected
 	/// Absolute channel (`@tenant~name`); `None` = open floor.
 	pub channel: Option<Box<str>>,
 	/// Managed attachment entry: the action that owns it (removed with that action).
@@ -1540,7 +1541,7 @@ pub struct UpdateFileOptions {
 	// reference's `ref_*` columns and nothing else.
 	#[serde(default, rename = "contentType", skip_deserializing)]
 	pub content_type: Patch<String>,
-	#[serde(default, rename = "fileTp", skip_deserializing)]
+	#[serde(default, rename = "fileType", skip_deserializing)]
 	pub file_tp: Patch<String>,
 	#[serde(default, skip_deserializing)]
 	pub tags: Patch<Vec<String>>,
@@ -2221,7 +2222,8 @@ pub struct Channel {
 	pub name: Box<str>,
 	pub title: Option<Box<str>>,
 	pub descr: Option<Box<str>>,
-	/// VisibilityLevel char; `None` = Direct (a secret room).
+	/// Stored char; wire word, `direct` for `None` (a secret room; `api_enums::visibility`).
+	#[serde(with = "crate::api_enums::visibility::opt")]
 	pub visibility: Option<char>,
 	/// Bare `ROLE_HIERARCHY` name; `None` = `public`.
 	pub min_role: Option<Box<str>>,

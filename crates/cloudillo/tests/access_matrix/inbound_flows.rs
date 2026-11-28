@@ -955,6 +955,97 @@ async fn inbox_async() {
 	assert_eq!(admitted(fx, alice, &action_hash(&bad)).await, Actual::Deny, "IB-24 bad signature");
 }
 
+/// `profile.visibility_cap` bounds an inbound member post: `followers` stores a Public ask as
+/// `F`. The fail-closed branch (an unreadable stored cap caps at `C`) cannot be set through the
+/// settings validator, so it is the unit test `process::tests::visibility_cap_fails_closed`.
+#[tokio::test]
+async fn inbound_visibility_cap() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	let settings = &fx.app.settings;
+	let cap = SettingValue::String("followers".into());
+	settings.set(club, "profile.visibility_cap", cap, &["SADM"]).await.unwrap();
+	let member = issuer(fx, CLUB, Relation::Member, "contributor", "vc-member").await;
+	let mut t = claims(&member, "POST");
+	t.aud = Some(CLUB.into());
+	t.v = Some('P');
+	t.c = Some(json!(format!("{MARK} visibility cap")));
+	let tok = sign(&member, &t);
+	let delivered = deliver(fx, CLUB, &tok).await;
+	let _ = status_of(fx, club, &action_hash(&tok)).await;
+	let stored = fx.app.meta_adapter.get_action(club, &action_hash(&tok)).await.unwrap();
+	settings.delete(club, "profile.visibility_cap").await.unwrap();
+	assert_eq!(delivered, Actual::Allow, "member POST delivered");
+	assert_eq!(stored.map(|a| a.visibility), Some(Some('F')), "public ask capped at followers");
+}
+
+/// A legacy peer's removed second-degree rung (`v: '2'`) is stored as Followers, and so
+/// stays out of a stranger's reach.
+#[tokio::test]
+async fn inbound_legacy_second_degree() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let r = issuer(fx, ALICE, Relation::Connected, "", "ld-conn").await;
+	let mut t = claims(&r, "POST");
+	t.aud = Some(ALICE.into());
+	t.v = Some('2');
+	t.c = Some(json!(format!("{MARK} legacy second degree")));
+	let tok = sign(&r, &t);
+	let hash = action_hash(&tok);
+	let delivered = deliver(fx, ALICE, &tok).await;
+	let _ = status_of(fx, alice, &hash).await;
+	let stored = fx.app.meta_adapter.get_action(alice, &hash).await.unwrap();
+	assert_eq!(delivered, Actual::Allow, "connected POST delivered");
+	assert_eq!(stored.map(|a| a.visibility), Some(Some('F')), "'2' stored as followers");
+
+	let stranger = fx.subject("stranger@alice.test");
+	let uri = format!("/api/actions/{hash}");
+	let (st, b) =
+		call(&fx.api, req(ALICE, Method::GET, &uri, bearer(stranger), Body::empty())).await;
+	assert!(!st.is_success(), "stranger reads a legacy '2' action: {st} {b}");
+}
+
+/// An unknown visibility character (`v: 'X'`) must never read as public: refused or stored,
+/// `VisibilityLevel::from_char` maps it to Direct, so neither a stranger nor a follower reads it.
+#[tokio::test]
+async fn inbound_unknown_visibility() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let r = issuer(fx, ALICE, Relation::Connected, "", "uv-conn").await;
+	let mut t = claims(&r, "POST");
+	t.aud = Some(ALICE.into());
+	t.v = Some('X');
+	t.c = Some(json!(format!("{MARK} unknown visibility")));
+	let tok = sign(&r, &t);
+	let hash = action_hash(&tok);
+	// Exactly one outcome: refused (denied, or no live row), or stored no wider than followers.
+	let delivered = deliver(fx, ALICE, &tok).await;
+	let st = status_of(fx, alice, &hash).await;
+	let stored = fx.app.meta_adapter.get_action(alice, &hash).await.unwrap();
+	match stored {
+		None => assert!(
+			delivered == Actual::Deny || matches!(st.as_deref(), None | Some("D")),
+			"neither refused nor stored: delivered {delivered:?}, status {st:?}"
+		),
+		Some(a) => assert!(
+			matches!(a.visibility, None | Some('F' | 'C')),
+			"unknown stored as {:?}",
+			a.visibility
+		),
+	}
+
+	let uri = format!("/api/actions/{hash}");
+	for who in ["stranger@alice.test", "follower@alice.test"] {
+		let sub = fx.subject(who);
+		let (st, b) =
+			call(&fx.api, req(ALICE, Method::GET, &uri, bearer(sub), Body::empty())).await;
+		assert!(!st.is_success(), "{who} reads an unknown-visibility action: {st} {b}");
+	}
+}
+
 /// Polls (≤ 3 s) for `action_id`'s settled status, `D` included (`get_action` hides it).
 async fn status_of(fx: &Fixture, tn: TnId, action_id: &str) -> Option<String> {
 	let opts = ListActionOptions {
@@ -1587,7 +1678,7 @@ async fn bdg_issue() {
 		.upsert_profile(fx.tenants.club.tn_id, unrelated, &prof(ProfileType::Person))
 		.await
 		.unwrap();
-	let exp = Timestamp::from_now(30 * 86_400).0;
+	let exp = Timestamp::from_now(30 * 86_400).to_iso_string();
 	let bad = || Actual::HarnessError("400".into());
 	let mod_ = "m-moderator@club.test";
 	let to = "m-follower.test";

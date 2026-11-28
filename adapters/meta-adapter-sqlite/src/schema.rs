@@ -451,7 +451,7 @@ async fn migrate_v58_entries(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sql
 /// Initialize the database schema with all required tables and indexes
 pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 	// Current schema version - update this when adding new migrations
-	const CURRENT_DB_VERSION: i64 = 66;
+	const CURRENT_DB_VERSION: i64 = 68;
 
 	let mut tx = db.begin().await?;
 
@@ -666,7 +666,7 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			file_name text,
 			tags json,
 			visibility char(1),			-- NULL: Direct (owner only), P: Public, V: Verified,
-										-- 2: 2nd degree, F: Follower, C: Connected
+										-- F: Follower, C: Connected
 			hidden INTEGER DEFAULT 0,
 			parent_id text,				-- Folder hierarchy: entry_id of the parent folder
 			channel text,				-- Absolute channel `@tenant~name`; NULL => open floor
@@ -886,7 +886,7 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			reposts integer,
 			stat_at INTEGER,				-- Highest created_at of any STAT applied to reactions/comments
 			visibility char(1) NOT NULL DEFAULT 'D',	-- D: Direct (owner only), P: Public, V: Verified,
-														-- 2: 2nd degree, F: Follower, C: Connected
+														-- F: Follower, C: Connected
 			flags text,						-- Action flags: R/r (reactions), C/c (comments), O/o (open)
 			x json,
 			delivery_error text,			-- Sender-side terminal delivery failure, e.g. 'unsupported'
@@ -3327,6 +3327,56 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 		add_column_if_missing(&mut tx, "entry_versions", "saved_by", "text").await?;
 		add_column_if_missing(&mut tx, "entry_versions", "saved_at", "integer").await?;
 		set_db_version(&mut tx, 66).await?;
+	}
+
+	if version < 67 {
+		// Post visibility settings and profile section markers (`<id>.vis` in tenants.x)
+		// switch from P/F/C letters to the API words. The CASE guard keeps `json_each` off
+		// invalid JSON (SQLite does not promise AND short-circuit order); SET only runs on
+		// rows the WHERE matched. The `.vis` letters came from the profile editor's own picker
+		// (pre-rename shell); rewriting them restores the owner's choice, it widens nothing.
+		sqlx::query(
+			"UPDATE settings SET value = CASE value
+				WHEN '\"P\"' THEN '\"public\"'
+				WHEN '\"C\"' THEN '\"connected\"'
+				WHEN '\"F\"' THEN '\"followers\"'
+				ELSE value END
+			 WHERE name IN ('profile.default_visibility', 'profile.visibility_cap')",
+		)
+		.execute(&mut *tx)
+		.await?;
+		sqlx::query(
+			"UPDATE tenants SET x = (
+				SELECT json_group_object(key, CASE
+					WHEN key GLOB '*.vis' AND value = 'P' THEN 'public'
+					WHEN key GLOB '*.vis' AND value = 'F' THEN 'followers'
+					WHEN key GLOB '*.vis' AND value = 'C' THEN 'connected'
+					WHEN type IN ('true', 'false') THEN json(type)
+					WHEN type IN ('object', 'array') THEN json(value)
+					ELSE value END)
+				FROM json_each(tenants.x))
+			 WHERE CASE WHEN json_valid(x) THEN EXISTS (
+				SELECT 1 FROM json_each(tenants.x)
+				WHERE key GLOB '*.vis' AND value IN ('P', 'F', 'C')) ELSE 0 END",
+		)
+		.execute(&mut *tx)
+		.await?;
+		set_db_version(&mut tx, 67).await?;
+	}
+
+	if version < 68 {
+		// The never-built "second degree" rung ('2') is dropped. SQL already gated it exactly
+		// like Followers, so mapping it to 'F' keeps today's effective access.
+		sqlx::query("UPDATE actions SET visibility = 'F' WHERE visibility = '2'")
+			.execute(&mut *tx)
+			.await?;
+		sqlx::query("UPDATE entries SET visibility = 'F' WHERE visibility = '2'")
+			.execute(&mut *tx)
+			.await?;
+		sqlx::query("UPDATE channels SET visibility = 'F' WHERE visibility = '2'")
+			.execute(&mut *tx)
+			.await?;
+		set_db_version(&mut tx, 68).await?;
 	}
 
 	// Unversioned and idempotent: a DB that reached v58 on a pre-rename build still has

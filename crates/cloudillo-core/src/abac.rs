@@ -21,20 +21,17 @@ use std::collections::HashMap;
 /// - None/NULL = Direct (most restrictive, owner + explicit audience only)
 /// - 'P' = Public (anyone, including unauthenticated)
 /// - 'V' = Verified (any authenticated user from any federated instance)
-/// - '2' = 2nd degree (friend of friend, reserved for future voucher token system)
 /// - 'F' = Follower (authenticated user who follows the owner)
 /// - 'C' = Connected (authenticated user who is connected/mutual with owner)
 ///
 /// Hierarchy (from most permissive to most restrictive):
-/// Public > Verified > 2nd Degree > Follower > Connected > Direct
+/// Public > Verified > Follower > Connected > Direct
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VisibilityLevel {
 	/// Anyone can access, including unauthenticated users
 	Public,
 	/// Any authenticated user from any federated instance
 	Verified,
-	/// Friend of friend (2nd degree connection) - reserved for voucher token system
-	SecondDegree,
 	/// Authenticated user who follows the owner
 	Follower,
 	/// Authenticated user who is connected (mutual) with owner
@@ -53,7 +50,6 @@ impl VisibilityLevel {
 		match c {
 			Some('P') => Self::Public,
 			Some('V') => Self::Verified,
-			Some('2') => Self::SecondDegree,
 			Some('F') => Self::Follower,
 			Some('C') => Self::Connected,
 			Some('S') => Self::Subscribed,
@@ -67,7 +63,6 @@ impl VisibilityLevel {
 		match self {
 			Self::Public => Some('P'),
 			Self::Verified => Some('V'),
-			Self::SecondDegree => Some('2'),
 			Self::Follower => Some('F'),
 			Self::Connected => Some('C'),
 			Self::Subscribed => Some('S'),
@@ -77,15 +72,12 @@ impl VisibilityLevel {
 
 	/// Convert to string for attribute lookup
 	pub fn as_str(&self) -> &'static str {
-		match self {
-			Self::Public => "public",
-			Self::Verified => "verified",
-			Self::SecondDegree => "second_degree",
-			Self::Follower => "follower",
-			Self::Connected => "connected",
-			Self::Subscribed => "subscribed",
-			Self::Direct => "direct",
-		}
+		self.to_char().map_or("direct", cloudillo_types::api_enums::visibility::to_word)
+	}
+
+	/// Parse an attribute word (inverse of `as_str`); unknown words are `Direct`.
+	pub fn from_word(s: &str) -> Self {
+		Self::from_char(cloudillo_types::api_enums::visibility::from_word(s))
 	}
 }
 
@@ -94,7 +86,7 @@ impl VisibilityLevel {
 /// Used to determine if a subject meets the visibility requirements.
 /// Higher levels grant access to more restrictive visibility settings.
 ///
-/// Hierarchy: Owner > Connected > Follower > SecondDegree > Verified > Public > None
+/// Hierarchy: Owner > Connected > Follower > Verified > Public > None
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SubjectAccessLevel {
 	/// No authentication or relationship
@@ -104,8 +96,6 @@ pub enum SubjectAccessLevel {
 	Public,
 	/// Authenticated user (has valid JWT from any federated instance)
 	Verified,
-	/// Has voucher token proving 2nd degree connection (future)
-	SecondDegree,
 	/// Follows the resource owner
 	Follower,
 	/// Connected (mutual) with resource owner
@@ -120,7 +110,6 @@ impl SubjectAccessLevel {
 		match visibility {
 			VisibilityLevel::Public => true, // Everyone can access public
 			VisibilityLevel::Verified => self >= Self::Verified,
-			VisibilityLevel::SecondDegree => self >= Self::SecondDegree,
 			VisibilityLevel::Follower => self >= Self::Follower,
 			VisibilityLevel::Connected => self >= Self::Connected,
 			// Both admit only owner/tenant here; subscribers/explicit-audience readers
@@ -136,9 +125,8 @@ impl SubjectAccessLevel {
 		match self {
 			Self::None | Self::Public => Some(&['P']),
 			Self::Verified => Some(&['P', 'V']),
-			Self::SecondDegree => Some(&['P', 'V', '2']),
-			Self::Follower => Some(&['P', 'V', '2', 'F']),
-			Self::Connected => Some(&['P', 'V', '2', 'F', 'C']),
+			Self::Follower => Some(&['P', 'V', 'F']),
+			Self::Connected => Some(&['P', 'V', 'F', 'C']),
 			Self::Owner => None,
 		}
 	}
@@ -209,13 +197,9 @@ pub async fn subject_relation_to_tenant(
 }
 
 /// Whether deciding `vis` needs the profile row at all — the other levels are
-/// answered by `is_real_auth` alone. `SecondDegree` is in the list because
-/// `Verified.can_access(SecondDegree)` is false, so authentication cannot settle it.
+/// answered by `is_real_auth` alone.
 pub fn visibility_needs_relation(vis: VisibilityLevel) -> bool {
-	matches!(
-		vis,
-		VisibilityLevel::SecondDegree | VisibilityLevel::Follower | VisibilityLevel::Connected
-	)
+	matches!(vis, VisibilityLevel::Follower | VisibilityLevel::Connected)
 }
 
 /// Context for checking whether a subject can view an item
@@ -726,19 +710,11 @@ impl PermissionChecker {
 		use tracing::debug;
 
 		// Parse visibility from object attributes
-		// Try char-based first (from "visibility_char"), then fall back to string
+		// Try char-based first (from "visibility_char"), then fall back to the word
 		let visibility = if let Some(vis_char) = object.get("visibility_char") {
 			VisibilityLevel::from_char(vis_char.chars().next())
 		} else if let Some(vis_str) = object.get("visibility") {
-			match vis_str {
-				"public" | "P" => VisibilityLevel::Public,
-				"verified" | "V" => VisibilityLevel::Verified,
-				"second_degree" | "2" => VisibilityLevel::SecondDegree,
-				"follower" | "F" => VisibilityLevel::Follower,
-				"connected" | "C" => VisibilityLevel::Connected,
-				// "direct" or unknown = Direct (secure by default)
-				_ => VisibilityLevel::Direct,
-			}
+			VisibilityLevel::from_word(vis_str)
 		} else {
 			VisibilityLevel::Direct // No visibility = Direct (most restrictive)
 		};
@@ -794,9 +770,10 @@ impl PermissionChecker {
 		// Check if access level meets visibility requirement
 		let allowed = access_level.can_access(visibility);
 
-		// For Direct visibility, also check explicit audience
-		let allowed =
-			if visibility == VisibilityLevel::Direct { allowed || in_audience } else { allowed };
+		// Direct and Subscribed also check explicit audience (as `can_view_item` does)
+		let allowed = allowed
+			|| (matches!(visibility, VisibilityLevel::Direct | VisibilityLevel::Subscribed)
+				&& in_audience);
 
 		debug!(
 			subject = %subject.id_tag,
@@ -886,6 +863,15 @@ impl Default for PermissionChecker {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn visibility_word_round_trip() {
+		use VisibilityLevel as L;
+		for l in [L::Public, L::Verified, L::Follower, L::Connected, L::Subscribed, L::Direct] {
+			assert_eq!(VisibilityLevel::from_word(l.as_str()), l);
+		}
+		assert_eq!(VisibilityLevel::from_word("F"), L::Direct);
+	}
 
 	#[test]
 	fn test_environment_creation() {

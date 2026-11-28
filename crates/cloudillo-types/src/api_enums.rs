@@ -256,7 +256,6 @@ char_words!(
 	visibility, none = Some("direct"), {
 		'P' => "public",
 		'V' => "verified",
-		'2' => "secondDegree",
 		'F' => "followers",
 		'C' => "connected",
 		'S' => "subscribed",
@@ -474,7 +473,7 @@ mod tests {
 	#[test]
 	fn visibility_direct_is_null() -> Result<(), serde_json::Error> {
 		assert_eq!(serde_json::to_string(&V { v: None })?, r#"{"v":"direct"}"#);
-		assert_eq!(serde_json::to_string(&V { v: Some('2') })?, r#"{"v":"secondDegree"}"#);
+		assert_eq!(serde_json::to_string(&V { v: Some('F') })?, r#"{"v":"followers"}"#);
 		assert_eq!(serde_json::from_str::<V>(r#"{"v":"direct"}"#)?.v, None);
 		assert_eq!(serde_json::from_str::<V>(r#"{"v":"public"}"#)?.v, Some('P'));
 		assert!(serde_json::from_str::<V>(r#"{"v":"P"}"#).is_err());

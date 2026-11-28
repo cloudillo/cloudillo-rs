@@ -382,15 +382,8 @@ pub async fn create_action_as(
 	let visibility = visibility.or_else(|| behavior.as_ref().and_then(|b| b.default_visibility));
 
 	// If still unresolved, use user's default setting, then fall back to 'F'
-	let visibility = if visibility.is_some() {
-		visibility
-	} else {
-		// Get user's default visibility setting
-		match app.settings.get_string(tn_id, "profile.default_visibility").await {
-			Ok(default_vis) => default_vis.chars().next(),
-			Err(_) => Some('F'), // Fallback to Followers
-		}
-	};
+	let visibility =
+		if visibility.is_some() { visibility } else { Some(default_visibility(app, tn_id).await?) };
 
 	// Open ('O') actions are promoted to Connected for discoverability — but a
 	// resolved 'S' never is; see `helpers::apply_open_flag_visibility` for why.
@@ -1368,6 +1361,20 @@ fn is_aprv_reply_to_issuer(
 	us: &str,
 ) -> bool {
 	subject_audience == Some(us) && subject_issuer == aud
+}
+
+/// The tenant's `profile.default_visibility` as a char; unset or unreadable falls back to followers.
+pub(crate) async fn default_visibility(app: &App, tn_id: TnId) -> ClResult<char> {
+	match app.settings.get_string(tn_id, "profile.default_visibility").await {
+		Ok(word) => {
+			Ok(cloudillo_types::api_enums::visibility::from_word(&word).unwrap_or_else(|| {
+				warn!("tenant {tn_id}: bad profile.default_visibility {word:?}, using followers");
+				'F'
+			}))
+		}
+		Err(Error::SettingNotFound(_)) => Ok('F'),
+		Err(e) => Err(e),
+	}
 }
 
 #[cfg(test)]

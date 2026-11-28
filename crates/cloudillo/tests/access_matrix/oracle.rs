@@ -63,11 +63,11 @@ const CONTRIBUTOR: usize = 3;
 const MODERATOR: usize = 4;
 const LEADER: usize = 5;
 
-/// Subject visibility levels (`Public < Verified < 2nd < Follower < Connected`).
+/// Subject visibility levels (`Public < Verified < Follower < Connected`).
 const PUBLIC: u8 = 0;
 const VERIFIED: u8 = 1;
-const FOLLOWER: u8 = 3;
-const CONNECTED: u8 = 4;
+const FOLLOWER: u8 = 2;
+const CONNECTED: u8 = 3;
 
 /// Holds a `SUBS` row on every seeded container (`fixture::remote("subscriber")`).
 const SUBSCRIBER: &str = "subscriber.test";
@@ -168,11 +168,10 @@ fn gate<'a>(s: &'a SubjectFacts, op: &Op) -> Result<Who<'a>, &'static str> {
 /// Required subject level of a visibility char; `None` = Direct (`S`/NULL/unknown on files).
 fn vis_need(v: Option<char>) -> Option<u8> {
 	match v {
-		Some('P') => Some(0),
-		Some('V') => Some(1),
-		Some('2') => Some(2),
-		Some('F') => Some(3),
-		Some('C') => Some(4),
+		Some('P') => Some(PUBLIC),
+		Some('V') => Some(VERIFIED),
+		Some('F') => Some(FOLLOWER),
+		Some('C') => Some(CONNECTED),
 		_ => None,
 	}
 }

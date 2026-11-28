@@ -26,9 +26,8 @@ use serde_json::json;
 
 use crate::fixture::{CHANNELS, CLUB, RemoteId, Remotes, Tenant, Tenants, sign};
 
-/// Visibility axis: `P V 2 F C S` and Direct (`None`).
-pub const VIS: [Option<char>; 7] =
-	[Some('P'), Some('V'), Some('2'), Some('F'), Some('C'), Some('S'), None];
+/// Visibility axis: `P V F C S` and Direct (`None`).
+pub const VIS: [Option<char>; 6] = [Some('P'), Some('V'), Some('F'), Some('C'), Some('S'), None];
 
 /// Committed minimal app package (one `index.html` entry).
 const APKG: &[u8] = include_bytes!("fixtures/app.apkg");
@@ -636,7 +635,14 @@ pub async fn seed_pim(api: &axum::Router, subjects: &[crate::subjects::Subject])
 		}
 	}
 	let uri = format!("/api/calendars/1/objects/zqm-ev1/exceptions/{PIM_RID}");
-	send(Method::PUT, alice, uri, json!({ "event": event(None) })).await;
+	// The first PUT creates the exception, the second replaces it: both answer 200.
+	for step in ["create", "replace"] {
+		let body = Body::from(json!({ "event": event(None) }).to_string());
+		let r =
+			crate::fixture::req(&alice.host, Method::PUT, &uri, crate::ops::bearer(alice), body);
+		let (status, body) = crate::fixture::call(api, r).await;
+		assert_eq!(status, axum::http::StatusCode::OK, "exception {step}: {body}");
+	}
 }
 
 /// Derive every fact of a file object from its spec (pure).

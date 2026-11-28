@@ -358,7 +358,7 @@ pub struct Profile {
 	pub keys: Vec<crate::auth_adapter::AuthKey>,
 	/// Extensible metadata (profile sections, tab config, etc.). Ordered, so the `/me/full`
 	/// ETag hashed over it is stable. Read tolerantly: non-string values are dropped.
-	#[serde(default, deserialize_with = "string_values_only")]
+	#[serde(default, rename = "extra", deserialize_with = "string_values_only")]
 	pub x: Option<BTreeMap<String, String>>,
 	/// A community's partner communities: connected peers holding a hat contract for our
 	/// members. `None` = not a community; `Some([])` = no contracted partners.
@@ -477,7 +477,7 @@ pub struct ProfilePatch {
 	#[serde(default)]
 	pub name: Patch<String>,
 	/// Extensible metadata fields (partial merge: existing keys preserved, null deletes)
-	#[serde(default)]
+	#[serde(default, rename = "extra")]
 	pub x: Option<HashMap<String, Option<String>>>,
 }
 
@@ -538,6 +538,7 @@ pub struct ProfileView {
 	/// The tenant account's own UI preference: served to the tenant itself only.
 	pub hats: Option<Vec<String>>,
 	/// Extensible metadata (profile sections, tab config, etc.)
+	#[serde(rename = "extra")]
 	pub x: Option<HashMap<String, String>>,
 }
 

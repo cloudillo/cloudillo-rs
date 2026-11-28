@@ -68,8 +68,9 @@ async fn api_created_files_are_active() {
 	let _g = FIXTURE_LOCK.read().await;
 	let fx = setup().await;
 	let author = "m-contributor@club.test";
-	let folder = post_file(fx, author, &json!({ "fileTp": "FLDR", "fileName": "lc-folder" })).await;
-	let doc = json!({ "fileTp": "CRDT", "fileName": "lc-doc", "parentId": folder });
+	let folder =
+		post_file(fx, author, &json!({ "fileType": "FLDR", "fileName": "lc-folder" })).await;
+	let doc = json!({ "fileType": "CRDT", "fileName": "lc-doc", "parentId": folder });
 	let doc = post_file(fx, author, &doc).await;
 
 	let reader = "m-supporter@club.test";
@@ -88,7 +89,7 @@ async fn api_created_files_are_active() {
 async fn hatted_contributor_creates_file() {
 	let _g = FIXTURE_LOCK.read().await;
 	let fx = setup().await;
-	post_file(fx, "hatted@club", &json!({ "fileTp": "CRDT", "contentType": "cloudillo/quillo" }))
+	post_file(fx, "hatted@club", &json!({ "fileType": "CRDT", "contentType": "cloudillo/quillo" }))
 		.await;
 }
 
@@ -134,7 +135,7 @@ async fn trash_reaches_descendants_on_the_shared_access_path() {
 		assert!(res.is_ok(), "{id}: the owner manages it");
 	}
 
-	let body = json!({ "fileTp": "FLDR", "fileName": "lc-new", "parentId": sub });
+	let body = json!({ "fileType": "FLDR", "fileName": "lc-new", "parentId": sub });
 	let (status, res) = send(fx, ALICE, "owner@alice", Method::POST, "/api/files", &body).await;
 	assert_eq!(status, StatusCode::FORBIDDEN, "no child below a trashed folder: {res}");
 }
