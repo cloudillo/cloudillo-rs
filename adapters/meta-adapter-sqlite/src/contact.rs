@@ -21,7 +21,7 @@ use cloudillo_types::{
 };
 use sqlx::{Row, SqlitePool};
 
-use crate::utils::{Db, escape_like, push_patch};
+use crate::utils::{Db, conflict_on_unique, escape_like, push_patch};
 
 // Address Books //
 //***************//
@@ -42,15 +42,7 @@ pub async fn create_address_book(
 	.bind(description)
 	.fetch_one(db)
 	.await
-	.map_err(|e| {
-		if let sqlx::Error::Database(dbe) = &e
-			&& dbe.is_unique_violation()
-		{
-			return Error::Conflict(format!("Address book '{name}' already exists"));
-		}
-		error!("DB: {e}");
-		Error::DbError
-	})?;
+	.map_err(|e| conflict_on_unique(&e, || format!("Address book '{name}' already exists")))?;
 
 	Ok(AddressBook {
 		ab_id: row.get::<i64, _>("ab_id").cast_unsigned(),
@@ -153,7 +145,12 @@ pub async fn update_address_book(
 	query.push(" WHERE tn_id = ").push_bind(tn_id.0);
 	query.push(" AND ab_id = ").push_bind(ab_id.cast_signed());
 
-	let res = query.build().execute(db).await.db()?;
+	let res = query.build().execute(db).await.map_err(|e| {
+		conflict_on_unique(&e, || {
+			let name = patch.name.value().map_or("", String::as_str);
+			format!("Address book '{name}' already exists")
+		})
+	})?;
 
 	if res.rows_affected() == 0 {
 		return Err(Error::NotFound);

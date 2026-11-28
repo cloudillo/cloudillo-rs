@@ -202,6 +202,17 @@ pub(crate) fn inspect(err: &sqlx::Error) {
 	warn!("DB: {:#?}", err);
 }
 
+/// `Conflict(msg())` for a UNIQUE violation, else a logged `DbError`.
+pub(crate) fn conflict_on_unique(e: &sqlx::Error, msg: impl FnOnce() -> String) -> Error {
+	if let sqlx::Error::Database(dbe) = e
+		&& dbe.is_unique_violation()
+	{
+		return Error::Conflict(msg());
+	}
+	error!("DB: {e}");
+	Error::DbError
+}
+
 /// `inspect_err(inspect)` + map-to-`DbError` in one step. `inspect` does not log
 /// `RowNotFound` (the normal outcome of an optional query), but `.db()` still maps
 /// it to `Error::DbError` — i.e. HTTP 500. Use `map_res` instead when a missing row

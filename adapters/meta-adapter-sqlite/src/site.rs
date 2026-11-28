@@ -268,16 +268,9 @@ pub async fn upsert_mount(
 /// saying nothing. Same message shape as the pre-check, minus the document name — the
 /// losing writer never read the row that beat it.
 fn mount_conflict(err: &sqlx::Error, mount_path: &str) -> Error {
-	crate::utils::inspect(err);
-	if err
-		.as_database_error()
-		.is_some_and(sqlx::error::DatabaseError::is_unique_violation)
-	{
-		return Error::Conflict(format!(
-			"mount path {mount_path} is already served by another document"
-		));
-	}
-	Error::DbError
+	crate::utils::conflict_on_unique(err, || {
+		format!("mount path {mount_path} is already served by another document")
+	})
 }
 
 /// Take a document out of the site. `false` when there was no such row.
