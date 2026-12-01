@@ -332,10 +332,7 @@ impl Request {
 		debug!(status = %res.status(), "federated GET response");
 		match res.status() {
 			StatusCode::OK => Self::collect_body(res.into_body()).await,
-			StatusCode::NOT_FOUND => Err(Error::NotFound),
-			StatusCode::GONE => Err(Error::Gone),
-			StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Error::PermissionDenied),
-			code => Err(Error::NetworkError(format!("unexpected HTTP status: {}", code))),
+			code => Err(Self::status_error(code, None)),
 		}
 	}
 
@@ -363,9 +360,7 @@ impl Request {
 				let stream = res.into_body().into_data_stream().map_err(std::io::Error::other);
 				Ok(tokio_util::io::StreamReader::new(stream))
 			}
-			StatusCode::NOT_FOUND => Err(Error::NotFound),
-			StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Error::PermissionDenied),
-			code => Err(Error::NetworkError(format!("unexpected HTTP status: {}", code))),
+			code => Err(Self::status_error(code, None)),
 		}
 	}
 
@@ -404,10 +399,7 @@ impl Request {
 				let parsed: Res = serde_json::from_slice(&bytes)?;
 				Ok(parsed)
 			}
-			StatusCode::NOT_FOUND => Err(Error::NotFound),
-			StatusCode::GONE => Err(Error::Gone),
-			StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Error::PermissionDenied),
-			code => Err(Error::NetworkError(format!("unexpected HTTP status: {}", code))),
+			code => Err(Self::status_error(code, None)),
 		}
 	}
 
@@ -469,9 +461,7 @@ impl Request {
 				let parsed: Res = serde_json::from_slice(&bytes)?;
 				Ok(ConditionalResult::Modified { data: parsed, etag: new_etag })
 			}
-			StatusCode::NOT_FOUND => Err(Error::NotFound),
-			StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Error::PermissionDenied),
-			code => Err(Error::NetworkError(format!("unexpected HTTP status: {}", code))),
+			code => Err(Self::status_error(code, None)),
 		}
 	}
 
@@ -495,12 +485,10 @@ impl Request {
 				let parsed: Res = serde_json::from_slice(&bytes)?;
 				Ok(parsed)
 			}
-			StatusCode::NOT_FOUND => Err(Error::NotFound),
-			StatusCode::FORBIDDEN => Err(Error::PermissionDenied),
 			StatusCode::UNPROCESSABLE_ENTITY => Err(Error::ValidationError(
 				"IDP registration failed - validation error".to_string(),
 			)),
-			code => Err(Error::NetworkError(format!("unexpected HTTP status: {}", code))),
+			code => Err(Self::status_error(code, None)),
 		}
 	}
 
@@ -532,12 +520,28 @@ impl Request {
 
 	/// The federation status contract for a non-2xx response. 4xx is terminal (400/413/422 →
 	/// `ValidationError`, 422 `E-FED-UNSUPPORTED` → `Unsupported`, 401/403 → `PermissionDenied`,
-	/// 410 → `Gone`, incl. `E-REF-EXPIRED`/`E-REF-USED`); 429/503 → `ServiceUnavailable` and every other status → `NetworkError`,
-	/// both retryable. 404 stays `NotFound` (retryable, see `Error::is_retryable`).
+	/// 410 → `Gone`, incl. `E-REF-EXPIRED`/`E-REF-USED`); 429/503 → `ServiceUnavailable` and
+	/// every other status → `NetworkError`, both retryable. 404 stays `NotFound` (retryable,
+	/// see `Error::is_retryable`). 405/501 are `NetworkError` (retryable): on federation paths
+	/// they come from proxies, not version skew; a missing route on an older peer is 404.
 	// `Retry-After` is ignored, the scheduler has no hook for it; add one if peers
 	// start throttling hard.
 	async fn error_for_status(res: hyper::Response<hyper::body::Incoming>) -> Error {
 		let status = res.status();
+		let code = if status == StatusCode::UNPROCESSABLE_ENTITY {
+			let body = Self::collect_body(res.into_body()).await.unwrap_or_default();
+			serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| {
+				v.pointer("/error/code").and_then(serde_json::Value::as_str).map(str::to_owned)
+			})
+		} else {
+			None
+		};
+		Self::status_error(status, code.as_deref())
+	}
+
+	/// Federation status contract: see `error_for_status`. Every non-2xx of every `Request`
+	/// method goes through here, so callers branch on one mapping for all peers and paths.
+	fn status_error(status: StatusCode, err_code: Option<&str>) -> Error {
 		match status {
 			StatusCode::NOT_FOUND => Error::NotFound,
 			StatusCode::GONE => Error::Gone,
@@ -545,18 +549,14 @@ impl Request {
 			StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
 				Error::ServiceUnavailable(format!("peer returned HTTP {}", status))
 			}
-			StatusCode::UNPROCESSABLE_ENTITY => {
-				let body = Self::collect_body(res.into_body()).await.unwrap_or_default();
-				let code = serde_json::from_slice::<serde_json::Value>(&body).ok().and_then(|v| {
-					v.pointer("/error/code").and_then(serde_json::Value::as_str).map(str::to_owned)
-				});
-				if code.as_deref() == Some(cloudillo_types::error::codes::FED_UNSUPPORTED) {
-					Error::Unsupported("peer does not support this action".into())
-				} else {
-					Error::ValidationError(format!("peer returned HTTP {}", status))
-				}
+			StatusCode::UNPROCESSABLE_ENTITY
+				if err_code == Some(cloudillo_types::error::codes::FED_UNSUPPORTED) =>
+			{
+				Error::Unsupported("peer does not support this action".into())
 			}
-			StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => {
+			StatusCode::UNPROCESSABLE_ENTITY
+			| StatusCode::BAD_REQUEST
+			| StatusCode::PAYLOAD_TOO_LARGE => {
 				Error::ValidationError(format!("peer returned HTTP {}", status))
 			}
 			code => Error::NetworkError(format!("unexpected HTTP status: {}", code)),
@@ -581,9 +581,9 @@ impl Request {
 	/// Authenticated JSON POST to a remote tenant. Mirrors [`Self::get_bin`]:
 	/// attaches a cached proxy token in the `Authorization` header and retries
 	/// once on 401/403 after invalidating the cached token. Branches on
-	/// response status so callers see a typed `Error` (NotFound / Gone /
-	/// PermissionDenied / NetworkError) instead of a downstream JSON-
-	/// deserialization failure when the upstream returns an error envelope.
+	/// response status so callers see a typed `Error` per [`Self::error_for_status`]
+	/// instead of a downstream JSON-deserialization failure when the upstream
+	/// returns an error envelope.
 	///
 	/// Hard-codes `Content-Type: application/json`; for binary authed POSTs
 	/// add a separate helper that takes an explicit content-type parameter.
@@ -636,6 +636,27 @@ impl Request {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn status_error_contract() {
+		use cloudillo_types::error::codes::FED_UNSUPPORTED;
+		let err = |s: u16, c| Request::status_error(StatusCode::from_u16(s).unwrap_or_default(), c);
+		for s in [405, 501] {
+			let e = err(s, None);
+			assert!(matches!(e, Error::NetworkError(_)) && e.is_retryable(), "{}", s);
+		}
+		let e = err(422, Some(FED_UNSUPPORTED));
+		assert!(matches!(e, Error::Unsupported(_)) && !e.is_retryable());
+		assert!(matches!(err(422, None), Error::ValidationError(_)));
+		assert!(matches!(err(503, None), Error::ServiceUnavailable(_)));
+		assert!(matches!(err(429, None), Error::ServiceUnavailable(_)));
+		assert!(matches!(err(410, None), Error::Gone));
+		assert!(matches!(err(403, None), Error::PermissionDenied));
+		assert!(matches!(err(404, None), Error::NotFound));
+		assert!(matches!(err(400, None), Error::ValidationError(_)));
+		assert!(matches!(err(413, None), Error::ValidationError(_)));
+		assert!(matches!(err(401, None), Error::PermissionDenied));
+	}
 
 	#[test]
 	fn bogus_record_rejects_answer() {

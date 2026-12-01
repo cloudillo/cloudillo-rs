@@ -1869,7 +1869,10 @@ async fn fetch_source_file_view(
 		.map_err(|e| match e {
 			Error::NotFound | Error::Gone => Error::FileSourceNotFound,
 			Error::PermissionDenied => Error::FileSourceForbidden,
-			Error::NetworkError(_) => Error::FileSourceUnreachable,
+			// Peer-side 4xx/429/5xx (see `Request::status_error`) are the source's problem.
+			Error::NetworkError(_) | Error::ServiceUnavailable(_) | Error::ValidationError(_) => {
+				Error::FileSourceUnreachable
+			}
 			Error::Parse => Error::Internal("source returned malformed metadata".into()),
 			other => other,
 		})?;
@@ -2259,7 +2262,13 @@ pub async fn refresh_file(
 			}
 			Patch::Null // caller's grant revoked — clear their cached badge
 		}
-		Err(Error::NetworkError(_) | Error::Timeout) => {
+		// `ServiceUnavailable` / `ValidationError` are the peer's 429/503 and 400/413.
+		Err(
+			Error::NetworkError(_)
+			| Error::Timeout
+			| Error::ServiceUnavailable(_)
+			| Error::ValidationError(_),
+		) => {
 			// Transient: don't mutate the row at all. A single hiccup on the
 			// source server must not flip the tombstone — that's a sticky
 			// signal reserved for authoritative source responses. Surface the
