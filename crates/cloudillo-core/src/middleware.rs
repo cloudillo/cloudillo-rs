@@ -408,7 +408,7 @@ pub async fn require_auth(
 ///
 /// The mounted set is pinned by
 /// `crate::routes::protected::tests::public_data_tier_holds_exactly_the_admitted_tables`
-/// in the `cloudillo` crate. Currently: `GET /api/profile-lookups` — the reduced 4-field
+/// in the `cloudillo` crate. Currently: `GET /api/profiles/batch` — the reduced 4-field
 /// profile projection, which is `GET /api/me` minus `keys`, plus an owner-only `badges`
 /// field the handler fills only for the tenant account itself (`abac::is_tenant_account`),
 /// never for a scoped or share-link token.
@@ -751,7 +751,7 @@ mod tests {
 
 		// The whole reason `require_auth_public_data` exists: under `require_auth`
 		// this request is a 403.
-		assert!(!scope_permits(s, &Method::GET, "/api/profile-lookups"));
+		assert!(!scope_permits(s, &Method::GET, "/api/profiles/batch"));
 
 		// ...and `scope.rs` is deliberately untouched, so every other profile route
 		// stays denied to a file-scoped token exactly as before.

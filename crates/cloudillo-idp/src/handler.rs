@@ -1247,7 +1247,7 @@ pub struct ActivateIdentityRequest {
 	pub ref_id: String,
 }
 
-/// POST /api/idp/activations - Activate an identity using a ref token (body `{refId}`)
+/// POST /api/idp/activate - Activate an identity using a ref token (body `{refId}`)
 ///
 /// This endpoint activates a pending identity by consuming an activation ref.
 /// After activation:
@@ -1261,7 +1261,7 @@ pub async fn activate_identity(
 ) -> ClResult<(StatusCode, Json<ApiResponse<IdentityResponse>>)> {
 	info!(
 		ref_id = %activate_req.ref_id,
-		"POST /api/idp/activations - Activating identity"
+		"POST /api/idp/activate - Activating identity"
 	);
 
 	// Check if IDP is enabled for this tenant

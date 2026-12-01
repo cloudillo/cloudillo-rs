@@ -526,6 +526,8 @@ fn rest_structs_use_api_time() {
 	fail("bare Timestamp in a REST struct (use ApiTime)", &hits);
 }
 
+// Rule 5 (no literal segment beside a capture) is retired: the router prefers the literal.
+
 /// Rule 6: no letter code on the wire. A `char` field of a REST struct (bare, or inside
 /// `Option` / `Patch` / `Vec`) goes through a word module of `cloudillo_types::api_enums`
 /// (`with = "…::api_enums::visibility::opt"`, `deserialize_with = "…::patch::deserialize"`).
@@ -713,51 +715,6 @@ fn rest_extractors_use_cloudillo_wrappers() {
 		}
 	}
 	fail("raw axum Query/Json extractor (use cloudillo_types::extract::{Query, JsonBody})", &hits);
-}
-
-/// Rule 5: no route puts a literal segment where a sibling route of the same length has a
-/// capture under the same prefix (`/api/x/rotations` next to `/api/x/{id}`). Any segment
-/// containing `{` (incl. `@{publisher}`) is a capture. No allowlist.
-#[test]
-fn no_literal_segment_beside_a_capture() {
-	let mut files = Vec::new();
-	walk(&workspace().join("crates/cloudillo/src/routes"), &mut files);
-	let mut paths = Vec::new();
-	for file in files {
-		let src = fs::read_to_string(&file).unwrap();
-		let code: String = src
-			.lines()
-			.filter(|l| !l.trim_start().starts_with("//"))
-			.collect::<Vec<_>>()
-			.join("\n");
-		for (at, m) in code.match_indices(".route(") {
-			let rest = code[at + m.len()..].trim_start();
-			let Some(rest) = rest.strip_prefix('"') else { continue };
-			let Some((path, _)) = rest.split_once('"') else { continue };
-			paths.push(path.to_owned());
-		}
-	}
-	paths.sort();
-	paths.dedup();
-	assert!(paths.len() > 50, "route scan found only {} paths", paths.len());
-	let capture = |s: &str| s.contains('{');
-	let split: Vec<Vec<&str>> =
-		paths.iter().map(|p| p.trim_matches('/').split('/').collect()).collect();
-	let mut hits = Vec::new();
-	for a in &split {
-		for b in &split {
-			if a.len() != b.len() {
-				continue;
-			}
-			for i in 0..a.len() {
-				let same_prefix = (0..i).all(|j| a[j] == b[j] || (capture(a[j]) && capture(b[j])));
-				if same_prefix && !capture(a[i]) && capture(b[i]) {
-					hits.push(format!("/{} beside /{}", a.join("/"), b.join("/")));
-				}
-			}
-		}
-	}
-	fail("literal route segment where a sibling route has a capture", &hits);
 }
 
 // vim: ts=4

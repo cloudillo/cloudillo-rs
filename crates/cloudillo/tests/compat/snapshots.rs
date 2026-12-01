@@ -144,21 +144,21 @@ async fn seed(s: &Server) -> String {
 /// Seed a fresh server and capture every snapshot body, keyed by snapshot name.
 ///
 /// `me` and `me-full` are fetched anonymously (as remote profile sync does), `outbox` and
-/// `profile-lookups` with [`PEER`]'s token, the rest with alice's own token.
+/// `profiles-batch` with [`PEER`]'s token, the rest with alice's own token.
 async fn capture() -> BTreeMap<&'static str, Value> {
 	let s = server().await;
 	let entry = seed(&s).await;
 	let owner = access_token(&s, ALICE).await;
 	let peer = access_token(&s, PEER).await;
 	let (o, p) = (Some(owner.as_str()), Some(peer.as_str()));
-	let lookups = format!("/api/profile-lookups?idTags={ALICE},{PEER}");
+	let lookups = format!("/api/profiles/batch?idTags={ALICE},{PEER}");
 	let descriptor = format!("/api/files/{entry}/descriptor");
 	let metadata = format!("/api/files/{entry}/metadata");
 	let endpoints: [(&'static str, &str, Option<&str>); 8] = [
 		("me", "/api/me", None),
 		("me-full", "/api/me/full", None),
 		("outbox", "/api/outbox", p),
-		("profile-lookups", &lookups, p),
+		("profiles-batch", &lookups, p),
 		("actions", "/api/actions", o),
 		("files", "/api/files", o),
 		("file-descriptor", &descriptor, o),

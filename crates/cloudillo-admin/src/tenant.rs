@@ -206,7 +206,7 @@ pub async fn reset_mfa(
 	Ok(StatusCode::NO_CONTENT)
 }
 
-/// POST /api/admin/tenants/{idTag}/signing-keys/rotations - New active signing key for the tenant;
+/// POST /api/admin/tenants/{idTag}/signing-keys/rotate - New active signing key for the tenant;
 /// the previous active keys become verify-only.
 #[axum::debug_handler]
 pub async fn rotate_key(

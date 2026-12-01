@@ -1140,7 +1140,7 @@ async fn pim_edits() {
 	assert!(st.is_success(), "a leader drops club's subscription: {st} {b}");
 }
 
-/// `POST /api/idp/activations` validates and binds its ref to the host before consuming it: an
+/// `POST /api/idp/activate` validates and binds its ref to the host before consuming it: an
 /// unknown ref is refused, and another tenant's ref is refused without being burned.
 #[tokio::test]
 async fn idp_activate_never_burns_a_foreign_ref() {
@@ -1165,7 +1165,7 @@ async fn idp_activate_never_burns_a_foreign_ref() {
 		.unwrap();
 	let activate = |ref_id: &str| {
 		let body = Body::from(format!(r#"{{"refId":"{ref_id}"}}"#));
-		call(&fx.api, req(ALICE, Method::POST, "/api/idp/activations", None, body))
+		call(&fx.api, req(ALICE, Method::POST, "/api/idp/activate", None, body))
 	};
 	let (st, b) = activate("zqref-unknown").await;
 	let unknown = !st.is_success();
@@ -2652,7 +2652,7 @@ async fn signing_key_rotation() {
 	let member = fx.subject("m-moderator@trash.test");
 	for (m, uri) in [
 		(Method::GET, "/api/auth/signing-keys"),
-		(Method::POST, "/api/auth/signing-keys/rotations"),
+		(Method::POST, "/api/auth/signing-keys/rotate"),
 		(Method::POST, "/api/auth/signing-keys/zqm/revoke"),
 	] {
 		let (st, b) = send(fx, member, m.clone(), uri, "").await;
@@ -2662,7 +2662,7 @@ async fn signing_key_rotation() {
 	let before = keys(fx, owner).await;
 	assert!(before.iter().any(|(_, s)| s == "active"), "no active key: {before:?}");
 	tokio::time::sleep(Duration::from_millis(1100)).await;
-	let (st, b) = send(fx, owner, Method::POST, "/api/auth/signing-keys/rotations", "").await;
+	let (st, b) = send(fx, owner, Method::POST, "/api/auth/signing-keys/rotate", "").await;
 	assert_eq!(st, StatusCode::CREATED, "rotate: {b}");
 	let new = b["data"]["keyId"].as_str().unwrap_or_default().to_owned();
 	let after = keys(fx, owner).await;
@@ -2703,7 +2703,7 @@ async fn signing_key_rotation() {
 	// SADM: rotate, then revoke the demoted key; the new active one alone is refused.
 	tokio::time::sleep(Duration::from_millis(1100)).await;
 	let admin = |rest: &str| format!("/api/admin/tenants/trash.test/signing-keys/{rest}");
-	let (st, b) = send(fx, sadm, Method::POST, &admin("rotations"), "").await;
+	let (st, b) = send(fx, sadm, Method::POST, &admin("rotate"), "").await;
 	assert_eq!(st, StatusCode::NO_CONTENT, "SADM rotate: {b}");
 	meta.add_profile_public_key("trash.test", &new, "zqm-pk", None).await.unwrap();
 	let (st, b) = send(fx, sadm, Method::POST, &admin(&format!("{new}/revoke")), "").await;

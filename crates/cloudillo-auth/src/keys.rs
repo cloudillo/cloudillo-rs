@@ -30,7 +30,7 @@ pub async fn list_keys(
 	Ok((StatusCode::OK, Json(ApiResponse::new(keys))))
 }
 
-/// POST /api/auth/signing-keys/rotations - New active key; the previous active keys become verify-only
+/// POST /api/auth/signing-keys/rotate - New active key; the previous active keys become verify-only
 pub async fn post_rotate(
 	State(app): State<App>,
 	ConnectInfo(addr): ConnectInfo<SocketAddr>,

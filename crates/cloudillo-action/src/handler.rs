@@ -2040,7 +2040,7 @@ pub async fn get_outbox(
 	Ok((StatusCode::OK, Json(response)))
 }
 
-/// Body for `POST /api/action-verifications`.
+/// Body for `POST /api/actions/verify`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifyTokensBody {
@@ -2091,7 +2091,7 @@ fn verify_status<T>(res: &ClResult<T>) -> &'static str {
 	}
 }
 
-/// `POST /api/action-verifications` — verify action tokens with this node's cached issuer keys.
+/// `POST /api/actions/verify` — verify action tokens with this node's cached issuer keys.
 ///
 /// Owner only: a key fetch spends this tenant's outbound budget. Without `sync`, only
 /// tokens from issuers already in the profile table are verified; the rest come back

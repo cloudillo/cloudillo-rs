@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Szilárd Hajba
 // SPDX-License-Identifier: MPL-2.0
 
-//! `/api/me**`, `/api/profiles/**`, `/api/profile-lookups`, `/api/registrations/**`,
+//! `/api/me**`, `/api/profiles/**`, `/api/profiles/batch`, `/api/registrations/**`,
 //! `/api/communities`.
 //!
 //! `/api/me/**` is this node's tenant; `/api/profiles/{idTag}` is every other profile.
@@ -22,8 +22,8 @@
 //! | `/api/me/idp-status`                   | `own()` ᴱ | | | | |
 //! | `/api/me/idp/resend`                   | | `own()` ᴱ | | | |
 //! | `/api/profiles`                        | `own()` ᴱ ᵀ | | | | |
-//! | `/api/profile-lookups`                 | `batch()` ᴾ | | | | |
-//! | `/api/profile-resyncs`                 | | `tenant_profile()` ᴸ | | | |
+//! | `/api/profiles/batch`                  | `batch()` ᴾ | | | | |
+//! | `/api/profiles/resync`                 | | `tenant_profile()` ᴸ | | | |
 //! | `/api/profiles/{idTag}`                | `read()` ᶜ | | | `write()` ᶜ | |
 //! | `/api/profiles/{idTag}/refresh`        | | `own()` ᴱ | | | |
 //! | `/api/profiles/{idTag}/settings`       | `own()` ᴱ | | | | |
@@ -89,7 +89,7 @@ pub(crate) fn read() -> Router<App> {
 /// `cloudillo_core::middleware::require_auth_public_data`; the use case and the
 /// disclosure it accepts are on `cloudillo_profile::list::get_profiles_batch`.
 pub(crate) fn batch() -> Router<App> {
-	Router::new().route("/api/profile-lookups", get(list::get_profiles_batch))
+	Router::new().route("/api/profiles/batch", get(list::get_profiles_batch))
 }
 
 /// Relationship changes, gated by `check_perm_profile("write")` — the subject
@@ -169,7 +169,7 @@ pub(crate) fn tenant_profile() -> Router<App> {
 		// Profile/cover images are buffered whole into memory (`Bytes`).
 		.route("/api/me/image", put(media::put_profile_image).layer(upload_body_limit()))
 		.route("/api/me/cover", put(media::put_cover_image).layer(upload_body_limit()))
-		.route("/api/profile-resyncs", post(resync::post_profile_resync))
+		.route("/api/profiles/resync", post(resync::post_profile_resync))
 }
 
 /// Profile creation. Attack surface: account enumeration, spam registration —
@@ -223,7 +223,7 @@ mod tests {
 	/// the `{idTag}` capture the `check_perm_profile` guard reads by name cannot drift.
 	#[test]
 	fn batch_and_read_route_sets_are_pinned() {
-		assert_eq!(declared_routes("batch"), ["get /api/profile-lookups"]);
+		assert_eq!(declared_routes("batch"), ["get /api/profiles/batch"]);
 		assert_eq!(declared_routes("read"), ["get /api/profiles/{idTag}"]);
 	}
 }

@@ -21,7 +21,7 @@
 //! | `/api/idp/api-keys/{id}`                       | `api_keys()` ᴱ | | | | `api_keys()` ᴱ |
 //! | `/api/idp/info`                                | `public_discovery()` ᴳ | | | | |
 //! | `/api/idp/availability`                        | `public_discovery()` ᴳ | | | | |
-//! | `/api/idp/activations`                         | | `public_discovery()` ᴳ | | | |
+//! | `/api/idp/activate`                            | | `public_discovery()` ᴳ | | | |
 //!
 //! ᴳ public + rate-limited only (the `"general"` bucket), ᴱ `require_auth` only,
 //! handler self-enforces. The guard on each fn is in `routes/protected.rs` /
@@ -76,7 +76,7 @@ pub(crate) fn public_discovery() -> Router<App> {
 	Router::new()
 		.route("/api/idp/info", get(handler::get_idp_info))
 		.route("/api/idp/availability", get(handler::check_identity_availability))
-		.route("/api/idp/activations", post(handler::activate_identity))
+		.route("/api/idp/activate", post(handler::activate_identity))
 }
 
 // vim: ts=4

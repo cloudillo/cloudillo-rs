@@ -32,7 +32,7 @@ pub(crate) fn tenant() -> Router<App> {
 			post(admin::tenant::send_password_reset),
 		)
 		.route("/api/admin/tenants/{idTag}/mfa/reset", post(admin::tenant::reset_mfa))
-		.route("/api/admin/tenants/{idTag}/signing-keys/rotations", post(admin::tenant::rotate_key))
+		.route("/api/admin/tenants/{idTag}/signing-keys/rotate", post(admin::tenant::rotate_key))
 		.route(
 			"/api/admin/tenants/{idTag}/signing-keys/{keyId}/revoke",
 			post(admin::tenant::revoke_key),

@@ -73,7 +73,7 @@ use cloudillo_profile::perm::check_perm_profile;
 /// [`tests::public_data_tier_holds_exactly_the_admitted_tables`] pins the set so
 /// it cannot be made by accident.
 ///
-/// The `/api/profile-lookups` route's one non-public field, `badges` (it reveals the tenant's own community
+/// The `/api/profiles/batch` route's one non-public field, `badges` (it reveals the tenant's own community
 /// memberships), is filled by the handler only for the tenant account itself
 /// (`abac::is_tenant_account`), so a scoped token admitted here never receives it.
 fn public_data_tables() -> Router<App> {

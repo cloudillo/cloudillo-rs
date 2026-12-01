@@ -183,7 +183,7 @@ pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 	)?;
 
 	// Last manual profile re-sync request (unix seconds, 0 = never); cooldown for
-	// `POST /api/profile-resyncs`, written by its handler
+	// `POST /api/profiles/resync`, written by its handler
 	registry.register(
 		SettingDefinition::builder("profile.resync_at")
 			.description("Last manual profile re-sync")

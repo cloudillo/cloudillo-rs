@@ -26,13 +26,13 @@
 //! | `/api/auth/password/reset`           | | `recovery()` ᴾ | | |
 //! | `/api/auth/password/set`             | | `recovery()` ᴾ | | |
 //! | `/api/auth/passkeys`                 | `owner_credentials()` ᵀ | `owner_credentials()` ᵀ | | |
-//! | `/api/auth/passkey-challenges`       | | `owner_credentials()` ᵀ | | |
+//! | `/api/auth/passkeys/challenge`       | | `owner_credentials()` ᵀ | | |
 //! | `/api/auth/passkeys/{passkeyId}`     | | | | `owner_credentials()` ᵀ |
 //! | `/api/auth/api-keys`                 | `owner_credentials()` ᵀ | `owner_credentials()` ᵀ | | |
 //! | `/api/auth/api-keys/{apiKeyId}`      | `owner_credentials()` ᵀ | | `owner_credentials()` ᵀ | `owner_credentials()` ᵀ |
 //! | `/api/auth/current-api-key`          | | | | `session()` ᴱ |
 //! | `/api/auth/signing-keys`             | `owner_credentials()` ᵀ | | | |
-//! | `/api/auth/signing-keys/rotations`   | | `owner_credentials()` ᵀ | | |
+//! | `/api/auth/signing-keys/rotate`      | | `owner_credentials()` ᵀ | | |
 //! | `/api/auth/signing-keys/{keyId}/revoke` | | `owner_credentials()` ᵀ | | |
 //! | `/api/auth/totp`                     | `owner_totp()` ᵀᴿ | | | `owner_totp()` ᵀᴿ |
 //! | `/api/auth/totp/enroll`              | | `owner_totp()` ᵀᴿ | | |
@@ -109,7 +109,7 @@ pub(crate) fn session() -> Router<App> {
 pub(crate) fn owner_credentials() -> Router<App> {
 	Router::new()
 		.route("/api/auth/passkeys", get(webauthn::list_reg).post(webauthn::post_reg))
-		.route("/api/auth/passkey-challenges", post(webauthn::post_reg_challenge))
+		.route("/api/auth/passkeys/challenge", post(webauthn::post_reg_challenge))
 		.route("/api/auth/passkeys/{passkeyId}", delete(webauthn::delete_reg))
 		.route("/api/auth/api-keys", get(api_key::list_api_keys).post(api_key::create_api_key))
 		.route(
@@ -120,7 +120,7 @@ pub(crate) fn owner_credentials() -> Router<App> {
 		)
 		// Rotate/revoke also require `is_tenant_account` (SADM uses the admin twins).
 		.route("/api/auth/signing-keys", get(keys::list_keys))
-		.route("/api/auth/signing-keys/rotations", post(keys::post_rotate))
+		.route("/api/auth/signing-keys/rotate", post(keys::post_rotate))
 		.route("/api/auth/signing-keys/{keyId}/revoke", post(keys::post_revoke))
 }
 

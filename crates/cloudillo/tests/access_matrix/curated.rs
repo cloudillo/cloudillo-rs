@@ -967,7 +967,7 @@ pub const AC: &[Row] = &[
 	("AC-136", "idp-mgmt@club", "", BDG_STD_NO_EXP, "Deny"),
 	("AC-137", "idp-key@alice", "", BDG_STD_ALICE, "Deny"),
 	("AC-138", "idp-ident@alice", "", BDG_STD_ALICE, "Deny"),
-	// `POST /api/action-verifications` spends the tenant's outbound budget (`sync`): the tenant
+	// `POST /api/actions/verify` spends the tenant's outbound budget (`sync`): the tenant
 	// account only, never a credential that merely carries its id_tag.
 	("AC-139", "owner@alice", "", VERIFY, "Allow"),
 	("AC-140", "sharelink-r@alice", "", VERIFY, "Deny"),
@@ -978,7 +978,7 @@ pub const AC: &[Row] = &[
 	("AC-145", "g_read@alice", "", VERIFY, "Deny"),
 	("AC-146", "sadm-visit@alice", "", VERIFY, "Deny"),
 	("AC-147", "anon@alice", "", VERIFY, "Deny"),
-	// A lower community role is refused too (`POST /api/action-verifications`).
+	// A lower community role is refused too (`POST /api/actions/verify`).
 	("AC-258", "m_contributor@club", "", VERIFY, "Deny"),
 	("AC-148", "stranger@alice", "", RS_LIST, "Deny"),
 	("AC-149", "idp-mgmt@alice", "", RS_LIST, "Deny"),
@@ -1107,8 +1107,7 @@ const RCPT_POST: Route = Call(
 	r#"{"type":"RCPT","audienceTag":"connected.test","content":1700000000}"#,
 );
 /// AC-139..147: an undecodable token, so even `sync` makes no outbound request.
-const VERIFY: Route =
-	Call("POST", "/api/action-verifications", r#"{"tokens":["x.y.z"],"sync":true}"#);
+const VERIFY: Route = Call("POST", "/api/actions/verify", r#"{"tokens":["x.y.z"],"sync":true}"#);
 /// BDG issue bodies (AC-121..138). The audience `m-follower.test` is a connected club member.
 const BDG_STD_NO_EXP: Route = Call(
 	"POST",
@@ -1570,7 +1569,7 @@ const SET_EXPIRE_DAYS: Route =
 // Written at its default (0 = no cap), like the other Admin rows (MG-536..543).
 const SET_EXPIRE_CAP: Route =
 	Call("PUT", "/api/settings/profile.unknown_expire_max_days", r#"{"value":0}"#);
-const RESYNC: Route = Call("POST", "/api/profile-resyncs", "");
+const RESYNC: Route = Call("POST", "/api/profiles/resync", "");
 const SET_RESYNC_AT: Route = Call("PUT", "/api/settings/profile.resync_at", r#"{"value":0}"#);
 const GET_COMMUNITY: Route = Get("/api/settings/onboarding.community");
 const GET_TILES: Route = Get("/api/settings/map.tile_sources");
@@ -1999,7 +1998,8 @@ pub const MG: &[Row] = &[
 	("MG-200", "owner@alice", "", FLLW_NOBODY, "Allow*"),
 	// A draft goes through the same gate.
 	("MG-201", "m_contributor@club", APRV_TARGET, APRV_DRAFT, "Deny"),
-	// `/api/profile-lookups` skips the scope gate (public data only), never validity.
+	// `/api/profiles/batch` skips the scope gate (public data only), never validity.
+	// Also the shadowing pin: literal /profiles/batch beats /profiles/{idTag}.
 	("MG-202", "sharelink-r@alice", "", BATCH, "Allow"),
 	("MG-203", "apkg-publish@alice", "", BATCH, "Allow"),
 	("MG-204", "apikey-dav@alice", "", BATCH, "Allow"),
@@ -2317,9 +2317,9 @@ pub const MG: &[Row] = &[
 	),
 	("MG-323", "m_leader@club", "", Call("DELETE", "/api/auth/api-keys/6", ""), "Deny"),
 	("MG-324", "m_leader@club", "", Call("POST", "/api/auth/passkeys", "{}"), "Deny"),
-	("MG-325", "m_leader@club", "", Call("POST", "/api/auth/passkey-challenges", "{}"), "Deny"),
+	("MG-325", "m_leader@club", "", Call("POST", "/api/auth/passkeys/challenge", "{}"), "Deny"),
 	("MG-326", "owner@alice", "", Get("/api/auth/api-keys/1"), "Allow"),
-	("MG-327", "owner@alice", "", Call("POST", "/api/auth/passkey-challenges", "{}"), "Allow"),
+	("MG-327", "owner@alice", "", Call("POST", "/api/auth/passkeys/challenge", "{}"), "Allow"),
 	("MG-328", "owner@club", "", Get("/api/auth/api-keys/6"), "Allow"),
 	// More of the `require_leader` group. The layer runs before the handler: a contributor's
 	// 403 against the leader's 400 on a non-numeric id is not a missing-row 404.
@@ -2626,13 +2626,7 @@ pub const MG: &[Row] = &[
 	// SADM visiting alice passes `require_tenant_self`: it may read the key list, but rotate,
 	// revoke and export check `is_tenant_account` (SADM uses the admin twins).
 	("MG-558", "sadm-visit@alice", "", Get("/api/auth/signing-keys"), "Allow"),
-	(
-		"MG-559",
-		"sadm-visit@alice",
-		"",
-		Call("POST", "/api/auth/signing-keys/rotations", ""),
-		"Deny",
-	),
+	("MG-559", "sadm-visit@alice", "", Call("POST", "/api/auth/signing-keys/rotate", ""), "Deny"),
 	(
 		"MG-560",
 		"sadm-visit@alice",
@@ -2680,15 +2674,15 @@ pub const MG: &[Row] = &[
 	// denied subjects (MG-564 ADMIN, MG-320 OWNER_CRED, MG-568 OWNER_DATA).
 	("MG-615", "g_read@alice", "", ADMIN_ROTATE, "Deny"),
 	("MG-616", "m_contributor@club", "", ADMIN_ROTATE, "Deny"),
-	("MG-617", "g_read@alice", "", Call("POST", "/api/auth/passkey-challenges", "{}"), "Deny"),
-	("MG-618", "idp-key@alice", "", Call("POST", "/api/auth/passkey-challenges", "{}"), "Deny"),
-	("MG-619", "g_read@alice", "", Call("POST", "/api/auth/signing-keys/rotations", ""), "Deny"),
+	("MG-617", "g_read@alice", "", Call("POST", "/api/auth/passkeys/challenge", "{}"), "Deny"),
+	("MG-618", "idp-key@alice", "", Call("POST", "/api/auth/passkeys/challenge", "{}"), "Deny"),
+	("MG-619", "g_read@alice", "", Call("POST", "/api/auth/signing-keys/rotate", ""), "Deny"),
 	// Token minting is POST only: the old GET reaches no handler, so it cannot use a share-link
 	// ref (the consumption side is `access_token_post_only_body_only`).
 	("MG-620", "anon@alice", "", Get("/api/auth/access-token"), "405"),
 	("MG-621", "stranger@alice", "", Get("/api/auth/access-token?refId=zqm"), "405"),
 	("MG-622", "sharelink-r@alice", "", Get("/api/auth/access-token"), "405"),
-	// `/api/profile-lookups`: any valid credential reads it (MG-202..212); a scoped or share-link
+	// `/api/profiles/batch`: any valid credential reads it (MG-202..212); a scoped or share-link
 	// credential gets the reduced projection — no relationship field, no tenant-only `badges`.
 	("MG-623", "owner-scoped-r@alice", "", Fields(BATCH_URI, PROFILE_PRIVATE), "Clean"),
 	("MG-624", "owner-scoped-r@alice", "", Fields(BATCH_URI, &["badges"]), "Clean"),
@@ -2698,8 +2692,8 @@ pub const MG: &[Row] = &[
 	("MG-628", "g_read@alice", "", BATCH, "Allow"),
 	("MG-629", "m_contributor@club", "", BATCH, "Allow"),
 	("MG-630", "idp-key@alice", "", BATCH, "Deny"),
-	// The old batch path is now the `{idTag}` read of a profile named `batch`: no such row, 404.
-	("MG-631", "owner@alice", "", Get("/api/profiles/batch?idTags=connected.test"), "Deny"),
+	// The dropped `/api/profile-lookups` path reaches no handler.
+	("MG-631", "owner@alice", "", Get("/api/profile-lookups?idTags=connected.test"), "Deny"),
 	// A file named `restore` is an upload, never `…/restore` (owner Allow:
 	// `upload_named_restore_creates_a_file`); everyone short of create rights is refused.
 	("MG-632", "stranger@alice", "", UPLOAD_RESTORE, "Deny"),
@@ -2715,7 +2709,7 @@ pub const MG: &[Row] = &[
 	("MG-640", "idp-key@alice", "", PUT_COMMUNITY_BAD_REF, "Deny"),
 	("MG-641", "m_contributor@club", "", PUT_COMMUNITY_BAD_REF, "Deny"),
 	("MG-642", "sharelink-r@alice", "", PUT_COMMUNITY_BAD_REF, "Deny"),
-	// `POST /api/idp/activations`: public, the ref is the credential;
+	// `POST /api/idp/activate`: public, the ref is the credential;
 	// no bearer turns an unknown ref into an activation (IdP off on alice: 404 either way; the
 	// IdP-on path is `idp_activate_never_burns_a_foreign_ref`).
 	("MG-643", "stranger@alice", "", ACTIVATE_UNKNOWN, "Deny"),
@@ -3034,6 +3028,14 @@ pub const MG: &[Row] = &[
 	("MG-874", "owner@alice", "", SET_RESYNC_AT, "Deny"),
 	("MG-875", "m_leader@club", "", SET_RESYNC_AT, "Deny"),
 	("MG-876", "owner-sadm@admin", "", SET_RESYNC_AT, "Deny"),
+	// Literal segments beside a `{capture}`: the router prefers the literal, so a method it does
+	// not register answers 405, never the capture handler with "batch"/"verify"/… as the id.
+	// MG-202..204 pin the GET side: `/api/profiles/{idTag}`'s perm check would deny them.
+	("MG-877", "owner@alice", "", Get("/api/profiles/resync"), "405"),
+	("MG-878", "owner@alice", "", Call("PATCH", "/api/profiles/batch", "{}"), "405"),
+	("MG-879", "owner@alice", "", Get("/api/actions/verify"), "405"),
+	("MG-880", "owner@alice", "", Call("DELETE", "/api/actions/verify", ""), "405"),
+	("MG-881", "owner@alice", "", Call("DELETE", "/api/auth/passkeys/challenge", ""), "405"),
 ];
 
 /// Placement targets: a parent / root that does not exist, alice's Direct canonical folder.
@@ -3124,12 +3126,10 @@ const PATCH_QUOTA: Route =
 	Call("PATCH", "/api/admin/tenants/trash.test", r#"{"storageQuotaOverride":1073741824}"#);
 const PATCH_QUOTA_CLEAR: Route =
 	Call("PATCH", "/api/admin/tenants/trash.test", r#"{"storageQuotaOverride":null}"#);
-const ADMIN_ROTATE: Route =
-	Call("POST", "/api/admin/tenants/trash.test/signing-keys/rotations", "");
+const ADMIN_ROTATE: Route = Call("POST", "/api/admin/tenants/trash.test/signing-keys/rotate", "");
 const UPLOAD_RESTORE: Route = Call("POST", "/api/uploads/standard?name=restore", "zqm");
 const UPLOAD_NO_PARENT: Route = Call("POST", "/api/uploads/standard?name=zqm-dev.txt", "zqm");
-const ACTIVATE_UNKNOWN: Route =
-	Call("POST", "/api/idp/activations", r#"{"refId":"zqref-unknown"}"#);
+const ACTIVATE_UNKNOWN: Route = Call("POST", "/api/idp/activate", r#"{"refId":"zqref-unknown"}"#);
 
 const CAL_EV1: &str = "/api/calendars/1/objects/zqm-ev1";
 const CAL_EXCS: &str = "/api/calendars/1/objects/zqm-ev1/exceptions";
@@ -3224,7 +3224,7 @@ const ADMIN_ROUTES: &[(&str, Route)] = &[
 	("MG-501", Call("PATCH", "/api/admin/tenants/trash.test", r#"{"expiresAt":null}"#)),
 	("MG-516", Get("/api/admin/backup")),
 	("MG-517", Call("POST", "/api/admin/backup", "{}")),
-	("MG-564", Call("POST", "/api/admin/tenants/trash.test/signing-keys/rotations", "")),
+	("MG-564", Call("POST", "/api/admin/tenants/trash.test/signing-keys/rotate", "")),
 	("MG-565", Call("POST", "/api/admin/tenants/trash.test/signing-keys/zqm/revoke", "")),
 	("MG-566", Call("POST", "/api/admin/tenants/trash.test/export", "")),
 	("MG-610", PATCH_QUOTA),
@@ -3256,7 +3256,7 @@ const OWNER_CRED_ROUTES: &[(&str, Route)] = &[
 	("MG-317", Call("DELETE", "/api/auth/api-keys/1", "")),
 	("MG-318", Call("POST", "/api/auth/api-keys", "{}")),
 	("MG-319", Call("POST", "/api/auth/passkeys", "{}")),
-	("MG-320", Call("POST", "/api/auth/passkey-challenges", "{}")),
+	("MG-320", Call("POST", "/api/auth/passkeys/challenge", "{}")),
 	("MG-391", Call("DELETE", "/api/auth/passkeys/zqm", "")),
 	("MG-502", Get("/api/auth/totp")),
 	("MG-503", Call("POST", "/api/auth/totp/enroll", r#"{"password":"zqm"}"#)),
@@ -3285,7 +3285,7 @@ const OWNER_CRED_DENIED: &[&str] = &[
 /// host-relative. The unknown key id is never reached: the gate refuses first.
 const OWNER_DATA_ROUTES: &[(&str, Route)] = &[
 	("MG-567", Get("/api/auth/signing-keys")),
-	("MG-568", Call("POST", "/api/auth/signing-keys/rotations", "")),
+	("MG-568", Call("POST", "/api/auth/signing-keys/rotate", "")),
 	("MG-569", Call("POST", "/api/auth/signing-keys/zqm/revoke", "")),
 	("MG-570", Call("POST", "/api/export", "")),
 	("MG-571", Get("/api/export")),
@@ -3586,7 +3586,7 @@ pub fn management_cells() -> Vec<Cell> {
 	out
 }
 
-const BATCH_URI: &str = "/api/profile-lookups?idTags=connected.test";
+const BATCH_URI: &str = "/api/profiles/batch?idTags=connected.test";
 const BATCH: Route = Get(BATCH_URI);
 
 const APRV_TARGET: &str = "cur-aprv-target@club";

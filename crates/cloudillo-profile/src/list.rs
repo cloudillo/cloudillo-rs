@@ -81,7 +81,7 @@ fn normalise_batch_tags(raw: &[String]) -> ClResult<Vec<String>> {
 	Ok(out)
 }
 
-/// `GET /api/profile-lookups?idTags=a,b,c` — reduced public projection for a set
+/// `GET /api/profiles/batch?idTags=a,b,c` — reduced public projection for a set
 /// of locally mirrored profiles.
 ///
 /// Exists so that collaborators on a **foreign-hosted** document resolve to a name and

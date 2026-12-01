@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Szilárd Hajba
 // SPDX-License-Identifier: MPL-2.0
 
-//! `POST /api/profile-resyncs` — force-refresh every profile a tenant has a relationship with.
+//! `POST /api/profiles/resync` — force-refresh every profile a tenant has a relationship with.
 //!
 //! The nightly [`crate::sync::ProfileRefreshBatchTask`] is node-wide, only touches profiles
 //! stale for 24h, caps each run and gives up on profiles failing for a week. This is the
@@ -93,7 +93,7 @@ async fn notify(app: &App, tn_id: TnId, data: serde_json::Value) {
 	cloudillo_core::ws_broadcast::notify_tenant(app, tn_id, "profileResyncDone", data).await;
 }
 
-/// POST /api/profile-resyncs — schedule a full profile re-sync for the calling tenant.
+/// POST /api/profiles/resync — schedule a full profile re-sync for the calling tenant.
 ///
 /// Answers 429 `E-RATE-LIMITED` (details `{ level: "profile.resync", retryAfter }`) within
 /// [`RESYNC_COOLDOWN_SECS`] of the previous request. A press while a run is pending gets

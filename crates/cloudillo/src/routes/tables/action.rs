@@ -14,7 +14,7 @@
 //! | `/api/actions/{id}/accept`            | | `moderate()` ᴱ | | | |
 //! | `/api/actions/{id}/reject`            | | `moderate()` ᴱ | | | |
 //! | `/api/actions/{id}/dismiss`           | | `write()` ᶜ | | | |
-//! | `/api/action-verifications`           | | `reader_state()` ᴱ | | | |
+//! | `/api/actions/verify`                 | | `reader_state()` ᴱ | | | |
 //! | `/api/reader-state`                   | `reader_state()` ᴱ | | | | |
 //! | `/api/reader-state/{kind}/{ref}`      | | | | `reader_state()` ᴱ | |
 //! | `/api/outbox`                         | `reader_state()` ᴱ | | | | |
@@ -77,7 +77,7 @@ pub(crate) fn moderate() -> Router<App> {
 ///
 /// - `/api/reader-state`: the reader's own follow state (read watermark, notify
 ///   level, pin/archive/…) on their own node; owner only — the handlers check;
-/// - `/api/action-verifications`: token verification with this node's cached keys
+/// - `/api/actions/verify`: token verification with this node's cached keys
 ///   (owner only — the handler checks; it spends the tenant's outbound budget);
 /// - `/api/outbox`: federation history sync (peer-initiated pull). Auth is
 ///   enforced by the `Auth` extractor; non-related peers are rejected with an
@@ -86,7 +86,7 @@ pub(crate) fn reader_state() -> Router<App> {
 	Router::new()
 		.route("/api/reader-state", get(handler::list_reader_state))
 		.route("/api/reader-state/{kind}/{ref}", patch(handler::patch_reader_state))
-		.route("/api/action-verifications", post(handler::post_verify_tokens))
+		.route("/api/actions/verify", post(handler::post_verify_tokens))
 		.route("/api/outbox", get(handler::get_outbox))
 }
 

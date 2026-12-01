@@ -176,6 +176,7 @@ pub(crate) fn list_public() -> Router<App> {
 		.route("/api/files", get(handler::get_file_list))
 		// Requires auth inside the handler; scoped API keys are confined to their scope root
 		// (`get_file_changes`).
+		// Name predates rule 5's retirement; kept stable (scope.rs and the matrix key on it).
 		.route("/api/file-changes", get(handler::get_file_changes))
 		.route("/api/apps", get(apkg::list_apps))
 		.route("/api/files/{id}/content/{*path}", get(apkg::get_container_content))

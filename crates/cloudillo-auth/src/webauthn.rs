@@ -299,7 +299,7 @@ pub async fn list_reg(
 	Ok((StatusCode::OK, Json(ApiResponse::new(result))))
 }
 
-/// POST /api/auth/passkey-challenges - Mint a registration challenge
+/// POST /api/auth/passkeys/challenge - Mint a registration challenge
 pub async fn post_reg_challenge(
 	State(app): State<App>,
 	IdTag(id_tag): IdTag,

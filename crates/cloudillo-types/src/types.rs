@@ -370,7 +370,7 @@ pub struct Profile {
 	pub protocol_version: Option<u32>,
 }
 
-/// Reduced, deliberately public projection returned by `GET /api/profile-lookups` and as
+/// Reduced, deliberately public projection returned by `GET /api/profiles/batch` and as
 /// `/api/me/full` `partners`.
 ///
 /// **Every field but `badges` is already obtainable without authentication** at that

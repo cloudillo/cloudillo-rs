@@ -5951,7 +5951,7 @@ async fn inactive_tenant_refresh_denied() {
 	auth.set_tenant_expiry(trash, None).await.unwrap();
 }
 
-/// `GET /api/profile-lookups` carries `badges` for the tenant account only: a share link, an
+/// `GET /api/profiles/batch` carries `badges` for the tenant account only: a share link, an
 /// anonymous caller (refused by the tier) and a visitor get no `badges`.
 #[tokio::test]
 async fn profiles_batch_badges_owner_only() {
@@ -5978,7 +5978,7 @@ async fn profiles_batch_badges_owner_only() {
 		}),
 	};
 	fx.app.meta_adapter.replace_profile_badges(alice, holder, &[row]).await.unwrap();
-	let uri = format!("/api/profile-lookups?idTags={holder}");
+	let uri = format!("/api/profiles/batch?idTags={holder}");
 	let get = |cred: Option<&str>| {
 		let r = req(ALICE, Method::GET, &uri, cred, Body::empty());
 		call(&fx.api, r)
@@ -6009,7 +6009,7 @@ async fn profiles_batch_badges_owner_only() {
 	}
 }
 
-/// `POST /api/action-verifications` (with `sync`, an outbound fetch) is the tenant account's only:
+/// `POST /api/actions/verify` (with `sync`, an outbound fetch) is the tenant account's only:
 /// share links and `idp_` credentials carry alice's id_tag without being her.
 ///
 /// The fixture cannot reach the handler's `is_tenant_account` check with a non-owner
@@ -6022,7 +6022,7 @@ async fn actions_verify_owner_only() {
 	let fx = setup().await;
 	let post = |cred: Option<&str>| {
 		let body = Body::from(r#"{"tokens":["x.y.z"],"sync":true}"#);
-		call(&fx.api, req(ALICE, Method::POST, "/api/action-verifications", cred, body))
+		call(&fx.api, req(ALICE, Method::POST, "/api/actions/verify", cred, body))
 	};
 	let (st, b) = post(bearer(fx.subject("owner@alice"))).await;
 	assert!(st.is_success(), "owner: {st} {b}");
@@ -6897,7 +6897,7 @@ async fn settings_never_cross_tenant() {
 	}
 }
 
-/// `POST /api/profile-resyncs` passes `require_leader` with the unscoped API key, and a second
+/// `POST /api/profiles/resync` passes `require_leader` with the unscoped API key, and a second
 /// press within the cooldown is refused 429 `E-RATE-LIMITED`. The fixture's scheduler never
 /// runs, so the scheduled task does nothing. The cooldown is cleared before and after, as the
 /// `management` layer's MG-864 Allow row shares the tenant.
@@ -6909,7 +6909,7 @@ async fn profile_resync_cooldown() {
 	let clear = async || fx.app.settings.delete(alice, "profile.resync_at").await.unwrap();
 	let press = async |name: &str| {
 		let s = fx.subject(name);
-		call(&fx.api, req(&s.host, Method::POST, "/api/profile-resyncs", bearer(s), Body::empty()))
+		call(&fx.api, req(&s.host, Method::POST, "/api/profiles/resync", bearer(s), Body::empty()))
 			.await
 	};
 	clear().await;
