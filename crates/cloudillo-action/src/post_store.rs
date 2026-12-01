@@ -79,6 +79,9 @@ pub enum ProcessingContext {
 		/// owner-vouched APRV — `skip_permission_check`). Read by gating hooks
 		/// (e.g. `subs::on_receive`) to accept a relayed copy they'd otherwise reject.
 		pre_approved: bool,
+		/// A fresh primary token (`process` step 2b): step 6 runs the issuer's throttled
+		/// contact refresh instead of a plain `ensure_profile`.
+		fresh_contact: bool,
 		/// Live push or history-sync backfill; decides [`Effects`].
 		origin: Origin,
 	},
@@ -232,9 +235,12 @@ pub async fn process_after_store(
 		try_auto_approve(app, tn_id, action, effects).await;
 	}
 
-	// 6. Sync involved profiles for inbound actions. ensure_profile early-returns
-	// when the profile already exists, so this is a no-op for known peers.
-	// Spawned to keep the inbound pipeline off the remote /me round-trip.
+	// 6. Sync involved profiles for inbound actions. Only accepted actions get here: refused or
+	// blocked senders never trigger a fetch. A fresh primary token (`fresh_contact`) refreshes
+	// the issuer through `refresh_on_contact` (throttled to 24h; it ensures unknown peers too).
+	// Everyone else goes through `ensure_profile`, a no-op for known peers that never lifts a
+	// suspension (replayed, related and bridged tokens prove nothing). Spawned to keep the
+	// inbound pipeline off the remote /me round-trip.
 	//
 	// Why issuer, audience and an identity subject: bridged actions arrive with
 	// strangers as issuer (e.g. a 3rd-party POST forwarded via a tenant's APRV —
@@ -249,27 +255,35 @@ pub async fn process_after_store(
 		let tenant_tag: Option<Box<str>> =
 			app.meta_adapter.read_tenant(tn_id).await.ok().map(|t| t.id_tag);
 
+		let is_tenant = |t: &str| tenant_tag.as_deref() == Some(t);
+		let fresh = matches!(ctx, ProcessingContext::Inbound { fresh_contact: true, .. });
+		let contact = (fresh && !is_tenant(&action.issuer_tag)).then(|| action.issuer_tag.clone());
 		let mut targets: Vec<Box<str>> = Vec::new();
-		if tenant_tag.as_deref().map(AsRef::as_ref) != Some(action.issuer_tag.as_ref()) {
+		if !is_tenant(&action.issuer_tag) && contact.is_none() {
 			targets.push(action.issuer_tag.clone());
 		}
 		if let Some(aud) = action.audience_tag.as_ref()
-			&& tenant_tag.as_deref().map(AsRef::as_ref) != Some(aud.as_ref())
+			&& !is_tenant(aud)
+			&& aud.as_ref() != action.issuer_tag.as_ref()
 			&& !targets.iter().any(|t| t.as_ref() == aud.as_ref())
 		{
 			targets.push(aud.clone());
 		}
 		if let Some(subject) = action.subject.as_ref()
 			&& let Some(SubjectRef::Identity(id_tag)) = parse_subject_ref(subject.as_ref())
-			&& tenant_tag.as_deref().map(AsRef::as_ref) != Some(id_tag)
+			&& !is_tenant(id_tag)
+			&& id_tag != action.issuer_tag.as_ref()
 			&& !targets.iter().any(|t| t.as_ref() == id_tag)
 		{
 			targets.push(id_tag.into());
 		}
 
-		if !targets.is_empty() {
+		if contact.is_some() || !targets.is_empty() {
 			let app_ref = app.clone();
 			tokio::spawn(async move {
+				if let Some(issuer) = contact {
+					cloudillo_core::refresh_on_contact(&app_ref, tn_id, &issuer).await;
+				}
 				for id_tag in targets {
 					if let Err(e) = cloudillo_core::ensure_profile(&app_ref, tn_id, &id_tag).await {
 						debug!(id_tag = %id_tag, error = %e, "ensure_profile (inbound) failed");

@@ -269,6 +269,39 @@ pub async fn ensure_profile(
 	Ok(())
 }
 
+/// Type-erased `cloudillo_profile::sync::refresh_on_contact`: refreshes a remote profile that
+/// just made verified contact, at most once per 24h. Registered as an extension by the server's
+/// app module.
+///
+/// A newtype, not an alias: extensions are keyed by `TypeId`, and the bare boxed `Fn` has the
+/// same type as [`OnFirstCertIssuedFn`], so one registration would overwrite the other.
+#[allow(clippy::type_complexity)]
+pub struct ContactProfileFn(
+	pub  Box<
+		dyn for<'a> Fn(
+				&'a app::App,
+				cloudillo_types::types::TnId,
+				&'a str,
+			) -> Pin<
+				Box<dyn Future<Output = cloudillo_types::error::ClResult<()>> + Send + 'a>,
+			> + Send
+			+ Sync,
+	>,
+);
+
+/// Refreshes `id_tag`'s profile through [`ContactProfileFn`]; a missing extension or a failed
+/// refresh is logged at debug level, never returned. Callers spawn it (fire-and-forget).
+pub async fn refresh_on_contact(app: &app::App, tn_id: cloudillo_types::types::TnId, id_tag: &str) {
+	match app.ext::<ContactProfileFn>() {
+		Ok(f) => {
+			if let Err(e) = (f.0)(app, tn_id, id_tag).await {
+				tracing::debug!(id_tag = %id_tag, error = %e, "contact profile refresh failed");
+			}
+		}
+		Err(e) => tracing::debug!(error = %e, "contact profile refresh unavailable"),
+	}
+}
+
 /// Type-erased `cloudillo_profile::sync::schedule_badge_resync`: schedules a refetch of every
 /// profile holding a badge from a community this tenant just connected to or followed (a
 /// no-op unless the tenant is a person; the task itself skips a profile that, once synced,

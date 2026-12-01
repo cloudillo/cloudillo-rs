@@ -2538,14 +2538,13 @@ pub trait MetaAdapter: Debug + Send + Sync {
 	async fn delete_profile_public_key(&self, id_tag: &str, key_id: &str) -> ClResult<()>;
 	/// List stale profiles that need refreshing
 	///
-	/// Returns profiles where:
-	/// - `synced_at IS NULL` (never synced — always eligible), OR
-	/// - `synced_at < now - max_age_secs` AND `synced_at >= now - disable_after_secs`
-	///   (stale but not yet abandoned).
-	///
-	/// Profiles with `synced_at < now - disable_after_secs` are excluded so the
-	/// refresh batch stops attempting persistently failing remotes. `Suspended` rows
-	/// are included: a successful refresh is how an unreachable profile recovers.
+	/// Returns only profiles in a relationship with the tenant (`following`,
+	/// `follower`, `connected`, or a pending connection) whose `synced_at` is NULL or
+	/// older than `max_age_secs`, and whose `coalesce(synced_at, created_at)` is no
+	/// older than `disable_after_secs` (stale but not yet abandoned; a never-synced
+	/// stub is abandoned once its row is that old). Other profiles are refreshed on
+	/// contact, not by the batch. `Suspended` rows are included, ordered last: a
+	/// successful refresh is how an unreachable profile recovers.
 	/// Returns `Vec<(tn_id, id_tag, etag)>` tuples for conditional refresh requests.
 	async fn list_stale_profiles(
 		&self,
@@ -2553,6 +2552,25 @@ pub trait MetaAdapter: Debug + Send + Sync {
 		disable_after_secs: i64,
 		limit: u32,
 	) -> ClResult<Vec<(TnId, Box<str>, Option<Box<str>>)>>;
+	/// Up to `limit` relationship profiles of the tenant, never-synced stubs included, except
+	/// the tenant's own row. Least recently synced first (never-synced rows lead).
+	async fn list_related_profile_tags(&self, tn_id: TnId, limit: u32) -> ClResult<Vec<Box<str>>>;
+	/// Delete up to `limit` idle unknown profile rows of `tn_id` (opt-in expiry).
+	///
+	/// Deletes a row only if it has no relationship (`following`, `follower`,
+	/// `connected` unset), no local decision (`status` NULL / Active / Suspended and
+	/// `perm`, `trust`, `roles`, `hat_roles`, `hats`, `hidden_in_home` NULL, and no
+	/// `P:MSG` / `P:POST` reader state), is not the tenant's own profile, is not referenced
+	/// by stored data (action issuer / audience / hat, entry owner / upstream, user share
+	/// subject, partner edge), and `coalesce(synced_at, created_at)` is older than
+	/// `idle_secs`. Also removes the rows' badges; their search docs are reaped afterwards by
+	/// `search::reap_orphans`. Returns the number of profiles deleted.
+	async fn delete_expired_unknown_profiles(
+		&self,
+		tn_id: TnId,
+		idle_secs: i64,
+		limit: u32,
+	) -> ClResult<u64>;
 
 	// Action management
 	//*******************

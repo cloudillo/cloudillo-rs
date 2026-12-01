@@ -47,6 +47,8 @@ pub(crate) fn tenant() -> Router<App> {
 		.route("/api/admin/email/test", post(admin::email::send_test_email))
 		.route("/api/admin/certificates", get(admin::cert::get_cert_status))
 		.route("/api/admin/db/maintenance", post(admin::maintenance::post_db_maintenance))
+		// Handler lives in `cloudillo-file` (admin does not depend on it).
+		.route("/api/admin/gc", post(file::gc::post_admin_gc))
 		.route("/api/admin/backup", get(admin::backup::get_backup).post(admin::backup::post_backup))
 		// Handlers live in `cloudillo-proxy`; kept here to match their URL prefix.
 		.route(

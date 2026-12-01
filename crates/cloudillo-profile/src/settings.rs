@@ -66,6 +66,13 @@ fn validate_post_visibility(v: &SettingValue) -> ClResult<()> {
 	}
 }
 
+fn validate_non_negative_days(v: &SettingValue) -> ClResult<()> {
+	match v {
+		SettingValue::Int(i) if *i >= 0 => Ok(()),
+		_ => Err(Error::ValidationError("Expiry must be >= 0 days".into())),
+	}
+}
+
 /// Register all profile-related settings
 pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 	// Preferred language for emails and notifications
@@ -97,6 +104,35 @@ pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 			.scope(SettingScope::Tenant)
 			.permission(PermissionLevel::User)
 			.validator(validate_post_visibility)
+			.build()?,
+	)?;
+
+	// Expiry of idle unknown profiles (no relationship, no local decision); run by
+	// `sync::ProfileRefreshBatchTask`. The effective value is the min of the positive ones.
+	registry.register(
+		SettingDefinition::builder("profile.unknown_expire_days")
+			.description(
+				"Days before idle profiles you have no relationship with are deleted (0 = never)",
+			)
+			.default(SettingValue::Int(0))
+			.scope(SettingScope::Tenant)
+			.permission(PermissionLevel::User)
+			.validator(validate_non_negative_days)
+			.build()?,
+	)?;
+
+	// Forced maximum retention of idle unknown profiles, applied even when the tenant left
+	// `profile.unknown_expire_days` off.
+	registry.register(
+		SettingDefinition::builder("profile.unknown_expire_max_days")
+			.description(
+				"Maximum days idle profiles without a relationship are kept, for every tenant \
+				 (0 = no cap)",
+			)
+			.default(SettingValue::Int(0))
+			.scope(SettingScope::Global)
+			.permission(PermissionLevel::Admin)
+			.validator(validate_non_negative_days)
 			.build()?,
 	)?;
 
@@ -140,6 +176,17 @@ pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 	registry.register(
 		SettingDefinition::builder("partners.synced_at")
 			.description("Last successful partner sync")
+			.default(SettingValue::Int(0))
+			.scope(SettingScope::Tenant)
+			.permission(PermissionLevel::System)
+			.build()?,
+	)?;
+
+	// Last manual profile re-sync request (unix seconds, 0 = never); cooldown for
+	// `POST /api/profile-resyncs`, written by its handler
+	registry.register(
+		SettingDefinition::builder("profile.resync_at")
+			.description("Last manual profile re-sync")
 			.default(SettingValue::Int(0))
 			.scope(SettingScope::Tenant)
 			.permission(PermissionLevel::System)

@@ -17,6 +17,14 @@ use cloudillo_types::types::{BadgeView, PublicProfile};
 use cloudillo_types::utils::{normalize_id_tag, parse_roles};
 use cloudillo_types::{prelude::*, types::ApiTime};
 
+/// A profile in a relationship with the tenant. NULL when all columns are NULL — wrap in
+/// `coalesce(.., 0)` before negating.
+macro_rules! related_sql {
+	() => {
+		"(following = 1 OR follower = 1 OR connected = 1 OR connected = 'R')"
+	};
+}
+
 /// Parse the `status` CHAR(1) column into a `ProfileStatus` value.
 fn parse_status(row: &sqlx::sqlite::SqliteRow) -> Result<Option<ProfileStatus>, sqlx::Error> {
 	let raw: Option<String> = row.try_get("status")?;
@@ -880,34 +888,36 @@ pub(crate) async fn delete_public_key(db: &SqlitePool, id_tag: &str, key_id: &st
 /// List stale profiles that need refreshing
 ///
 /// Returns profiles that are:
-/// - stale — `synced_at IS NULL` (never-synced stub rows from relationship
-///   hooks) or `synced_at` older than `max_age_secs`, AND
-/// - within the give-up window — `synced_at IS NULL` or no older than
-///   `disable_after_secs`.
+/// - in a relationship with the tenant — `following = 1 OR follower = 1 OR
+///   connected = 1 OR connected = 'R'`; other ("unknown") profiles are refreshed
+///   only when they make contact, never by the batch, AND
+/// - stale — `synced_at` NULL (never-synced stub) or older than `max_age_secs`, AND
+/// - within the give-up window — `coalesce(synced_at, created_at)` no older than
+///   `disable_after_secs`, so a never-synced stub stops being retried once its row
+///   is older than the window. Such a stub that gains a relationship later is still
+///   fetched: the FLLW / CONN hooks' `ensure_profile` syncs an existing never-synced row.
 ///
 /// `Suspended` rows (DB code `'S'`) are included, as a successful refresh is how
 /// they recover `S → A`, but ordered last (`status = 'S'` is NULL for `Active`,
 /// which sorts first) so they only take leftover slots. Past the
 /// `disable_after_secs` cutoff the batch gives up; such a peer still recovers via
-/// a verified token exchange or inbound action (`reactivate_suspended` in
-/// `cloudillo_core::profile_status`) or `POST /api/profiles/{id_tag}/refresh`.
-///
-/// Note: never-synced stub rows (`synced_at IS NULL`) cannot be suspended by the
-/// error-branch logic (it requires a prior success timestamp), so a
-/// permanently-unreachable never-synced stub still retries each cycle.
+/// a verified token exchange or fresh inbound action (lifted by `lift_suspended` in
+/// `cloudillo_core::profile_status`, then re-fetched by `cloudillo_core::refresh_on_contact`
+/// at most once per 24h) or `POST /api/profiles/{id_tag}/refresh`.
 pub(crate) async fn list_stale_profiles(
 	db: &SqlitePool,
 	max_age_secs: i64,
 	disable_after_secs: i64,
 	limit: u32,
 ) -> ClResult<Vec<(TnId, Box<str>, Option<Box<str>>)>> {
-	let rows = sqlx::query(
-		"SELECT tn_id, id_tag, etag FROM profiles
-		WHERE (synced_at IS NULL OR synced_at < unixepoch() - ?1)
-		  AND (synced_at IS NULL OR synced_at >= unixepoch() - ?2)
+	let rows = sqlx::query(concat!(
+		"SELECT tn_id, id_tag, etag FROM profiles WHERE ",
+		related_sql!(),
+		" AND coalesce(synced_at, 0) < unixepoch() - ?1
+		  AND coalesce(synced_at, created_at) >= unixepoch() - ?2
 		ORDER BY status = 'S', synced_at
 		LIMIT ?3",
-	)
+	))
 	.bind(max_age_secs)
 	.bind(disable_after_secs)
 	.bind(limit)
@@ -925,6 +935,105 @@ pub(crate) async fn list_stale_profiles(
 	}
 
 	Ok(results)
+}
+
+/// Up to `limit` relationship profiles of the tenant, never-synced stubs included, except the
+/// tenant's own row. Least recently synced first: SQLite sorts NULL `synced_at` first.
+pub(crate) async fn list_related_profile_tags(
+	db: &SqlitePool,
+	tn_id: TnId,
+	limit: u32,
+) -> ClResult<Vec<Box<str>>> {
+	sqlx::query_scalar(concat!(
+		"SELECT id_tag FROM profiles WHERE tn_id = ?1 AND ",
+		related_sql!(),
+		" AND id_tag NOT IN (SELECT id_tag FROM tenants WHERE tn_id = ?1)",
+		" ORDER BY synced_at, id_tag LIMIT ?2",
+	))
+	.bind(tn_id.0)
+	.bind(limit)
+	.fetch_all(db)
+	.await
+	.db()
+}
+
+/// Delete idle "unknown" profile rows of one tenant (opt-in expiry).
+///
+/// A row is deleted when it has no relationship (`following`, `follower`,
+/// `connected` all unset), no local decision (`status` NULL / `'A'` / `'S'` and
+/// `perm`, `trust`, `roles`, `hat_roles`, `hats`, `hidden_in_home` all NULL, and no
+/// `reader_state` `P:MSG` / `P:POST` row — conversation state is a local decision),
+/// is not the tenant's own profile, is not referenced by stored data (action issuer,
+/// audience or hat; entry `owner_tag` / `upstream_tag`; a user share subject; either
+/// side of a partner edge), and `coalesce(synced_at, created_at)` is older than
+/// `idle_secs`. A mirrored profile picture needs no handling: file GC counts
+/// `profiles.profile_pic` as a reference, so it is collected once the row is gone. At most
+/// `limit` rows per call. The rows' `profile_badges` go in the same transaction; their search
+/// docs are reaped afterwards by `search::reap_orphans` (a reap failure is logged: the
+/// profiles are already gone). Returns the number of profiles deleted.
+pub(crate) async fn delete_expired_unknown_profiles(
+	db: &SqlitePool,
+	tn_id: TnId,
+	idle_secs: i64,
+	limit: u32,
+) -> ClResult<u64> {
+	let mut tx = db.begin().await.db()?;
+	// The reference exclusion is uncorrelated, so SQLite builds it once per call. Its
+	// `IS NOT NULL` filters matter: a NULL inside `NOT IN` makes the test NULL for every row.
+	let id_tags: Vec<Box<str>> = sqlx::query_scalar(concat!(
+		"SELECT id_tag FROM profiles
+		WHERE tn_id = ?1
+		  AND NOT coalesce(",
+		related_sql!(),
+		", 0)
+		  AND (status IS NULL OR status IN ('A', 'S'))
+		  AND perm IS NULL AND trust IS NULL AND roles IS NULL
+		  AND hat_roles IS NULL AND hats IS NULL AND hidden_in_home IS NULL
+		  AND id_tag NOT IN (SELECT id_tag FROM tenants WHERE tn_id = ?1)
+		  AND NOT EXISTS (SELECT 1 FROM reader_state rs WHERE rs.tn_id = ?1
+		    AND rs.kind IN ('P:MSG', 'P:POST') AND rs.ref = profiles.id_tag)
+		  AND id_tag NOT IN (
+		    SELECT issuer_tag FROM actions WHERE tn_id = ?1
+		    UNION SELECT audience FROM actions WHERE tn_id = ?1 AND audience IS NOT NULL
+		    UNION SELECT hat_tag FROM actions WHERE tn_id = ?1 AND hat_tag IS NOT NULL
+		    UNION SELECT owner_tag FROM entries WHERE tn_id = ?1 AND owner_tag IS NOT NULL
+		    UNION SELECT upstream_tag FROM entries WHERE tn_id = ?1 AND upstream_tag IS NOT NULL
+		    UNION SELECT subject_id FROM share_entries WHERE tn_id = ?1 AND subject_type = 'U'
+		    UNION SELECT community FROM partner_edge WHERE tn_id = ?1
+		    UNION SELECT partner FROM partner_edge WHERE tn_id = ?1)
+		  AND coalesce(synced_at, created_at) < unixepoch() - ?2
+		LIMIT ?3",
+	))
+	.bind(tn_id.0)
+	.bind(idle_secs)
+	.bind(limit)
+	.fetch_all(&mut *tx)
+	.await
+	.db()?;
+
+	for id_tag in &id_tags {
+		sqlx::query("DELETE FROM profile_badges WHERE tn_id = ? AND id_tag = ?")
+			.bind(tn_id.0)
+			.bind(id_tag.as_ref())
+			.execute(&mut *tx)
+			.await
+			.db()?;
+		sqlx::query("DELETE FROM profiles WHERE tn_id = ? AND id_tag = ?")
+			.bind(tn_id.0)
+			.bind(id_tag.as_ref())
+			.execute(&mut *tx)
+			.await
+			.db()?;
+	}
+	tx.commit().await.db()?;
+
+	let count = id_tags.len() as u64;
+	if count > 0
+		&& let Err(e) = crate::search::reap_orphans(db, tn_id).await
+	{
+		warn!(tn_id = %tn_id, error = %e, "profile expiry: search reap failed");
+	}
+	Ok(count)
 }
 
 /// Get profile info

@@ -9,8 +9,8 @@
 use cloudillo_meta_adapter_sqlite::MetaAdapterSqlite;
 use cloudillo_types::meta_adapter::{
 	Action, CreateFile, FileStatus, ListActionOptions, ListFileOptions, ListTaskOptions,
-	MANAGED_PARENT_ID, MetaAdapter, ProfileStatus, ProfileType, TRASH_PARENT_ID, UpdateFileOptions,
-	UpsertProfileFields,
+	MANAGED_PARENT_ID, MetaAdapter, ProfileBadgeRow, ProfileConnectionStatus, ProfileStatus,
+	ProfileTrust, ProfileType, TRASH_PARENT_ID, UpdateFileOptions, UpsertProfileFields,
 };
 use cloudillo_types::types::{Patch, Timestamp, TnId};
 use cloudillo_types::worker::WorkerPool;
@@ -322,14 +322,19 @@ async fn test_list_stale_profiles_includes_suspended() {
 	adapter.create_tenant(tn_id, "test_user").await.ok();
 
 	// Both rows are stale: `synced` is left `Undefined`, so `synced_at` stays
-	// NULL, which qualifies as stale and within the give-up window.
-	let active =
-		UpsertProfileFields { typ: Patch::Value(ProfileType::Person), ..Default::default() };
+	// NULL, which qualifies as stale and within the give-up window. Only
+	// relationship rows are polled, so both are followed.
+	let active = UpsertProfileFields {
+		typ: Patch::Value(ProfileType::Person),
+		following: Patch::Value(true),
+		..Default::default()
+	};
 	adapter.upsert_profile(tn_id, "alice", &active).await.expect("upsert active");
 
 	let suspended = UpsertProfileFields {
 		typ: Patch::Value(ProfileType::Person),
 		status: Patch::Value(ProfileStatus::Suspended),
+		following: Patch::Value(true),
 		..Default::default()
 	};
 	adapter
@@ -354,14 +359,18 @@ async fn test_list_stale_profiles_orders_suspended_last() {
 	let tn_id = TnId(1);
 	adapter.create_tenant(tn_id, "test_user").await.ok();
 
-	let active =
-		UpsertProfileFields { typ: Patch::Value(ProfileType::Person), ..Default::default() };
+	let active = UpsertProfileFields {
+		typ: Patch::Value(ProfileType::Person),
+		following: Patch::Value(true),
+		..Default::default()
+	};
 	for id_tag in ["alice", "carol"] {
 		adapter.upsert_profile(tn_id, id_tag, &active).await.expect("upsert active");
 	}
 	let suspended = UpsertProfileFields {
 		typ: Patch::Value(ProfileType::Person),
 		status: Patch::Value(ProfileStatus::Suspended),
+		following: Patch::Value(true),
 		..Default::default()
 	};
 	adapter
@@ -372,15 +381,425 @@ async fn test_list_stale_profiles_orders_suspended_last() {
 	let ids = |rows: Vec<(TnId, Box<str>, Option<Box<str>>)>| -> Vec<String> {
 		rows.iter().map(|(_, id_tag, _)| id_tag.to_string()).collect()
 	};
-	// Count every stale non-S row (the tenant's own row may be one), so the limit is exact.
+	// The tenant's own row has no relationship, so only alice and carol precede bob.
 	let all = ids(adapter.list_stale_profiles(0, 7 * 86400, 100).await.expect("list all"));
 	let n_active = u32::try_from(all.iter().filter(|t| *t != "bob").count()).unwrap();
-	assert!(n_active >= 2, "both active rows are stale");
+	assert_eq!(n_active, 2, "both active rows are stale, the own row is not polled");
 
 	let first = ids(adapter.list_stale_profiles(0, 7 * 86400, n_active).await.expect("list"));
 	assert!(!first.iter().any(|t| t == "bob"), "S row is ordered after every active row");
 	let more = ids(adapter.list_stale_profiles(0, 7 * 86400, n_active + 1).await.expect("list"));
 	assert!(more.iter().any(|t| t == "bob"), "S row still fits the next slot");
+}
+
+/// A raw connection to the same `meta.db`, so a test can age `created_at`, which
+/// the adapter's own surface always sets to now.
+async fn raw_pool(dir: &TempDir) -> sqlx::SqlitePool {
+	sqlx::SqlitePool::connect(&format!("sqlite://{}", dir.path().join("meta.db").display()))
+		.await
+		.expect("raw pool")
+}
+
+/// Push every `created_at` of the tenant's profile rows `days` into the past.
+async fn age_profiles(raw: &sqlx::SqlitePool, tn_id: TnId, days: i64) {
+	sqlx::query("UPDATE profiles SET created_at = unixepoch() - ? WHERE tn_id = ?")
+		.bind(days * 86400)
+		.bind(tn_id.0)
+		.execute(raw)
+		.await
+		.expect("age profiles");
+}
+
+async fn profile_ids(raw: &sqlx::SqlitePool, tn_id: TnId) -> Vec<String> {
+	sqlx::query_scalar("SELECT id_tag FROM profiles WHERE tn_id = ? ORDER BY id_tag")
+		.bind(tn_id.0)
+		.fetch_all(raw)
+		.await
+		.expect("list profile ids")
+}
+
+fn person(f: UpsertProfileFields) -> UpsertProfileFields {
+	UpsertProfileFields { typ: Patch::Value(ProfileType::Person), ..f }
+}
+
+#[tokio::test]
+async fn test_list_stale_profiles_polls_relationships_only() {
+	let (adapter, _temp) = create_test_adapter().await;
+	let tn_id = TnId(1);
+	adapter.create_tenant(tn_id, "test_user").await.ok();
+
+	let rows = [
+		("stranger", person(UpsertProfileFields::default())),
+		("fan", person(UpsertProfileFields { follower: Patch::Value(true), ..Default::default() })),
+		(
+			"friend",
+			person(UpsertProfileFields {
+				connected: Patch::Value(ProfileConnectionStatus::Connected),
+				..Default::default()
+			}),
+		),
+		(
+			"pending",
+			person(UpsertProfileFields {
+				connected: Patch::Value(ProfileConnectionStatus::RequestPending),
+				..Default::default()
+			}),
+		),
+		(
+			"trusted",
+			person(UpsertProfileFields {
+				trust: Patch::Value(ProfileTrust::Always),
+				..Default::default()
+			}),
+		),
+	];
+	for (id_tag, fields) in &rows {
+		adapter.upsert_profile(tn_id, id_tag, fields).await.expect("upsert");
+	}
+
+	let stale = adapter.list_stale_profiles(0, 7 * 86400, 100).await.expect("list stale");
+	let mut ids: Vec<String> = stale.iter().map(|(_, t, _)| t.to_string()).collect();
+	ids.sort();
+	assert_eq!(ids, ["fan", "friend", "pending"], "only relationship rows are polled");
+}
+
+#[tokio::test]
+async fn test_list_stale_profiles_gives_up_on_old_never_synced_stub() {
+	let (adapter, temp) = create_test_adapter().await;
+	let raw = raw_pool(&temp).await;
+	let tn_id = TnId(1);
+	adapter.create_tenant(tn_id, "test_user").await.ok();
+
+	let followed =
+		person(UpsertProfileFields { following: Patch::Value(true), ..Default::default() });
+	adapter.upsert_profile(tn_id, "stub", &followed).await.expect("upsert stub");
+
+	let listed =
+		|rows: Vec<(TnId, Box<str>, Option<Box<str>>)>| rows.iter().any(|(_, t, _)| &**t == "stub");
+	// Never synced (`synced_at` NULL): the give-up window is anchored on `created_at`.
+	let fresh = adapter.list_stale_profiles(0, 7 * 86400, 100).await.expect("list");
+	assert!(listed(fresh), "a recent never-synced stub is still retried");
+
+	age_profiles(&raw, tn_id, 8).await;
+	let old = adapter.list_stale_profiles(0, 7 * 86400, 100).await.expect("list");
+	assert!(!listed(old), "a stub older than disable_after_secs is no longer retried");
+}
+
+#[tokio::test]
+async fn test_delete_expired_unknown_profiles_keeps_relationships_and_decisions() {
+	let (adapter, temp) = create_test_adapter().await;
+	let raw = raw_pool(&temp).await;
+	let tn_id = TnId(1);
+	let other_tn = TnId(2);
+	adapter.create_tenant(tn_id, "test_user").await.ok();
+	adapter.create_tenant(other_tn, "other_user").await.ok();
+
+	let status = |s| person(UpsertProfileFields { status: Patch::Value(s), ..Default::default() });
+	let rows = [
+		// deleted: idle, no relationship, no local decision ('A'/'S' are sync-written)
+		("stranger", person(UpsertProfileFields::default())),
+		("stranger-a", status(ProfileStatus::Active)),
+		("stranger-s", status(ProfileStatus::Suspended)),
+		// kept: relationship
+		("fan", person(UpsertProfileFields { follower: Patch::Value(true), ..Default::default() })),
+		(
+			"idol",
+			person(UpsertProfileFields { following: Patch::Value(true), ..Default::default() }),
+		),
+		(
+			"friend",
+			person(UpsertProfileFields {
+				connected: Patch::Value(ProfileConnectionStatus::Connected),
+				..Default::default()
+			}),
+		),
+		(
+			"pending",
+			person(UpsertProfileFields {
+				connected: Patch::Value(ProfileConnectionStatus::RequestPending),
+				..Default::default()
+			}),
+		),
+		// kept: local decision
+		("blocked", status(ProfileStatus::Blocked)),
+		("muted", status(ProfileStatus::Muted)),
+		("banned", status(ProfileStatus::Banned)),
+		(
+			"trusted",
+			person(UpsertProfileFields {
+				trust: Patch::Value(ProfileTrust::Always),
+				..Default::default()
+			}),
+		),
+		(
+			"roled",
+			person(UpsertProfileFields {
+				roles: Patch::Value(Some(vec!["contributor".into()])),
+				..Default::default()
+			}),
+		),
+		// kept: heard from recently (`synced_at` = now)
+		("fresh", person(UpsertProfileFields { synced: Patch::Value(true), ..Default::default() })),
+	];
+	for (id_tag, fields) in &rows {
+		adapter.upsert_profile(tn_id, id_tag, fields).await.expect("upsert");
+	}
+	adapter
+		.upsert_profile(other_tn, "stranger", &person(UpsertProfileFields::default()))
+		.await
+		.expect("upsert other tenant");
+	let badge = ProfileBadgeRow { community: "club".into(), verified: None };
+	adapter
+		.replace_profile_badges(tn_id, "stranger", std::slice::from_ref(&badge))
+		.await
+		.expect("seed badge");
+
+	// Every row, the tenant's own included (no flags, NULL `synced_at`), is idle by `created_at`.
+	age_profiles(&raw, tn_id, 100).await;
+	age_profiles(&raw, other_tn, 100).await;
+	let other_before = profile_ids(&raw, other_tn).await;
+
+	let n = adapter
+		.delete_expired_unknown_profiles(tn_id, 30 * 86400, 1000)
+		.await
+		.expect("delete expired");
+	assert_eq!(n, 3, "the three idle strangers are deleted");
+
+	let left = profile_ids(&raw, tn_id).await;
+	for gone in ["stranger", "stranger-a", "stranger-s"] {
+		assert!(!left.iter().any(|t| t == gone), "{gone} must be deleted");
+	}
+	for kept in [
+		"fan",
+		"idol",
+		"friend",
+		"pending",
+		"blocked",
+		"muted",
+		"banned",
+		"trusted",
+		"roled",
+		"fresh",
+		"test_user",
+	] {
+		assert!(left.iter().any(|t| t == kept), "{kept} must be kept");
+	}
+	let holders = adapter.list_profile_badge_holders(tn_id, "club").await.expect("holders");
+	assert!(holders.is_empty(), "the deleted profile's badges go with it");
+	assert_eq!(profile_ids(&raw, other_tn).await, other_before, "other tenant untouched");
+}
+
+#[tokio::test]
+async fn test_delete_expired_unknown_profiles_respects_limit() {
+	let (adapter, temp) = create_test_adapter().await;
+	let raw = raw_pool(&temp).await;
+	let tn_id = TnId(1);
+	adapter.create_tenant(tn_id, "test_user").await.ok();
+	for id_tag in ["s1", "s2", "s3"] {
+		adapter
+			.upsert_profile(tn_id, id_tag, &person(UpsertProfileFields::default()))
+			.await
+			.expect("upsert");
+	}
+	age_profiles(&raw, tn_id, 100).await;
+
+	let first = adapter.delete_expired_unknown_profiles(tn_id, 86400, 2).await.expect("delete");
+	assert_eq!(first, 2, "limit caps one call");
+	let second = adapter.delete_expired_unknown_profiles(tn_id, 86400, 2).await.expect("delete");
+	assert_eq!(second, 1, "the next call continues");
+	assert_eq!(profile_ids(&raw, tn_id).await, ["test_user"], "only the own row is left");
+}
+
+#[tokio::test]
+async fn test_delete_expired_unknown_profiles_keeps_conversation_state() {
+	let (adapter, temp) = create_test_adapter().await;
+	let raw = raw_pool(&temp).await;
+	let tn_id = TnId(1);
+	adapter.create_tenant(tn_id, "test_user").await.ok();
+	for id_tag in ["chatter", "reader", "idle"] {
+		adapter
+			.upsert_profile(tn_id, id_tag, &person(UpsertProfileFields::default()))
+			.await
+			.expect("upsert");
+	}
+	for (kind, id_tag) in [("P:MSG", "chatter"), ("P:POST", "reader")] {
+		sqlx::query("INSERT INTO reader_state (tn_id, kind, ref) VALUES (?, ?, ?)")
+			.bind(tn_id.0)
+			.bind(kind)
+			.bind(id_tag)
+			.execute(&raw)
+			.await
+			.expect("seed reader_state");
+	}
+	age_profiles(&raw, tn_id, 100).await;
+
+	let n = adapter
+		.delete_expired_unknown_profiles(tn_id, 86400, 100)
+		.await
+		.expect("delete");
+	assert_eq!(n, 1, "only the row without reader state goes");
+	assert_eq!(profile_ids(&raw, tn_id).await, ["chatter", "reader", "test_user"]);
+	let states: i64 = sqlx::query_scalar("SELECT count(*) FROM reader_state WHERE tn_id = ?")
+		.bind(tn_id.0)
+		.fetch_one(&raw)
+		.await
+		.expect("count reader_state");
+	assert_eq!(states, 2, "reader state is never deleted by expiry");
+}
+
+#[tokio::test]
+async fn test_delete_expired_unknown_profiles_without_tenants_row() {
+	let (adapter, temp) = create_test_adapter().await;
+	let raw = raw_pool(&temp).await;
+	let tn_id = TnId(1);
+	adapter.create_tenant(tn_id, "test_user").await.ok();
+	adapter
+		.upsert_profile(tn_id, "stranger", &person(UpsertProfileFields::default()))
+		.await
+		.expect("upsert");
+	age_profiles(&raw, tn_id, 100).await;
+	sqlx::query("DELETE FROM tenants WHERE tn_id = ?")
+		.bind(tn_id.0)
+		.execute(&raw)
+		.await
+		.expect("drop tenants row");
+
+	// The own-row guard reads `tenants`: without that row its `NOT IN` set is empty and matches
+	// nothing, so the tenant's own profile row is deleted too. The guard depends on that row.
+	let n = adapter
+		.delete_expired_unknown_profiles(tn_id, 86400, 100)
+		.await
+		.expect("delete");
+	assert_eq!(n, 2, "stranger + the test_user row create_tenant wrote, unguarded without tenants");
+	assert!(!profile_ids(&raw, tn_id).await.iter().any(|t| t == "stranger"));
+}
+
+#[tokio::test]
+async fn test_list_related_profile_tags() {
+	let (adapter, temp) = create_test_adapter().await;
+	let raw = raw_pool(&temp).await;
+	let tn_id = TnId(1);
+	adapter.create_tenant(tn_id, "test_user").await.ok();
+	let connected =
+		|c| person(UpsertProfileFields { connected: Patch::Value(c), ..Default::default() });
+	let rows = [
+		("stranger", person(UpsertProfileFields::default())),
+		("fan", person(UpsertProfileFields { follower: Patch::Value(true), ..Default::default() })),
+		(
+			"idol",
+			person(UpsertProfileFields { following: Patch::Value(true), ..Default::default() }),
+		),
+		("friend", connected(ProfileConnectionStatus::Connected)),
+		("pending", connected(ProfileConnectionStatus::RequestPending)),
+		("former", connected(ProfileConnectionStatus::Disconnected)),
+	];
+	for (id_tag, fields) in &rows {
+		adapter.upsert_profile(tn_id, id_tag, fields).await.expect("upsert");
+	}
+	// A never-synced stub (NULL type) the tenant follows, and the own row in a relationship.
+	sqlx::query(
+		"INSERT INTO profiles (tn_id, id_tag, name, following) VALUES (?, 'stub', 'stub', 1)",
+	)
+	.bind(tn_id.0)
+	.execute(&raw)
+	.await
+	.expect("seed stub");
+	sqlx::query("UPDATE profiles SET following = 1 WHERE tn_id = ? AND id_tag = 'test_user'")
+		.bind(tn_id.0)
+		.execute(&raw)
+		.await
+		.expect("relate own row");
+
+	let list = |limit| {
+		let adapter = &adapter;
+		async move {
+			let ids = adapter.list_related_profile_tags(tn_id, limit).await.expect("list");
+			ids.iter().map(ToString::to_string).collect::<Vec<String>>()
+		}
+	};
+	assert_eq!(
+		list(100).await,
+		["fan", "friend", "idol", "pending", "stub"],
+		"relationship rows incl. the stub, never the own row"
+	);
+
+	// Least recently synced first, never-synced (NULL) rows lead; `limit` caps the list.
+	for (id_tag, age) in [("fan", 100), ("friend", 200)] {
+		sqlx::query(
+			"UPDATE profiles SET synced_at = unixepoch() - ? WHERE tn_id = ? AND id_tag = ?",
+		)
+		.bind(age)
+		.bind(tn_id.0)
+		.bind(id_tag)
+		.execute(&raw)
+		.await
+		.expect("set synced_at");
+	}
+	assert_eq!(list(4).await, ["idol", "pending", "stub", "friend"]);
+}
+
+#[tokio::test]
+async fn test_delete_expired_unknown_profiles_keeps_referenced() {
+	let (adapter, temp) = create_test_adapter().await;
+	let raw = raw_pool(&temp).await;
+	let tn_id = TnId(1);
+	adapter.create_tenant(tn_id, "test_user").await.ok();
+	let ids = [
+		"issuer",
+		"audience",
+		"hat",
+		"owner",
+		"upstream",
+		"sharee",
+		"partner",
+		"community",
+		"idle",
+	];
+	for id_tag in ids {
+		adapter
+			.upsert_profile(tn_id, id_tag, &person(UpsertProfileFields::default()))
+			.await
+			.expect("upsert");
+	}
+	let seeds = [
+		"INSERT INTO actions (tn_id, action_id, type, issuer_tag, audience, created_at)
+			VALUES (?1, 'a1~x', 'POST', 'issuer', NULL, unixepoch())",
+		"INSERT INTO actions (tn_id, action_id, type, issuer_tag, audience, created_at)
+			VALUES (?1, 'a1~y', 'MSG', 'test_user', 'audience', unixepoch())",
+		"INSERT INTO actions (tn_id, action_id, type, issuer_tag, hat_tag, created_at)
+			VALUES (?1, 'a1~z', 'POST', 'test_user', 'hat', unixepoch())",
+		"INSERT INTO entries (tn_id, entry_id, status, owner_tag, file_name)
+			VALUES (?1, 'f1~e', 'A', 'owner', 'x.txt')",
+		"INSERT INTO entries (tn_id, entry_id, status, upstream_tag, file_name)
+			VALUES (?1, 'f1~u', 'A', 'upstream', 'y.txt')",
+		"INSERT INTO share_entries (tn_id, resource_type, resource_id, subject_type, subject_id,
+			permission, created_by) VALUES (?1, 'F', 'f1~e', 'U', 'sharee', 'R', 'test_user')",
+		"INSERT INTO partner_edge (tn_id, community, partner) VALUES (?1, 'community', 'partner')",
+	];
+	for sql in seeds {
+		sqlx::query(sql).bind(tn_id.0).execute(&raw).await.expect(sql);
+	}
+	age_profiles(&raw, tn_id, 100).await;
+
+	let n = adapter
+		.delete_expired_unknown_profiles(tn_id, 86400, 100)
+		.await
+		.expect("delete");
+	assert_eq!(n, 1, "only the unreferenced control row goes");
+	assert_eq!(
+		profile_ids(&raw, tn_id).await,
+		[
+			"audience",
+			"community",
+			"hat",
+			"issuer",
+			"owner",
+			"partner",
+			"sharee",
+			"test_user",
+			"upstream"
+		]
+	);
 }
 
 async fn make_image(

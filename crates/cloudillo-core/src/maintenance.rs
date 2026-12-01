@@ -144,10 +144,7 @@ impl Task<App> for DbMaintenanceTask {
 				}),
 				None => serde_json::json!({ "ok": false }),
 			};
-			let msg =
-				crate::ws_broadcast::BroadcastMessage::new("dbMaintenanceDone", data, "system");
-			let delivered = app.broadcast.send_to_tenant(tn_id, msg).await;
-			debug!(tn_id = %tn_id, delivered, "db_maintenance outcome broadcast");
+			crate::ws_broadcast::notify_tenant(app, tn_id, "dbMaintenanceDone", data).await;
 		}
 		Ok(())
 	}

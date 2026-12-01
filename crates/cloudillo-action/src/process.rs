@@ -440,13 +440,14 @@ async fn process_inbound_action_token_inner(
 	check_supported(app.ext::<Arc<DslEngine>>()?, &action)?;
 
 	// 2b. Only a fresh primary token proves the issuer is alive now and lifts the automatic
-	// "unreachable" suspension. A replayed old token doesn't (it would also bump `synced_at` and
-	// keep a dead peer Active), nor does a related token in someone else's bundle. Runs before
-	// step 4 so `refuse_restricted_issuer` and the permission checks see Active.
-	if !via.pre_approved
-		&& action.iat.0 >= Timestamp::now().0 - cloudillo_core::profile_status::FRESH_CONTACT_SECS
-	{
-		cloudillo_core::profile_status::reactivate_suspended(app, tn_id, &action.iss).await;
+	// "unreachable" suspension. A replayed old token doesn't, nor does a related token in someone
+	// else's bundle. Runs before step 4 so `refuse_restricted_issuer` and the permission checks
+	// see Active. The lift leaves `synced_at` alone. The throttled profile refresh waits for
+	// post_store step 6 (`fresh_contact`), so a refused or blocked sender triggers no fetch.
+	let fresh_contact = !via.pre_approved
+		&& action.iat.0 >= Timestamp::now().0 - cloudillo_core::profile_status::FRESH_CONTACT_SECS;
+	if fresh_contact {
+		cloudillo_core::profile_status::lift_suspended(app, tn_id, &action.iss).await;
 	}
 
 	// 3. Resolve definition (try full type, then base type)
@@ -668,6 +669,7 @@ async fn process_inbound_action_token_inner(
 		client_address,
 		is_sync,
 		pre_approved: via.pre_approved,
+		fresh_contact,
 		origin: via.origin,
 	};
 	let result = post_store::process_after_store(

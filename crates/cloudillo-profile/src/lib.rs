@@ -12,6 +12,7 @@ pub mod media;
 pub mod partners;
 pub mod perm;
 pub mod register;
+pub mod resync;
 pub mod settings;
 pub mod sync;
 pub mod update;
@@ -47,6 +48,7 @@ pub fn init(app: &App) -> ClResult<()> {
 	app.scheduler.register::<sync::ProfilePicSyncTask>()?;
 	app.scheduler.register::<partners::PartnerSyncTask>()?;
 	app.scheduler.register::<sync::BadgeResyncTask>()?;
+	app.scheduler.register::<resync::ProfileResyncTask>()?;
 	Ok(())
 }
 

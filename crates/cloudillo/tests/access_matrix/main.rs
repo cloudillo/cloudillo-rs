@@ -6897,6 +6897,30 @@ async fn settings_never_cross_tenant() {
 	}
 }
 
+/// `POST /api/profile-resyncs` passes `require_leader` with the unscoped API key, and a second
+/// press within the cooldown is refused 429 `E-RATE-LIMITED`. The fixture's scheduler never
+/// runs, so the scheduled task does nothing. The cooldown is cleared before and after, as the
+/// `management` layer's MG-864 Allow row shares the tenant.
+#[tokio::test]
+async fn profile_resync_cooldown() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let clear = async || fx.app.settings.delete(alice, "profile.resync_at").await.unwrap();
+	let press = async |name: &str| {
+		let s = fx.subject(name);
+		call(&fx.api, req(&s.host, Method::POST, "/api/profile-resyncs", bearer(s), Body::empty()))
+			.await
+	};
+	clear().await;
+	let (st, b) = press("apikey-unscoped@alice").await;
+	assert_eq!(st, StatusCode::ACCEPTED, "unscoped key resync: {b}");
+	let (st, b) = press("owner@alice").await;
+	assert_eq!(st, StatusCode::TOO_MANY_REQUESTS, "second resync: {b}");
+	assert_eq!(b.pointer("/error/code").and_then(|c| c.as_str()), Some("E-RATE-LIMITED"), "{b}");
+	clear().await;
+}
+
 /// Public auth routes after the move: the QR poll reads its secret only from
 /// `Cloudillo-QR-Secret` — the old `X-QR-Secret` name with the right secret is refused, as is
 /// a wrong secret under the new name (`public_auth_refusals` covers no secret); a registration

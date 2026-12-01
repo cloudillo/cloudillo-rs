@@ -10,8 +10,8 @@ use cloudillo_core::scheduler::{RetryPolicy, Task, TaskId};
 use cloudillo_types::auth_adapter::{ActionToken, AuditCategory, AuditEvent};
 use cloudillo_types::badges::{BADGE_EXP_SLACK_SECS, badge_claims, read_badge_issuer};
 use cloudillo_types::meta_adapter::{
-	Profile, ProfileBadgeRow, ProfileStatus, ProfileType, UpsertProfileFields, UpsertResult,
-	VerifiedBadge,
+	ListTenantsMetaOptions, Profile, ProfileBadgeRow, ProfileStatus, ProfileType,
+	UpsertProfileFields, UpsertResult, VerifiedBadge,
 };
 use cloudillo_types::types::{ApiResponse, PROTOCOL_VERSION, ProfileBase};
 use cloudillo_types::utils::{decode_jwt_no_verify, normalize_id_tag};
@@ -31,8 +31,48 @@ const DEACTIVATE_AFTER_DAYS: i64 = 1;
 /// Days of continuous sync failure before the refresh batch stops attempting.
 const DISABLE_REFRESH_AFTER_DAYS: i64 = 7;
 const SECS_PER_DAY: i64 = 86400;
+/// Most idle unknown profiles one tenant loses per refresh batch run; the next run continues.
+const EXPIRE_BATCH_SIZE: u32 = 1000;
 /// The single profile-picture variant we mirror locally (public, hashed thumbnail).
 const PROFILE_PIC_VARIANT: &str = "vis.pf";
+
+/// Result of one profile refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshOutcome {
+	/// 200: the profile was stored.
+	Modified,
+	/// 304: only `synced_at` moved.
+	NotModified,
+	/// The fetch failed (counts toward suspension, `synced_at` untouched).
+	Failed,
+}
+
+type ContactSeen = lru::LruCache<(TnId, Box<str>), std::time::Instant>;
+
+/// Last contact refresh per (tenant, peer), so a peer whose fetch fails (no row to hold
+/// `synced_at`) is still tried at most once per [`STALE_PROFILE_THRESHOLD_SECS`].
+// In-process only. Evicted past 10k entries and cleared on restart, after which
+// a contact fetches again. Bounded: only accepted inbound actions reach it, and each new
+// issuer already costs a key fetch during verification, so the extra fetch is at most 1:1.
+// Upgrade path: a persisted stub row holding `synced_at`.
+static CONTACT_SEEN: std::sync::LazyLock<parking_lot::Mutex<ContactSeen>> =
+	std::sync::LazyLock::new(|| {
+		let cap = std::num::NonZeroUsize::new(10_000).unwrap_or(std::num::NonZeroUsize::MIN);
+		parking_lot::Mutex::new(lru::LruCache::new(cap))
+	});
+
+/// Whether a contact refresh of `id_tag` is due; stamps it if so.
+fn contact_refresh_due(tn_id: TnId, id_tag: &str) -> bool {
+	let now = std::time::Instant::now();
+	let window = std::time::Duration::from_secs(STALE_PROFILE_THRESHOLD_SECS.unsigned_abs());
+	let mut seen = CONTACT_SEEN.lock();
+	let key = (tn_id, Box::from(id_tag));
+	if seen.get(&key).is_some_and(|t| now.duration_since(*t) < window) {
+		return false;
+	}
+	seen.put(key, now);
+	true
+}
 
 /// Cap of [`PROTOCOL_MISMATCH_SEEN`]
 const MAX_PROTOCOL_MISMATCH_SEEN: usize = 1024;
@@ -103,10 +143,15 @@ fn parse_profile_type(typ: &str) -> ProfileType {
 /// 2. If not, fetches the profile from the remote instance
 /// 3. Creates the profile locally with the fetched data
 ///
+/// An existing but never-synced row (a stub that gained a relationship, e.g. through the
+/// FLLW / CONN hooks) is fetched too, throttled by [`contact_refresh_due`]; the upsert merges
+/// into it.
+///
 /// Returns Ok(true) if the profile was synced (created), Ok(false) if it already existed.
 pub async fn ensure_profile(app: &App, tn_id: TnId, id_tag: &str) -> ClResult<bool> {
-	// Check if profile already exists
-	if app.meta_adapter.read_profile(tn_id, id_tag).await.is_ok() {
+	if let Ok((_, p)) = app.meta_adapter.read_profile(tn_id, id_tag).await
+		&& (p.synced_at.is_some() || !contact_refresh_due(tn_id, id_tag))
+	{
 		tracing::debug!("Profile {} already exists locally", id_tag);
 		return Ok(false);
 	}
@@ -187,7 +232,7 @@ pub async fn ensure_profile(app: &App, tn_id: TnId, id_tag: &str) -> ClResult<bo
 	}
 }
 
-/// Refresh one profile, and whether it was modified: a person tenant's membership (see
+/// Refresh one profile and report its [`RefreshOutcome`]: a person tenant's membership (see
 /// [`via_me_full`]) goes through [`crate::partners::sync_membership`] (profile + partner edges
 /// from `/me/full`, no outbound fetch budget), so its stored etag is always a `/me/full` one;
 /// anything else (incl. a community tenant's partners) through [`refresh_me`].
@@ -196,7 +241,7 @@ pub async fn refresh_profile(
 	tn_id: TnId,
 	id_tag: &str,
 	etag: Option<&str>,
-) -> ClResult<bool> {
+) -> ClResult<RefreshOutcome> {
 	let tenant_typ = app.meta_adapter.read_tenant(tn_id).await?.typ;
 	let membership = app
 		.meta_adapter
@@ -218,13 +263,42 @@ pub async fn refresh_profile(
 	// Unattended paths fetch nothing: unknown partners resolve on the next map-open sync,
 	// which an unresolved one brings forward.
 	let mut fetches = crate::partners::Fetches::exhausted();
-	let (modified, resolved) =
+	let (outcome, resolved) =
 		crate::partners::sync_membership(app, tn_id, &own_id_tag, id_tag, etag, &old, &mut fetches)
 			.await?;
 	if !resolved {
 		crate::partners::mark_partners_partial(app, tn_id).await?;
 	}
-	Ok(modified)
+	Ok(outcome)
+}
+
+/// Refresh a remote profile after fresh verified contact (inbound action issuer, token exchange
+/// principal), at most once per [`STALE_PROFILE_THRESHOLD_SECS`]. An unknown peer is created via
+/// [`ensure_profile`]; a known one gets a conditional refresh with its stored etag.
+///
+/// A failed fetch ([`RefreshOutcome::Failed`]) may re-suspend the just-lifted peer; the contact
+/// proves liveness, so it is lifted again and `synced_at` bumped (also for a never-synced Active
+/// row), holding the throttle. Store errors propagate.
+pub async fn refresh_on_contact(app: &App, tn_id: TnId, id_tag: &str) -> ClResult<()> {
+	if !contact_refresh_due(tn_id, id_tag) {
+		return Ok(());
+	}
+	let stale_before = Timestamp::now().0 - STALE_PROFILE_THRESHOLD_SECS;
+	let is_stale = |p: &Profile<Box<str>>| p.synced_at.is_none_or(|t| t.0 < stale_before);
+	let (etag, p) = match app.meta_adapter.read_profile(tn_id, id_tag).await {
+		Ok(r) => r,
+		// Also covers NULL-`type` stubs, which `read_profile` hides.
+		Err(Error::NotFound) => return ensure_profile(app, tn_id, id_tag).await.map(|_| ()),
+		Err(e) => return Err(e),
+	};
+	if !is_stale(&p) {
+		return Ok(());
+	}
+	let etag = (!etag.is_empty()).then_some(&*etag);
+	if refresh_profile(app, tn_id, id_tag, etag).await? == RefreshOutcome::Failed {
+		cloudillo_core::profile_status::touch_contact_synced(app, tn_id, id_tag).await;
+	}
+	Ok(())
 }
 
 /// Whether a tenant of `tenant_typ` refreshes `p` via `/me/full`: a person tenant's membership.
@@ -234,14 +308,14 @@ fn via_me_full<S: AsRef<str>>(tenant_typ: ProfileType, p: &Profile<S>) -> bool {
 
 /// Refresh an existing profile with a conditional `GET /me` (`If-None-Match: etag`), stored by
 /// [`apply_refresh`]: a 304 bumps `synced_at`, a 200 updates name, type, status, etag and the
-/// picture. Returns whether the profile was modified. A failed fetch is `Ok(false)` (it counts
-/// toward suspension); store errors propagate.
+/// picture. A failed fetch is [`RefreshOutcome::Failed`] (it counts toward suspension); store
+/// errors propagate.
 pub(crate) async fn refresh_me(
 	app: &App,
 	tn_id: TnId,
 	id_tag: &str,
 	etag: Option<&str>,
-) -> ClResult<bool> {
+) -> ClResult<RefreshOutcome> {
 	tracing::debug!("Refreshing profile {} (etag: {:?})", id_tag, etag);
 	let result: ClResult<ConditionalResult<ApiResponse<ProfileBase>>> =
 		app.request.get_conditional(id_tag, "/me", etag).await;
@@ -255,7 +329,7 @@ pub async fn apply_refresh_for_test(
 	tn_id: TnId,
 	id_tag: &str,
 	result: ClResult<ConditionalResult<ProfileBase>>,
-) -> ClResult<bool> {
+) -> ClResult<RefreshOutcome> {
 	apply_refresh(app, tn_id, id_tag, result).await
 }
 
@@ -266,7 +340,7 @@ pub(crate) async fn apply_refresh(
 	tn_id: TnId,
 	id_tag: &str,
 	result: ClResult<ConditionalResult<ProfileBase>>,
-) -> ClResult<bool> {
+) -> ClResult<RefreshOutcome> {
 	// Snapshot prior status so both success branches can recover S → A.
 	let prev_status = app
 		.meta_adapter
@@ -308,7 +382,7 @@ pub(crate) async fn apply_refresh(
 			{
 				sync_or_enqueue_profile_pic(app, tn_id, id_tag, file_id).await?;
 			}
-			Ok(false)
+			Ok(RefreshOutcome::NotModified)
 		}
 		Ok(ConditionalResult::Modified { data: remote, etag: new_etag }) => {
 			check_protocol_version(app, id_tag, &remote).await;
@@ -384,7 +458,7 @@ pub(crate) async fn apply_refresh(
 				}
 			}
 
-			Ok(true)
+			Ok(RefreshOutcome::Modified)
 		}
 		Err(e) => {
 			tracing::warn!("Failed to refresh profile {}: {}", id_tag, e);
@@ -415,7 +489,7 @@ pub(crate) async fn apply_refresh(
 					}
 				}
 			}
-			Ok(false)
+			Ok(RefreshOutcome::Failed)
 		}
 	}
 }
@@ -755,10 +829,114 @@ impl Task<App> for ProfilePicSyncTask {
 	}
 }
 
+/// Effective idle-profile expiry in days from `profile.unknown_expire_days` (`tenant`) and the
+/// global cap `profile.unknown_expire_max_days` (`cap`): the min of the positive values, `None`
+/// when both are off. The cap applies even when the tenant left expiry off.
+fn effective_expire_days(tenant: i64, cap: i64) -> Option<i64> {
+	[tenant, cap].into_iter().filter(|d| *d > 0).min()
+}
+
+/// Delete idle unknown profiles of every tenant with expiry on; per-tenant errors are logged.
+async fn expire_unknown_profiles(app: &App) -> ClResult<()> {
+	let tenants = app.meta_adapter.list_tenants(&ListTenantsMetaOptions::default()).await?;
+	let mut total = 0u64;
+	for tn_id in tenants.into_iter().map(|t| t.tn_id) {
+		let days = async {
+			let tenant = app.settings.get_int(tn_id, "profile.unknown_expire_days").await?;
+			// Global key: the tenant read falls through to the shared value.
+			let cap = app.settings.get_int(tn_id, "profile.unknown_expire_max_days").await?;
+			ClResult::Ok(effective_expire_days(tenant, cap))
+		}
+		.await;
+		let days = match days {
+			Ok(Some(d)) => d,
+			Ok(None) => continue,
+			Err(e) => {
+				warn!(tn_id = %tn_id, error = %e, "profile expiry: reading settings failed");
+				continue;
+			}
+		};
+		match app
+			.meta_adapter
+			.delete_expired_unknown_profiles(
+				tn_id,
+				days.saturating_mul(SECS_PER_DAY),
+				EXPIRE_BATCH_SIZE,
+			)
+			.await
+		{
+			Ok(n) => total += n,
+			Err(e) => warn!(tn_id = %tn_id, error = %e, "profile expiry failed"),
+		}
+	}
+	info!(deleted = total, "profile expiry done");
+	Ok(())
+}
+
+/// Counts of a [`refresh_many`] run.
+#[derive(Debug, Default)]
+pub(crate) struct RefreshTally {
+	pub refreshed: u64,
+	pub not_modified: u64,
+	pub errors: u64,
+}
+
+/// Refresh `items` (`(tenant, id_tag, etag)`), up to 10 at a time. A failed fetch and a store
+/// error both count as errors; store errors are logged.
+pub(crate) async fn refresh_many(
+	app: &App,
+	items: Vec<(TnId, Box<str>, Option<Box<str>>)>,
+) -> RefreshTally {
+	let results: Vec<_> = stream::iter(items)
+		.map(|(tn_id, id_tag, etag)| async move {
+			let result = refresh_profile(app, tn_id, &id_tag, etag.as_deref()).await;
+			(tn_id, id_tag, result)
+		})
+		.buffer_unordered(10)
+		.collect()
+		.await;
+	let mut tally = RefreshTally::default();
+	for (tn_id, id_tag, result) in results {
+		match result {
+			Ok(RefreshOutcome::Modified) => tally.refreshed += 1,
+			Ok(RefreshOutcome::NotModified) => tally.not_modified += 1,
+			Ok(RefreshOutcome::Failed) => tally.errors += 1,
+			Err(e) => {
+				warn!(tn_id = %tn_id, id_tag = %id_tag, error = %e, "profile refresh failed");
+				tally.errors += 1;
+			}
+		}
+	}
+	tally
+}
+
+/// Refresh up to [`BATCH_SIZE`] relationship profiles not synced in 24h.
+async fn refresh_stale(app: &App) -> ClResult<()> {
+	let stale_profiles = app
+		.meta_adapter
+		.list_stale_profiles(
+			STALE_PROFILE_THRESHOLD_SECS,
+			DISABLE_REFRESH_AFTER_DAYS * SECS_PER_DAY,
+			BATCH_SIZE,
+		)
+		.await?;
+	if stale_profiles.is_empty() {
+		info!("No stale profiles to refresh");
+		return Ok(());
+	}
+	info!("Found {} stale profiles to refresh", stale_profiles.len());
+	let t = refresh_many(app, stale_profiles).await;
+	info!(
+		"Profile refresh batch complete: {} refreshed, {} not modified, {} errors",
+		t.refreshed, t.not_modified, t.errors
+	);
+	Ok(())
+}
+
 /// Batch task for refreshing stale profiles
 ///
-/// This task queries profiles that haven't been synced in 24 hours
-/// and refreshes them from their remote instances.
+/// Refreshes relationship profiles not synced in 24h ([`refresh_stale`]), then deletes idle
+/// unknown profiles through [`expire_unknown_profiles`], also when the refresh fails.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileRefreshBatchTask;
 
@@ -782,60 +960,9 @@ impl Task<App> for ProfileRefreshBatchTask {
 
 	async fn run(&self, app: &App) -> ClResult<()> {
 		info!("Starting profile refresh batch task");
-
-		// Query stale profiles
-		let stale_profiles = app
-			.meta_adapter
-			.list_stale_profiles(
-				STALE_PROFILE_THRESHOLD_SECS,
-				DISABLE_REFRESH_AFTER_DAYS * SECS_PER_DAY,
-				BATCH_SIZE,
-			)
-			.await?;
-
-		let total = stale_profiles.len();
-		if total == 0 {
-			info!("No stale profiles to refresh");
-			return Ok(());
-		}
-
-		info!("Found {} stale profiles to refresh", total);
-
-		// Process profiles concurrently (up to 10 at a time)
-		let results: Vec<_> = stream::iter(stale_profiles)
-			.map(|(tn_id, id_tag, etag)| {
-				let app = app.clone();
-				async move {
-					let result = refresh_profile(&app, tn_id, &id_tag, etag.as_deref()).await;
-					(id_tag, result)
-				}
-			})
-			.buffer_unordered(10)
-			.collect()
-			.await;
-
-		// Count results
-		let mut refreshed = 0;
-		let mut not_modified = 0;
-		let mut errors = 0;
-
-		for (id_tag, result) in results {
-			match result {
-				Ok(true) => refreshed += 1,
-				Ok(false) => not_modified += 1,
-				Err(e) => {
-					warn!("Error refreshing profile {}: {}", id_tag, e);
-					errors += 1;
-				}
-			}
-		}
-
-		info!(
-			"Profile refresh batch complete: {} refreshed, {} not modified, {} errors",
-			refreshed, not_modified, errors
-		);
-
-		Ok(())
+		let r = refresh_stale(app).await;
+		let e = expire_unknown_profiles(app).await;
+		r.and(e)
 	}
 }
 
@@ -926,6 +1053,23 @@ impl Task<App> for BadgeResyncTask {
 mod tests {
 	use super::*;
 	use cloudillo_types::meta_adapter::ProfileConnectionStatus;
+
+	#[test]
+	fn contact_refresh_gate_holds_after_first_call() {
+		let tag = "gate-test.example";
+		assert!(contact_refresh_due(TnId(77), tag));
+		assert!(!contact_refresh_due(TnId(77), tag));
+		assert!(contact_refresh_due(TnId(78), tag), "the gate is per tenant");
+	}
+
+	#[test]
+	fn expire_days_is_min_of_positive_values() {
+		assert_eq!(effective_expire_days(0, 0), None);
+		assert_eq!(effective_expire_days(30, 0), Some(30));
+		assert_eq!(effective_expire_days(0, 365), Some(365));
+		assert_eq!(effective_expire_days(30, 365), Some(30));
+		assert_eq!(effective_expire_days(400, 365), Some(365));
+	}
 
 	#[test]
 	fn unknown_profile_type_is_person() {

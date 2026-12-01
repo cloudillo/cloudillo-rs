@@ -1006,6 +1006,7 @@ dependencies = [
  "cloudillo-ref",
  "cloudillo-types",
  "futures",
+ "lru",
  "parking_lot",
  "regex",
  "serde",

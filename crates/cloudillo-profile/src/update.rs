@@ -155,10 +155,10 @@ fn check_hat_roles_patch(
 	Ok(Some((map, connected)))
 }
 
-/// Suspended is the automatic "unreachable" state: only profile sync sets it, so a verified
-/// contact may lift it (`cloudillo_core::profile_status::reactivate_suspended`). Every other
-/// status, Active included, is still accepted, so an admin can lift S by hand; moderation uses
-/// Blocked/Banned.
+/// Suspended is the automatic "unreachable" state: only profile sync sets it, so a fresh verified
+/// contact may lift it (`cloudillo_core::profile_status::lift_suspended`, then the throttled
+/// `cloudillo_core::refresh_on_contact`). Every other status, Active included, is still accepted,
+/// so an admin can lift S by hand; moderation uses Blocked/Banned.
 fn refuse_suspended(status: Patch<ProfileStatus>) -> ClResult<()> {
 	if matches!(status, Patch::Value(ProfileStatus::Suspended)) {
 		return Err(Error::ValidationError("status suspended is set by profile sync only".into()));

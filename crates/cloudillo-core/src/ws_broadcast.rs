@@ -278,6 +278,18 @@ pub fn now_timestamp() -> u64 {
 		.as_secs()
 }
 
+/// Fire-and-forget system message to a tenant's open tabs; logs the delivered count.
+pub async fn notify_tenant(
+	app: &crate::app::App,
+	tn_id: TnId,
+	kind: &'static str,
+	data: serde_json::Value,
+) {
+	let msg = BroadcastMessage::new(kind, data, "system");
+	let delivered = app.broadcast.send_to_tenant(tn_id, msg).await;
+	tracing::debug!(tn_id = %tn_id, delivered, kind, "system message broadcast");
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

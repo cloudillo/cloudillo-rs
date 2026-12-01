@@ -692,18 +692,18 @@ async fn inbound_authority_and_effects() {
 	// Blocked and Banned stay put and keep their roles withheld. The endpoint itself is tested in
 	// management_flows (`suspended_lift_*`).
 	for status in [ProfileStatus::Suspended, ProfileStatus::Blocked, ProfileStatus::Banned] {
-		let name = format!("ia-reactivate-{status:?}").to_lowercase();
+		let name = format!("ia-lift-{status:?}").to_lowercase();
 		let m = issuer(fx, CLUB, Relation::Member, "contributor", &name).await;
 		let f = cloudillo::meta_adapter::UpsertProfileFields {
 			status: Patch::Value(status),
 			..Default::default()
 		};
 		meta.upsert_profile(club, &m.id_tag, &f).await.unwrap();
-		cloudillo_core::profile_status::reactivate_suspended(&fx.app, club, &m.id_tag).await;
+		cloudillo_core::profile_status::lift_suspended(&fx.app, club, &m.id_tag).await;
 		let (_, p) = meta.read_profile(club, &m.id_tag).await.unwrap();
 		let roles = meta.read_profile_roles(club, &m.id_tag).await.unwrap();
 		if status == ProfileStatus::Suspended {
-			assert_eq!(p.status, Some(ProfileStatus::Active), "{status:?}: reactivated");
+			assert_eq!(p.status, Some(ProfileStatus::Active), "{status:?}: lifted");
 			assert!(roles.is_some_and(|r| r.iter().any(|r| &**r == "contributor")), "roles back");
 		} else {
 			assert_eq!(p.status, Some(status), "{status:?}: left as is");
@@ -897,10 +897,96 @@ async fn inbound_authority_and_effects() {
 	rep.finish();
 }
 
+/// The contact refresh. The fixture reaches no remote `/me`, so every fetch fails — the path
+/// under test: a verified contact still bumps `synced_at` (holding the 24h throttle), also for a
+/// never-synced Active row, and only a fresh primary token triggers it.
+#[tokio::test]
+async fn contact_refresh_throttle() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let synced =
+		async |r: &RemoteId| meta.read_profile(alice, &r.id_tag).await.unwrap().1.synced_at;
+
+	// Seeded issuers come synced; these tests need never-synced rows.
+	let fresh_issuer = async |name: &str| {
+		let r = issuer(fx, ALICE, Relation::Connected, "", name).await;
+		let f = cloudillo::meta_adapter::UpsertProfileFields {
+			synced: Patch::Null,
+			..Default::default()
+		};
+		meta.upsert_profile(alice, &r.id_tag, &f).await.unwrap();
+		r
+	};
+
+	// Never-synced Active row: the failed refresh bumps `synced_at`; a second contact within
+	// the throttle fetches nothing and leaves it as is.
+	let r = fresh_issuer("cr-never-synced").await;
+	assert_eq!(synced(&r).await, None, "seeded never-synced");
+	cloudillo_profile::sync::refresh_on_contact(&fx.app, alice, &r.id_tag)
+		.await
+		.unwrap();
+	let first = synced(&r).await;
+	assert!(first.is_some(), "a failed contact refresh bumps synced_at");
+	tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+	cloudillo_profile::sync::refresh_on_contact(&fx.app, alice, &r.id_tag)
+		.await
+		.unwrap();
+	assert_eq!(synced(&r).await, first, "within the throttle: no refetch");
+
+	// `touch_contact_synced` bumps an Active row too; `lift_suspended` changes nothing.
+	let r = fresh_issuer("cr-lift-active").await;
+	cloudillo_core::profile_status::lift_suspended(&fx.app, alice, &r.id_tag).await;
+	assert_eq!(synced(&r).await, None, "no bump: Active row untouched");
+	cloudillo_core::profile_status::touch_contact_synced(&fx.app, alice, &r.id_tag).await;
+	assert!(synced(&r).await.is_some(), "touch_contact_synced on an Active row");
+
+	// Only a fresh token spawns the refresh: a replayed one (stale `iat`) leaves `synced_at`
+	// unset. The stale one goes first, so its refresh (if any) would land before the fresh one's.
+	let post = |r: &RemoteId| {
+		let mut t = claims(r, "POST");
+		t.c = Some(json!(format!("{MARK} contact refresh")));
+		t
+	};
+	let replayed = fresh_issuer("cr-replayed").await;
+	let mut t = post(&replayed);
+	t.iat = Timestamp(Timestamp::now().0 - 2 * cloudillo_core::profile_status::FRESH_CONTACT_SECS);
+	deliver(fx, ALICE, &sign(&replayed, &t)).await;
+	// A fresh token refused at the permission (stranger) or block check triggers no refresh
+	// either. No remote answers `/me`, so a fetch could never create a row: the refusal is
+	// observed on a seeded never-synced row, which a failed refresh would stamp.
+	let mut refused = Vec::new();
+	for (rel, name) in [(Relation::None, "cr-stranger"), (Relation::Blocked, "cr-blocked")] {
+		let r = issuer(fx, ALICE, rel, "", name).await;
+		let f = cloudillo::meta_adapter::UpsertProfileFields {
+			synced: Patch::Null,
+			..Default::default()
+		};
+		meta.upsert_profile(alice, &r.id_tag, &f).await.unwrap();
+		let got = deliver(fx, ALICE, &sign(&r, &post(&r))).await;
+		assert_eq!(got, Actual::Deny, "{name}: refused");
+		refused.push(r);
+	}
+	let fresh = fresh_issuer("cr-fresh").await;
+	let got = deliver(fx, ALICE, &sign(&fresh, &post(&fresh))).await;
+	assert_eq!(got, Actual::Allow, "fresh token admitted");
+	let mut waited = 0;
+	while synced(&fresh).await.is_none() && waited < 300 {
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		waited += 1;
+	}
+	assert!(synced(&fresh).await.is_some(), "a fresh token refreshes its issuer");
+	assert_eq!(synced(&replayed).await, None, "a replayed token triggers no refresh");
+	for r in &refused {
+		assert_eq!(synced(r).await, None, "{}: a refused contact triggers no refresh", r.id_tag);
+	}
+}
+
 /// `POST /api/inbox`: a bundle over `MAX_RELATED_TOKENS` (8) is refused whole, nothing stored;
 /// a valid primary is admitted while a forged related APRV riding with it is not, and a primary
-/// with a forged signature is never admitted (IB-24). The fixture
-/// runs no scheduler, so the verifier task the handler queued is run here, as it would be.
+/// with a forged signature is never admitted (IB-24) and leaves no issuer row (IB-188). The
+/// fixture runs no scheduler, so the verifier task the handler queued is run here.
 #[tokio::test]
 async fn inbox_async() {
 	use cloudillo::action::task::ActionVerifierTask;
@@ -953,6 +1039,29 @@ async fn inbox_async() {
 		let _ = ActionVerifierTask::new(alice, bad.as_str().into(), None).run(&fx.app).await;
 	}
 	assert_eq!(admitted(fx, alice, &action_hash(&bad)).await, Actual::Deny, "IB-24 bad signature");
+
+	// IB-188: the on-contact profile refresh runs only after verification, so a forged primary
+	// from an issuer alice has no row for leaves no issuer row behind. Only the key is cached
+	// (no `seed_issuer`, which always upserts a row). Caveats: the refresh is `tokio::spawn`ed
+	// from post_store, so this cannot prove a spawned task never runs later, and `read_profile`
+	// hides NULL-`type` stubs, so a stub row would also read as NotFound.
+	let ghost = crate::fixture::remote("zqm-ia-ghost");
+	let meta = &fx.app.meta_adapter;
+	meta.add_profile_public_key(&ghost.id_tag, &ghost.key_id, &ghost.spki_b64, None)
+		.await
+		.unwrap();
+	let mut t = claims(&ghost, "POST");
+	t.c = Some(json!(format!("{MARK} inbox async ghost")));
+	let forged = sign(&crate::fixture::remote("zqm-ia-ghost-forger"), &t);
+	if send(forged.clone(), Vec::new()).await.is_success() {
+		let _ = ActionVerifierTask::new(alice, forged.as_str().into(), None).run(&fx.app).await;
+	}
+	assert_eq!(admitted(fx, alice, &action_hash(&forged)).await, Actual::Deny, "IB-188 forged");
+	let row = meta.read_profile(alice, &ghost.id_tag).await;
+	assert!(
+		matches!(row, Err(cloudillo::error::Error::NotFound)),
+		"IB-188: a forged action creates no issuer profile row"
+	);
 }
 
 /// `profile.visibility_cap` bounds an inbound member post: `followers` stores a Public ask as

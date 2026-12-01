@@ -1564,6 +1564,14 @@ const SET_ALERT_EMAIL: Route = Call("PUT", "/api/settings/audit.alert_email", r#
 const SET_REMEMBER: Route = Call("PUT", "/api/settings/auth.remember_days", r#"{"value":30}"#);
 const SET_TRASH_DAYS: Route =
 	Call("PUT", "/api/settings/file.trash_retention_days", r#"{"value":30}"#);
+// Profile expiry: the tenant's own retention is User-level, the instance cap Global/Admin.
+const SET_EXPIRE_DAYS: Route =
+	Call("PUT", "/api/settings/profile.unknown_expire_days", r#"{"value":30}"#);
+// Written at its default (0 = no cap), like the other Admin rows (MG-536..543).
+const SET_EXPIRE_CAP: Route =
+	Call("PUT", "/api/settings/profile.unknown_expire_max_days", r#"{"value":0}"#);
+const RESYNC: Route = Call("POST", "/api/profile-resyncs", "");
+const SET_RESYNC_AT: Route = Call("PUT", "/api/settings/profile.resync_at", r#"{"value":0}"#);
 const GET_COMMUNITY: Route = Get("/api/settings/onboarding.community");
 const GET_TILES: Route = Get("/api/settings/map.tile_sources");
 const SET_SHORTCUTS: Route =
@@ -2995,6 +3003,37 @@ pub const MG: &[Row] = &[
 	("MG-842", "sharelink-r@alice", "", MOUNT_MISSING, "Deny"),
 	("MG-843", "sharelink-w@alice", "", MOUNT_MISSING, "Deny"),
 	("MG-844", "idp-key@alice", "", MOUNT_MISSING, "Deny"),
+	// Unknown-profile expiry (User level), mirroring MG-11..18, plus the credentials that carry
+	// the tenant's id_tag without being it.
+	("MG-850", "owner@alice", "", SET_EXPIRE_DAYS, "Allow"),
+	("MG-851", "m_leader@club", "", SET_EXPIRE_DAYS, "Allow"),
+	("MG-852", "apikey-unscoped@alice", "", SET_EXPIRE_DAYS, "Allow"),
+	("MG-853", "stranger@alice", "", SET_EXPIRE_DAYS, "Deny"),
+	("MG-854", "m_contributor@club", "", SET_EXPIRE_DAYS, "Deny"),
+	("MG-855", "sharelink-w@alice", "", SET_EXPIRE_DAYS, "Deny"),
+	("MG-856", "owner-scoped-w@alice", "", SET_EXPIRE_DAYS, "Deny"),
+	("MG-857", "apikey-dav@alice", "", SET_EXPIRE_DAYS, "Deny"),
+	("MG-858", "follower@alice", "", SET_EXPIRE_DAYS, "Deny"),
+	("MG-859", "idp-key@alice", "", SET_EXPIRE_DAYS, "Deny"),
+	("MG-860", "anon@alice", "", SET_EXPIRE_DAYS, "Deny"),
+	// The instance cap on it is Admin-level: SADM writes it (denied: MG-862 grid).
+	("MG-861", "owner-sadm@admin", "", SET_EXPIRE_CAP, "Allow"),
+	// Manual profile re-sync (`require_leader`). One Allow per tenant: a second one would hit
+	// the cooldown (429); the unscoped API key and the cooldown are in `profile_resync_cooldown`.
+	("MG-864", "owner@alice", "", RESYNC, "Allow"),
+	("MG-865", "m_leader@club", "", RESYNC, "Allow"),
+	("MG-866", "stranger@alice", "", RESYNC, "Deny"),
+	("MG-867", "m_contributor@club", "", RESYNC, "Deny"),
+	("MG-868", "follower@alice", "", RESYNC, "Deny"),
+	("MG-869", "sharelink-w@alice", "", RESYNC, "Deny"),
+	("MG-870", "owner-scoped-w@alice", "", RESYNC, "Deny"),
+	("MG-871", "apikey-dav@alice", "", RESYNC, "Deny"),
+	("MG-872", "idp-key@alice", "", RESYNC, "Deny"),
+	("MG-873", "anon@alice", "", RESYNC, "Deny"),
+	// The cooldown stamp is System-level: no credential writes it.
+	("MG-874", "owner@alice", "", SET_RESYNC_AT, "Deny"),
+	("MG-875", "m_leader@club", "", SET_RESYNC_AT, "Deny"),
+	("MG-876", "owner-sadm@admin", "", SET_RESYNC_AT, "Deny"),
 ];
 
 /// Placement targets: a parent / root that does not exist, alice's Direct canonical folder.
@@ -3169,6 +3208,7 @@ const ADMIN_ROUTES: &[(&str, Route)] = &[
 	("MG-216", Call("POST", "/api/admin/email/test", "{}")),
 	("MG-217", Get("/api/admin/certificates")),
 	("MG-218", Call("POST", "/api/admin/db/maintenance", "{}")),
+	("MG-863", Call("POST", "/api/admin/gc", "{}")),
 	("MG-219", Call("POST", "/api/admin/proxy-sites", "{}")),
 	// The fixture's one proxy site.
 	("MG-220", Get("/api/admin/proxy-sites/1")),
@@ -3324,9 +3364,9 @@ const SETTINGS_WRITE_DENIED: &[&str] = &[
 	"follower@alice",
 ];
 
-/// Admin-level settings writes (MG-536..543 are SADM's Allow rows). The tenant owner is refused
-/// too: Global keys are instance-wide, and Tenant/Admin keys bound the owner's own session,
-/// API keys and trash (as `auth.session_timeout`, MG-20).
+/// Admin-level settings writes (MG-536..543 and MG-861 are SADM's Allow rows). The tenant owner
+/// is refused too: Global keys are instance-wide, and Tenant/Admin keys bound the owner's own
+/// session, API keys, trash and profile retention (as `auth.session_timeout`, MG-20).
 const ADMIN_SETTINGS_ROUTES: &[(&str, Route)] = &[
 	("MG-546", SET_PEERS),
 	("MG-547", SET_PUSH_ALLOWED),
@@ -3335,6 +3375,7 @@ const ADMIN_SETTINGS_ROUTES: &[(&str, Route)] = &[
 	("MG-550", SET_ALERT_EMAIL),
 	("MG-551", SET_REMEMBER),
 	("MG-552", SET_TRASH_DAYS),
+	("MG-862", SET_EXPIRE_CAP),
 ];
 const ADMIN_SETTINGS_DENIED: &[&str] = &[
 	"owner@alice",

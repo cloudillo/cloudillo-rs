@@ -11,7 +11,8 @@
 //! ```
 //!
 //! Server-pushed `type` values: `action`, `notification`, `fileIdGenerated`
-//! (`{contentId, tempId}`), `dbMaintenanceDone`, `searchReindexDone`, and `ack`
+//! (`{contentId, tempId}`), `dbMaintenanceDone`, `gcDone`, `searchReindexDone`,
+//! `profileResyncDone` (`{ok, refreshed, notModified, errors}`), and `ack`
 //! (`{status}`) in answer to every client frame (`ping` answers `{status: "pong"}`).
 //!
 //! Close codes, sent by the upgrade handlers in `cloudillo::websocket` for every WS

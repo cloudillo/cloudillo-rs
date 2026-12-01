@@ -85,6 +85,7 @@ impl MetaAdapterSqlite {
 			.filename(&db_path)
 			.create_if_missing(true)
 			.journal_mode(sqlite::SqliteJournalMode::Wal)
+			.busy_timeout(std::time::Duration::from_secs(30))
 			.pragma("temp_store", "MEMORY");
 
 		let db = sqlite::SqlitePoolOptions::new()
@@ -235,6 +236,19 @@ impl MetaAdapter for MetaAdapterSqlite {
 		limit: u32,
 	) -> ClResult<Vec<(TnId, Box<str>, Option<Box<str>>)>> {
 		profile::list_stale_profiles(&self.dbr, max_age_secs, disable_after_secs, limit).await
+	}
+
+	async fn list_related_profile_tags(&self, tn_id: TnId, limit: u32) -> ClResult<Vec<Box<str>>> {
+		profile::list_related_profile_tags(&self.dbr, tn_id, limit).await
+	}
+
+	async fn delete_expired_unknown_profiles(
+		&self,
+		tn_id: TnId,
+		idle_secs: i64,
+		limit: u32,
+	) -> ClResult<u64> {
+		profile::delete_expired_unknown_profiles(&self.db, tn_id, idle_secs, limit).await
 	}
 
 	// Action management

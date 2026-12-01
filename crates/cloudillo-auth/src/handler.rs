@@ -17,7 +17,7 @@ use crate::totp;
 use cloudillo_core::{
 	ActionVerifyFn, Auth,
 	extract::{IdTag, OptionalAuth},
-	profile_status::reactivate_suspended,
+	profile_status::lift_and_refresh,
 	roles::{active_member_role, expand_roles, expand_roles_preserving_extras},
 	settings::SettingValue,
 };
@@ -1084,14 +1084,14 @@ pub async fn post_access_token(
 				// Every credential check passed: a fresh PROXY/APRV proves the peer is reachable.
 				// Later refusals (scope, token mint) refuse the request, not the credential, so
 				// the lift stands.
-				reactivate_suspended(&app, tn_id, &endorsement.iss).await;
+				lift_and_refresh(&app, tn_id, &endorsement.iss).await;
 				Some((endorsement.iss, local))
 			}
 			None => None,
 		};
 		// Same proof of life as the hat partner above; lifted before the role read below,
 		// which must see `Active`.
-		reactivate_suspended(&app, tn_id, &auth_action.iss).await;
+		lift_and_refresh(&app, tn_id, &auth_action.iss).await;
 
 		debug!(
 			"Creating access token with t={}, u={}, scope={:?}",
@@ -1479,7 +1479,7 @@ pub async fn post_hat_endorse(
 	// A fresh PROXY to us proves the member is reachable; lifted before the role read below,
 	// which must see `Active`. A later role or peer refusal refuses the endorsement, not the
 	// credential, so the lift stands.
-	reactivate_suspended(&app, tn_id, &proxy.iss).await;
+	lift_and_refresh(&app, tn_id, &proxy.iss).await;
 	// No active role here, no hat.
 	let role = active_member_role(&app, tn_id, &proxy.iss).await?.ok_or(Error::NotFound)?;
 

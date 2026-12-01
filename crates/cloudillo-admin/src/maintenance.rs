@@ -21,17 +21,9 @@
 
 use axum::{Json, extract::State, http::StatusCode};
 use cloudillo_core::maintenance::DbMaintenanceTask;
-use cloudillo_types::types::ApiResponse;
-use serde::Serialize;
+use cloudillo_types::types::{ApiResponse, TaskAccepted};
 
 use crate::prelude::*;
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DbMaintenanceResponse {
-	/// Scheduler task id, so the run can be found in `tasks` and in the logs.
-	pub task_id: u64,
-}
 
 /// POST /api/admin/db/maintenance — compact the search index and reclaim space.
 ///
@@ -46,7 +38,7 @@ pub struct DbMaintenanceResponse {
 pub async fn post_db_maintenance(
 	State(app): State<App>,
 	tn_id: TnId,
-) -> ClResult<(StatusCode, Json<ApiResponse<DbMaintenanceResponse>>)> {
+) -> ClResult<(StatusCode, Json<ApiResponse<TaskAccepted>>)> {
 	// NOT the nightly task's key. The scheduler dedups by key and a `.now()`
 	// schedule carries `cron: None`, so reusing `core.db_maintenance` would
 	// overwrite the recurring row's cron expression and silently kill the
@@ -65,7 +57,7 @@ pub async fn post_db_maintenance(
 
 	info!(tn_id = %tn_id, %task_id, "Database maintenance requested");
 
-	Ok((StatusCode::ACCEPTED, Json(ApiResponse::new(DbMaintenanceResponse { task_id }))))
+	Ok((StatusCode::ACCEPTED, Json(ApiResponse::new(TaskAccepted { task_id }))))
 }
 
 // vim: ts=4

@@ -33,15 +33,16 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
+use axum::{Json, extract::State, http::StatusCode};
 use futures::StreamExt;
-use serde::{Deserialize, Serialize};
 
 use crate::prelude::*;
 use cloudillo_core::scheduler::{Task, TaskId};
 use cloudillo_types::meta_adapter::{ListTenantsMetaOptions, MANAGED_PARENT_ID};
-use cloudillo_types::types::SHARED_TN;
+use cloudillo_types::types::{ApiResponse, SHARED_TN, TaskAccepted};
 
 const DEFAULT_SAFETY_WINDOW_SECS: i64 = 3600;
 
@@ -61,9 +62,44 @@ pub(crate) const DEFAULT_SCRATCH_WINDOW_SECS: i64 = 86_400;
 /// synchronous upload.
 pub(crate) const MIN_SCRATCH_WINDOW_SECS: i64 = 3600;
 
-/// Periodic file + blob GC task. Scheduled via cron at process start.
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct GcTask;
+/// Set while a sweep runs. The nightly (`file.gc`) and manual (`file.gc:manual`) runs
+/// have different scheduler keys, so the scheduler alone does not keep them apart.
+static GC_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Clears [`GC_RUNNING`] on drop, so an early `?` return cannot leave it stuck.
+struct GcRunGuard;
+
+impl Drop for GcRunGuard {
+	fn drop(&mut self) {
+		GC_RUNNING.store(false, Ordering::Release);
+	}
+}
+
+/// Tenants waiting for a `gcDone`, pushed by [`post_admin_gc`] and taken by the next sweep
+/// as it claims [`GC_RUNNING`], both under this lock: a requester only hears about a sweep
+/// that began after their request (one landing mid-sweep gets 409).
+///
+/// Process-wide, not a task field: the scheduler dedups `file.gc:manual` by key, so a second
+/// admin gets the queued task back. The nightly sweep takes the list too (it started after the
+/// request; the manual task then skips). Not persisted: nobody is notified after a restart.
+static GC_WAITERS: parking_lot::Mutex<Vec<TnId>> = parking_lot::Mutex::new(Vec::new());
+
+/// Periodic file + blob GC task. Scheduled via cron at process start, and on demand
+/// through [`post_admin_gc`] (`manual`, ctx `"manual"`). A second manual request matches the
+/// queued row; who to notify lives in [`GC_WAITERS`].
+#[derive(Debug, Default)]
+pub struct GcTask {
+	/// Run on demand: skipped when an earlier sweep already answered every waiter.
+	pub manual: bool,
+}
+
+/// Fire-and-forget `gcDone` broadcast to a [`GC_WAITERS`] snapshot; a dropped message must
+/// not fail the task.
+async fn notify_gc_done(app: &App, waiters: Vec<TnId>, data: serde_json::Value) {
+	for tn_id in waiters {
+		cloudillo_core::ws_broadcast::notify_tenant(app, tn_id, "gcDone", data.clone()).await;
+	}
+}
 
 #[async_trait]
 impl Task<App> for GcTask {
@@ -74,15 +110,34 @@ impl Task<App> for GcTask {
 		Self::kind()
 	}
 
-	fn build(_id: TaskId, _ctx: &str) -> ClResult<Arc<dyn Task<App>>> {
-		Ok(Arc::new(GcTask))
+	fn build(_id: TaskId, ctx: &str) -> ClResult<Arc<dyn Task<App>>> {
+		Ok(Arc::new(Self { manual: ctx == "manual" }))
 	}
 
 	fn serialize(&self) -> ClResult<String> {
-		Ok(String::new())
+		Ok(if self.manual { "manual" } else { "" }.to_string())
 	}
 
 	async fn run(&self, app: &App) -> ClResult<()> {
+		let (claimed, waiters) = {
+			let mut waiters = GC_WAITERS.lock();
+			let claimed = GC_RUNNING
+				.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+				.is_ok();
+			(claimed, std::mem::take(&mut *waiters))
+		};
+		if !claimed {
+			info!("gc: another sweep is already running, skipping");
+			let data = serde_json::json!({ "ok": true, "skipped": true });
+			notify_gc_done(app, waiters, data).await;
+			return Ok(());
+		}
+		let _guard = GcRunGuard;
+		if self.manual && waiters.is_empty() {
+			info!("gc: manual run already answered by an earlier sweep, skipping");
+			return Ok(());
+		}
+
 		let safety_window_secs = app
 			.settings
 			.get_int_opt(SHARED_TN, "file.gc_safety_window_secs")
@@ -113,13 +168,15 @@ impl Task<App> for GcTask {
 				(0, 0)
 			});
 
-		let mut tn_ids: Vec<TnId> = app
-			.meta_adapter
-			.list_tenants(&ListTenantsMetaOptions::default())
-			.await?
-			.into_iter()
-			.map(|t| t.tn_id)
-			.collect();
+		let tenants = match app.meta_adapter.list_tenants(&ListTenantsMetaOptions::default()).await
+		{
+			Ok(tenants) => tenants,
+			Err(e) => {
+				notify_gc_done(app, waiters, serde_json::json!({ "ok": false })).await;
+				return Err(e);
+			}
+		};
+		let mut tn_ids: Vec<TnId> = tenants.into_iter().map(|t| t.tn_id).collect();
 		// Sweep the shared blob store as well (it has no `tenants` row).
 		if !tn_ids.contains(&SHARED_TN) {
 			tn_ids.push(SHARED_TN);
@@ -147,6 +204,17 @@ impl Task<App> for GcTask {
 			scratch_scanned,
 			scratch_deleted
 		);
+		notify_gc_done(
+			app,
+			waiters,
+			serde_json::json!({
+				"ok": true,
+				"filesDeleted": total_files_deleted,
+				"blobsDeleted": total_blobs_deleted,
+				"scratchDeleted": scratch_deleted,
+			}),
+		)
+		.await;
 		Ok(())
 	}
 }
@@ -439,7 +507,7 @@ pub async fn schedule(app: &App) -> ClResult<()> {
 		.flatten()
 		.unwrap_or_else(|| "0 4 * * *".to_string());
 
-	let task: Arc<dyn Task<App>> = Arc::new(GcTask);
+	let task: Arc<dyn Task<App>> = Arc::new(GcTask { manual: false });
 	app.scheduler
 		.task(task)
 		.key("file.gc")
@@ -450,9 +518,58 @@ pub async fn schedule(app: &App) -> ClResult<()> {
 	Ok(())
 }
 
+/// POST /api/admin/gc — run the file + blob GC now, server-wide.
+///
+/// Gated by `require_admin` (server-wide `SADM`) through the admin router; lives here
+/// because `cloudillo-admin` does not depend on `cloudillo-file`. The 202 only says the
+/// sweep was scheduled; the outcome arrives as a `gcDone` message on the requesting
+/// tenant's WebSocket bus. No retry policy, matching the nightly task.
+#[axum::debug_handler]
+pub async fn post_admin_gc(
+	State(app): State<App>,
+	tn_id: TnId,
+) -> ClResult<(StatusCode, Json<ApiResponse<TaskAccepted>>)> {
+	// NOT the nightly task's key. The scheduler dedups by key and a `.now()` schedule
+	// carries `cron: None`, so reusing `file.gc` would overwrite the recurring row's cron
+	// expression and silently kill the nightly GC until the next process restart.
+	// One key for every tenant, so a second press gets the queued row back.
+	let added = {
+		let mut waiters = GC_WAITERS.lock();
+		if GC_RUNNING.load(Ordering::Acquire) {
+			return Err(Error::Conflict("garbage collection already running".into()));
+		}
+		let added = !waiters.contains(&tn_id);
+		if added {
+			waiters.push(tn_id);
+		}
+		added
+	};
+	let task = Arc::new(GcTask { manual: true });
+	let task_id = match app.scheduler.task(task).key("file.gc:manual").now().await {
+		Ok(id) => id,
+		Err(e) => {
+			if added {
+				GC_WAITERS.lock().retain(|t| *t != tn_id);
+			}
+			return Err(e);
+		}
+	};
+
+	info!(tn_id = %tn_id, %task_id, "Garbage collection requested");
+
+	Ok((StatusCode::ACCEPTED, Json(ApiResponse::new(TaskAccepted { task_id }))))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_run_guard_clears_the_running_flag_on_drop() {
+		GC_RUNNING.store(true, Ordering::Release);
+		drop(GcRunGuard);
+		assert!(!GC_RUNNING.load(Ordering::Acquire));
+	}
 
 	#[tokio::test]
 	async fn the_scratch_sweep_removes_only_stale_regular_files() {

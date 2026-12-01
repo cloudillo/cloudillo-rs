@@ -387,6 +387,13 @@ impl AppBuilder {
 		});
 		extensions.insert(ensure_profile_fn);
 
+		// Register the on-contact profile refresh (inbound issuer, token exchange principal)
+		let contact_profile_fn =
+			cloudillo_core::ContactProfileFn(Box::new(|app, tn_id, id_tag| {
+				Box::pin(cloudillo_profile::sync::refresh_on_contact(app, tn_id, id_tag))
+			}));
+		extensions.insert(contact_profile_fn);
+
 		// Register badge resync scheduling for action hooks (joining/following a community)
 		let badge_resync_fn: cloudillo_core::BadgeResyncFn = Box::new(|app, tn_id, community| {
 			Box::pin(cloudillo_profile::sync::schedule_badge_resync(app, tn_id, community))

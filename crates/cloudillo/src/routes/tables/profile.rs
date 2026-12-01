@@ -23,6 +23,7 @@
 //! | `/api/me/idp/resend`                   | | `own()` ᴱ | | | |
 //! | `/api/profiles`                        | `own()` ᴱ ᵀ | | | | |
 //! | `/api/profile-lookups`                 | `batch()` ᴾ | | | | |
+//! | `/api/profile-resyncs`                 | | `tenant_profile()` ᴸ | | | |
 //! | `/api/profiles/{idTag}`                | `read()` ᶜ | | | `write()` ᶜ | |
 //! | `/api/profiles/{idTag}/refresh`        | | `own()` ᴱ | | | |
 //! | `/api/profiles/{idTag}/settings`       | `own()` ᴱ | | | | |
@@ -64,7 +65,7 @@ use crate::prelude::*;
 use crate::routes::policy::upload_body_limit;
 use crate::settings;
 use cloudillo_profile::{
-	channel, community, handler, idp_status, list, media, partners, register, update,
+	channel, community, handler, idp_status, list, media, partners, register, resync, update,
 };
 
 /// Profile reads, gated by `check_perm_profile("read")`.
@@ -168,6 +169,7 @@ pub(crate) fn tenant_profile() -> Router<App> {
 		// Profile/cover images are buffered whole into memory (`Bytes`).
 		.route("/api/me/image", put(media::put_profile_image).layer(upload_body_limit()))
 		.route("/api/me/cover", put(media::put_cover_image).layer(upload_body_limit()))
+		.route("/api/profile-resyncs", post(resync::post_profile_resync))
 }
 
 /// Profile creation. Attack surface: account enumeration, spam registration —

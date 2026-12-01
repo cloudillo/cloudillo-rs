@@ -662,6 +662,14 @@ impl CursorData {
 	}
 }
 
+/// 202 body for an endpoint that scheduled a task.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskAccepted {
+	/// Scheduler task id, so the run can be found in `tasks` and in the logs.
+	pub task_id: u64,
+}
+
 /// Success response envelope: `{ "data": …, "next"?: "<cursor>", "total"?: <int> }`
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

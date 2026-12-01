@@ -162,7 +162,7 @@ fn send_etag<'a>(
 }
 
 /// Refresh membership `community` from its authenticated `/me/full` (profile and partner
-/// edges in one round): `(modified, resolved)`. A failed fetch keeps the old edges; partners
+/// edges in one round): `(outcome, resolved)`. A failed fetch keeps the old edges; partners
 /// left unresolved keep only theirs (see [`community_partners`]). The etag is stored after the
 /// edges, and cleared on a partial resolution, so the next sync is not answered by a 304. A
 /// `/me/full` without `partners` lists none: the old edges are cleared.
@@ -177,23 +177,23 @@ pub(crate) async fn sync_membership(
 	etag: Option<&str>,
 	old: &HashSet<(Box<str>, Box<str>)>,
 	fetches: &mut Fetches,
-) -> ClResult<(bool, bool)> {
+) -> ClResult<(crate::sync::RefreshOutcome, bool)> {
 	let etag = send_etag(etag, old, community);
 	let result: ClResult<ConditionalResult<ApiResponse<types::Profile>>> =
 		app.request.get_conditional_auth(tn_id, community, "/me/full", etag).await;
 	let result = match result {
 		Ok(r) => r,
 		Err(e) => {
-			let modified = crate::sync::refresh_me(app, tn_id, community, None).await?;
+			let outcome = crate::sync::refresh_me(app, tn_id, community, None).await?;
 			warn!(%community, "partner sync: /me/full failed, keeping old edges: {}", e);
-			return Ok((modified, false));
+			return Ok((outcome, false));
 		}
 	};
 	let ConditionalResult::Modified { data, etag: new_etag } = result else {
-		let modified =
+		let outcome =
 			crate::sync::apply_refresh(app, tn_id, community, Ok(ConditionalResult::NotModified))
 				.await?;
-		return Ok((modified, true));
+		return Ok((outcome, true));
 	};
 	let types::Profile {
 		id_tag, name, r#type, profile_pic, keys, partners, protocol_version, ..
@@ -203,7 +203,7 @@ pub(crate) async fn sync_membership(
 	let base =
 		ProfileBase { id_tag, name, r#type, profile_pic, keys, badges: None, protocol_version };
 	let base = ConditionalResult::Modified { data: base, etag: None };
-	let modified = crate::sync::apply_refresh(app, tn_id, community, Ok(base)).await?;
+	let outcome = crate::sync::apply_refresh(app, tn_id, community, Ok(base)).await?;
 
 	let partners = sanitize_remote_partners(partners.unwrap_or_default(), own_id_tag, community);
 	let (partners, resolved) =
@@ -213,7 +213,7 @@ pub(crate) async fn sync_membership(
 	let etag = if resolved { new_etag.unwrap_or_default() } else { "".into() };
 	let fields = UpsertProfileFields { etag: Patch::Value(etag), ..Default::default() };
 	app.meta_adapter.upsert_profile(tn_id, community, &fields).await?;
-	Ok((modified, resolved))
+	Ok((outcome, resolved))
 }
 
 /// Backdate `partners.synced_at` like a partial sync, so the next map open runs a full
