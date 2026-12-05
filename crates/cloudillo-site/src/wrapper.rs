@@ -44,7 +44,7 @@
 use serde::Deserialize;
 use serde_json::json;
 
-use cloudillo_types::meta_adapter::SiteNavItem;
+use cloudillo_types::meta_adapter::{ProfileType, SiteNavItem};
 
 /// Type of the metadata script that opens every fragment.
 ///
@@ -157,6 +157,8 @@ pub struct SiteChrome<'a> {
 	pub owner_name: &'a str,
 	/// File id, not a URL — the shell's `<ProfilePicture>` takes the id.
 	pub owner_profile_pic: Option<&'a str>,
+	/// Owner profile type; the shell draws a community owner as a squircle.
+	pub owner_type: ProfileType,
 	/// Mount serving this request: where the nav's container-relative paths and
 	/// the site's own root sit in the URL space.
 	pub mount_path: &'a str,
@@ -428,7 +430,8 @@ fn push_boot_seed(out: &mut String, chrome: &SiteChrome) {
 		"owner": {
 			"idTag": chrome.owner_id_tag,
 			"name": chrome.owner_name,
-			"profilePic": chrome.owner_profile_pic
+			"profilePic": chrome.owner_profile_pic,
+			"type": chrome.owner_type.as_str()
 		},
 		"site": {
 			"host": chrome.host,
@@ -547,6 +550,7 @@ mod tests {
 			owner_id_tag: "alice.tld",
 			owner_name: "Alice",
 			owner_profile_pic: Some("pic1"),
+			owner_type: ProfileType::Person,
 			mount_path: "/",
 			doc_file_id: "doc1",
 			nav,
@@ -728,6 +732,7 @@ mod tests {
 		let at = html.find(SITE_SEED_TYPE).expect("seed");
 		let seed = &html[at..html[at..].find("</script>").expect("seed end") + at];
 		assert!(seed.contains(r#""idTag":"alice.tld""#), "{seed}");
+		assert!(seed.contains(r#""type":"person""#), "{seed}");
 		assert!(seed.contains(r#""docFileId":"doc1""#), "{seed}");
 		assert!(seed.contains(r#""mountPath":"/blog""#), "{seed}");
 		// Targets reach the seed site-absolute, so a mounted document serving this
@@ -741,6 +746,17 @@ mod tests {
 		assert!(!seed.contains("<b>"), "{seed}");
 		// In `<head>`, so the shell reads it at module load.
 		assert!(at < html.find("</head>").expect("head"));
+	}
+
+	#[test]
+	fn the_boot_seed_carries_a_community_owner_type() {
+		let mut chrome = chrome(&[]);
+		chrome.owner_type = ProfileType::Community;
+		let html = render_page(&ctx(chrome), &format!("{META}\n<article>body</article>"));
+
+		let at = html.find(SITE_SEED_TYPE).expect("seed");
+		let seed = &html[at..html[at..].find("</script>").expect("seed end") + at];
+		assert!(seed.contains(r#""type":"community""#), "{seed}");
 	}
 
 	/// A row written before the input validation existed — or straight into the

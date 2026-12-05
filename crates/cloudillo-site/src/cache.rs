@@ -30,7 +30,7 @@ use tokio::sync::RwLock;
 use crate::prelude::*;
 use axum::http::HeaderValue;
 use cloudillo_types::auth_adapter::ListTenantsOptions;
-use cloudillo_types::meta_adapter::{SiteDoc, SiteNavChild, SiteNavItem, Tenant};
+use cloudillo_types::meta_adapter::{ProfileType, SiteDoc, SiteNavChild, SiteNavItem, Tenant};
 use cloudillo_types::validation::{
 	dns_host_to_unicode_lossy, id_tag_to_ascii_lossy, strip_host_port,
 };
@@ -131,6 +131,8 @@ pub struct SiteEntry {
 	pub owner_name: Box<str>,
 	/// Owner profile picture id, resolved to a URL by the renderer.
 	pub owner_profile_pic: Option<Box<str>>,
+	/// Owner profile type — the shell draws a community owner as a squircle.
+	pub owner_type: ProfileType,
 	/// Fingerprint of everything the wrapper paints around a page — owner, picture,
 	/// nav tree — for the wrapped `ETag`.
 	///
@@ -350,6 +352,7 @@ async fn build_entry(
 		mounts,
 		owner_name: tenant.name,
 		owner_profile_pic: tenant.profile_pic,
+		owner_type: tenant.typ,
 		serves_root: false,
 		nav: Vec::new(),
 		derived_nav: Vec::new(),
@@ -497,7 +500,7 @@ pub async fn refresh_tenant_profile(app: &App, tn_id: TnId) -> ClResult<()> {
 			.map(|(h, e)| (h.clone(), Arc::clone(e)));
 		match live {
 			Some((host, entry)) => {
-				let next = with_owner(&entry, tenant.name, tenant.profile_pic);
+				let next = with_owner(&entry, tenant.name, tenant.profile_pic, tenant.typ);
 				// Keyed on the map's own key, not on the clone's `host`.
 				map.insert(host, Arc::new(next));
 				true
@@ -522,12 +525,18 @@ pub async fn refresh_tenant_profile(app: &App, tn_id: TnId) -> ClResult<()> {
 	refresh_tenant(app, tn_id).await
 }
 
-/// `entry` with a new owner name and picture, and the chrome tag that follows from
+/// `entry` with a new owner name, picture and type, and the chrome tag that follows from
 /// them; everything the containers contribute is carried over untouched.
 ///
 /// Split out of [`refresh_tenant_profile`] so that can be tested without an `App`.
-fn with_owner(entry: &SiteEntry, name: Box<str>, profile_pic: Option<Box<str>>) -> SiteEntry {
-	let mut next = SiteEntry { owner_name: name, owner_profile_pic: profile_pic, ..entry.clone() };
+fn with_owner(
+	entry: &SiteEntry,
+	name: Box<str>,
+	profile_pic: Option<Box<str>>,
+	owner_type: ProfileType,
+) -> SiteEntry {
+	let mut next =
+		SiteEntry { owner_name: name, owner_profile_pic: profile_pic, owner_type, ..entry.clone() };
 	next.chrome_tag = chrome_tag(&next);
 	next
 }
@@ -607,6 +616,7 @@ fn chrome_tag(site: &SiteEntry) -> u32 {
 		Some(pic) => fnv_field(hash, pic),
 		None => fnv_field(hash, "\u{0}"),
 	};
+	hash = fnv_field(hash, site.owner_type.as_str());
 	for entry in &site.nav {
 		hash = fnv_field(hash, &entry.label);
 		hash = fnv_field(hash, &entry.target);
@@ -852,12 +862,26 @@ mod tests {
 			mounts,
 			owner_name: "Alice".into(),
 			owner_profile_pic: None,
+			owner_type: ProfileType::Person,
 			chrome_tag: 0,
 			csp: HeaderValue::from_static(""),
 			serves_root: false,
 			nav: Vec::new(),
 			derived_nav: Vec::new(),
 		}
+	}
+
+	/// The shell draws a community owner differently, so a type change must reach a
+	/// returning reader.
+	#[test]
+	fn a_type_change_changes_the_chrome_tag() {
+		let mut before = entry(&["/"]);
+		before.chrome_tag = chrome_tag(&before);
+
+		let after = with_owner(&before, "Alice".into(), None, ProfileType::Community);
+
+		assert_eq!(after.owner_type, ProfileType::Community);
+		assert_ne!(after.chrome_tag, before.chrome_tag);
 	}
 
 	/// The publisher emits flat entries today, but its own type nests to eight
@@ -915,7 +939,7 @@ mod tests {
 		}];
 		before.chrome_tag = chrome_tag(&before);
 
-		let after = with_owner(&before, "Bob".into(), Some("b1~pic".into()));
+		let after = with_owner(&before, "Bob".into(), Some("b1~pic".into()), ProfileType::Person);
 
 		assert_eq!(&*after.owner_name, "Bob");
 		assert_eq!(after.owner_profile_pic.as_deref(), Some("b1~pic"));

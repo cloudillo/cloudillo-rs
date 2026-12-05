@@ -396,6 +396,7 @@ fn site_chrome<'a>(site: &'a SiteEntry, mount: &'a SiteMount, path: &'a str) -> 
 		owner_id_tag: &site.id_tag,
 		owner_name: &site.owner_name,
 		owner_profile_pic: site.owner_profile_pic.as_deref(),
+		owner_type: site.owner_type,
 		mount_path: &mount.mount_path,
 		doc_file_id: &mount.doc_file_id,
 		nav: &site.nav,
