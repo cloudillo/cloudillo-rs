@@ -173,6 +173,8 @@ mod tests {
 		assert!(scope_permits(s, &Method::POST, "/api/uploads/standard"));
 		assert!(scope_permits(s, &Method::GET, "/api/variants/b1~xyz"));
 		assert!(scope_permits(s, &Method::GET, "/ws/crdt/f1~abc"));
+		// The large-update side channel of `/ws/crdt`.
+		assert!(scope_permits(s, &Method::POST, "/api/files/f1~abc/crdt-update"));
 		assert!(scope_permits(s, &Method::GET, "/ws/file-changes"));
 		// Prefixes, not path stems: the bare collections are not on the file surface.
 		assert!(!scope_permits(s, &Method::POST, "/api/uploads"));

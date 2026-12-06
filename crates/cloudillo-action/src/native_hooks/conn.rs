@@ -23,6 +23,7 @@ use crate::prelude::*;
 use crate::task::{CreateAction, create_action};
 use cloudillo_types::meta_adapter::{ProfileConnectionStatus, UpsertProfileFields};
 use cloudillo_types::roles::parse_hat_roles;
+use cloudillo_types::types::ConnectionMode;
 
 /// Content for an outbound `CONN:ACC`: our hat role map for `peer`'s members, when set
 async fn acc_content(app: &App, tn_id: TnId, peer: &str) -> Option<serde_json::Value> {
@@ -344,7 +345,7 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 			// No mutual request - check connection_mode setting
 			let connection_mode = app
 				.settings
-				.get_string_opt(tn_id, "profile.connection_mode")
+				.get_string_opt(tn_id, cloudillo_core::settings::CONNECTION_MODE_SETTING)
 				.await
 				.ok()
 				.flatten();
@@ -431,8 +432,8 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 				return Ok(HookResult::default());
 			}
 
-			match connection_mode.as_deref() {
-				Some("I") => {
+			match connection_mode.as_deref().and_then(ConnectionMode::parse) {
+				Some(ConnectionMode::Ignore) => {
 					// IGNORE mode: Auto-delete/reject the connection request.
 					// Rest at 'D' (rejected/deleted) and abort further processing.
 					info!(
@@ -445,7 +446,7 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 						..Default::default()
 					});
 				}
-				Some("A") => {
+				Some(ConnectionMode::AutoAccept) => {
 					// AUTO-ACCEPT mode: Create response CONN action and connect
 					info!(
 						"CONN: Auto-accepting connection from {} (connection_mode=A)",
@@ -501,12 +502,12 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 					// but *following* needs no consent — turn on the directional
 					// `follower` flag now so the issuer receives our broadcasts
 					// immediately, exactly as FLLW on_receive does. Gated on the same
-					// profile.allow_followers setting FLLW honors.
+					// `cloudillo_core::settings::ALLOW_FOLLOWERS_SETTING` FLLW honors.
 					info!("CONN: Connection request from {} requires confirmation", context.issuer);
 
 					let allow_followers = app
 						.settings
-						.get_bool(tn_id, "profile.allow_followers")
+						.get_bool(tn_id, cloudillo_core::settings::ALLOW_FOLLOWERS_SETTING)
 						.await
 						.unwrap_or(true);
 					if allow_followers {

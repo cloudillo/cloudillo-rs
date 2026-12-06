@@ -368,6 +368,80 @@ pub struct Profile {
 	pub badges: Option<Vec<String>>,
 	/// [`PROTOCOL_VERSION`] of the serving node; `None` from a node predating it.
 	pub protocol_version: Option<u32>,
+	/// Owner's public relationship settings; `None` from a node predating them.
+	pub settings: Option<PublicProfileSettings>,
+}
+
+/// Public subset of the profile owner's settings.
+///
+/// Set only by `/api/me/full` (`get_tenant_profile`); `None` on other `Profile` producers
+/// and from older peers.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicProfileSettings {
+	/// `profile.connection_mode`
+	#[serde(default, deserialize_with = "unknown_as_none")]
+	pub connection_mode: Option<ConnectionMode>,
+	/// `profile.allow_followers`
+	#[serde(default, deserialize_with = "unknown_as_none")]
+	pub allow_followers: Option<bool>,
+	/// `profile.default_relation`; `None` = connect
+	#[serde(default, deserialize_with = "unknown_as_none")]
+	pub default_relation: Option<DefaultRelation>,
+}
+
+/// Decodes a value this node does not know (a newer peer's) as `None`.
+fn unknown_as_none<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+	D: Deserializer<'de>,
+	T: serde::de::DeserializeOwned,
+{
+	let v = Option::<serde_json::Value>::deserialize(d)?;
+	Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// `profile.connection_mode`: how incoming connection requests are handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum ConnectionMode {
+	#[serde(rename = "M")]
+	Manual,
+	#[serde(rename = "A")]
+	AutoAccept,
+	#[serde(rename = "I")]
+	Ignore,
+}
+
+impl ConnectionMode {
+	/// The stored setting value, by its serde name; `None` for anything unknown.
+	pub fn parse(s: &str) -> Option<Self> {
+		parse_by_serde_name(s)
+	}
+
+	/// As shown publicly: ignore reads as manual, so a requester cannot tell they are ignored.
+	pub fn public(self) -> Self {
+		if self == Self::Ignore { Self::Manual } else { self }
+	}
+}
+
+/// A unit enum variant by its serde name: one table for the wire, storage and validators.
+fn parse_by_serde_name<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
+	T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(s)).ok()
+}
+
+/// `profile.default_relation`: the relation a profile offers first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultRelation {
+	Connect,
+	Follow,
+}
+
+impl DefaultRelation {
+	/// The stored setting value, by its serde name; `None` for anything unknown.
+	pub fn parse(s: &str) -> Option<Self> {
+		parse_by_serde_name(s)
+	}
 }
 
 /// Reduced, deliberately public projection returned by `GET /api/profiles/batch` and as
@@ -1633,6 +1707,43 @@ mod api_response_tests {
 		);
 		let last = serde_json::to_value(ApiResponse::with_next(vec![1], None)).ok();
 		assert_eq!(last, Some(json!({ "data": [1] })));
+	}
+}
+
+#[cfg(test)]
+mod public_settings_tests {
+	use super::{ConnectionMode, DefaultRelation, PublicProfileSettings};
+
+	#[test]
+	fn unknown_peer_settings_still_decode() -> Result<(), serde_json::Error> {
+		let s: PublicProfileSettings = serde_json::from_str(
+			r#"{"connectionMode":"Z","defaultRelation":"wave","allowFollowers":"yes"}"#,
+		)?;
+		assert_eq!(s.connection_mode, None);
+		assert_eq!(s.default_relation, None);
+		assert_eq!(s.allow_followers, None);
+		let s: PublicProfileSettings = serde_json::from_str(
+			r#"{"connectionMode":"A","defaultRelation":"follow","allowFollowers":false}"#,
+		)?;
+		assert_eq!(s.connection_mode, Some(ConnectionMode::AutoAccept));
+		assert_eq!(s.default_relation, Some(DefaultRelation::Follow));
+		assert_eq!(s.allow_followers, Some(false));
+		Ok(())
+	}
+
+	#[test]
+	fn parse_follows_the_serde_names() {
+		assert_eq!(ConnectionMode::parse("I"), Some(ConnectionMode::Ignore));
+		assert_eq!(ConnectionMode::parse("Manual"), None);
+		assert_eq!(DefaultRelation::parse("connect"), Some(DefaultRelation::Connect));
+		assert_eq!(DefaultRelation::parse("Follow"), None);
+	}
+
+	#[test]
+	fn ignore_is_shown_as_manual() {
+		assert_eq!(ConnectionMode::Ignore.public(), ConnectionMode::Manual);
+		assert_eq!(ConnectionMode::AutoAccept.public(), ConnectionMode::AutoAccept);
+		assert_eq!(ConnectionMode::Manual.public(), ConnectionMode::Manual);
 	}
 }
 

@@ -6,8 +6,10 @@
 use crate::prelude::*;
 use cloudillo_core::profile_visibility::{CONNECTION_VISIBILITY, SectionVisibility};
 use cloudillo_core::settings::{
-	PermissionLevel, SettingDefinition, SettingScope, SettingValue, SettingsRegistry,
+	ALLOW_FOLLOWERS_SETTING, CONNECTION_MODE_SETTING, DEFAULT_RELATION_SETTING, PermissionLevel,
+	SettingDefinition, SettingScope, SettingValue, SettingsRegistry,
 };
+use cloudillo_types::types::{ConnectionMode, DefaultRelation};
 
 /// Tenant setting: ordered `"<community idTag>:<STD|PAT>"` keys of the badges `/api/me` shows.
 pub const BADGES_SETTING: &str = "profile.badges";
@@ -47,6 +49,24 @@ fn validate_section_visibility(v: &SettingValue) -> ClResult<()> {
 		SettingValue::String(s) if SectionVisibility::parse(s).is_some() => Ok(()),
 		_ => Err(Error::ValidationError(
 			"Visibility must be public, verified, follower, connected or a role".into(),
+		)),
+	}
+}
+
+/// `profile.default_relation`: `connect` or `follow`.
+fn validate_default_relation(v: &SettingValue) -> ClResult<()> {
+	match v {
+		SettingValue::String(s) if DefaultRelation::parse(s).is_some() => Ok(()),
+		_ => Err(Error::ValidationError("Default relation must be 'connect' or 'follow'".into())),
+	}
+}
+
+/// `profile.connection_mode`: `M`, `A` or `I`.
+fn validate_connection_mode(v: &SettingValue) -> ClResult<()> {
+	match v {
+		SettingValue::String(s) if ConnectionMode::parse(s).is_some() => Ok(()),
+		_ => Err(Error::ValidationError(
+			"Connection mode must be 'M' (manual), 'A' (auto-accept) or 'I' (ignore)".into(),
 		)),
 	}
 }
@@ -138,7 +158,7 @@ pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 
 	// Allow followers
 	registry.register(
-		SettingDefinition::builder("profile.allow_followers")
+		SettingDefinition::builder(ALLOW_FOLLOWERS_SETTING)
 			.description("Allow others to follow you")
 			.default(SettingValue::Bool(true))
 			.scope(SettingScope::Tenant)
@@ -195,24 +215,27 @@ pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 
 	// Connection mode (auto-handling for incoming connection requests)
 	registry.register(
-		SettingDefinition::builder("profile.connection_mode")
+		SettingDefinition::builder(CONNECTION_MODE_SETTING)
 			.description(
 				"Auto-handling for incoming connection requests: M=manual, A=auto-accept, I=ignore",
 			)
 			.default(SettingValue::String("M".into()))
 			.scope(SettingScope::Tenant)
 			.permission(PermissionLevel::User)
-			.validator(|v| {
-				if let SettingValue::String(s) = v
-					&& ["M", "A", "I"].contains(&s.as_str())
-				{
-					return Ok(());
-				}
-				Err(Error::ValidationError(
-					"Connection mode must be 'M' (manual), 'A' (auto-accept) or 'I' (ignore)"
-						.into(),
-				))
-			})
+			.validator(validate_connection_mode)
+			.build()?,
+	)?;
+
+	// Which relation a visitor is offered first; unset = connect (join for communities)
+	registry.register(
+		SettingDefinition::builder(DEFAULT_RELATION_SETTING)
+			.description(
+				"Relation offered first on the profile: connect or follow; unset = connect",
+			)
+			.scope(SettingScope::Tenant)
+			.permission(PermissionLevel::User)
+			.optional(true)
+			.validator(validate_default_relation)
 			.build()?,
 	)?;
 
@@ -305,6 +328,24 @@ mod tests {
 		assert!(v(serde_json::json!(["Club.Test:STD"])).is_err(), "non-canonical idTag");
 		assert!(v(serde_json::json!(["club.test:XYZ"])).is_err(), "unknown slot");
 		assert!(validate_badges(&SettingValue::String("a.test:STD".into())).is_err(), "not array");
+	}
+
+	#[test]
+	fn default_relation_takes_connect_or_follow() {
+		for w in ["connect", "follow"] {
+			assert!(validate_default_relation(&SettingValue::String(w.into())).is_ok(), "{w}");
+		}
+		assert!(validate_default_relation(&SettingValue::String("x".into())).is_err());
+		assert!(validate_default_relation(&SettingValue::Bool(true)).is_err());
+	}
+
+	#[test]
+	fn connection_mode_takes_m_a_or_i() {
+		for w in ["M", "A", "I"] {
+			assert!(validate_connection_mode(&SettingValue::String(w.into())).is_ok(), "{w}");
+		}
+		assert!(validate_connection_mode(&SettingValue::String("X".into())).is_err());
+		assert!(validate_connection_mode(&SettingValue::Bool(true)).is_err());
 	}
 
 	#[test]

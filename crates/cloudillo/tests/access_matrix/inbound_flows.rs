@@ -10,7 +10,7 @@ use serde_json::json;
 
 use cloudillo::auth_adapter::ActionToken;
 use cloudillo::meta_adapter::{ListActionOptions, PatchReaderState, ProfileStatus, ProfileType};
-use cloudillo::settings::SettingValue;
+use cloudillo::settings::{ALLOW_FOLLOWERS_SETTING, CONNECTION_MODE_SETTING, SettingValue};
 use cloudillo::types::{Patch, Timestamp, TnId};
 
 use crate::fixture::{ALICE, CLUB, Fixture, RemoteId, call, prof, req, sign};
@@ -401,7 +401,7 @@ async fn inbound_branches() {
 	// turns on the issuer's `follower` flag. Allow = the follow took effect.
 	let settings = &fx.app.settings;
 	settings
-		.set(alice, "profile.allow_followers", SettingValue::Bool(false), &["SADM"])
+		.set(alice, ALLOW_FOLLOWERS_SETTING, SettingValue::Bool(false), &["SADM"])
 		.await
 		.unwrap();
 	for (ids, typ) in [(("IB-25", "IB-26"), "FLLW"), (("IB-27", "IB-28"), "CONN")] {
@@ -419,7 +419,7 @@ async fn inbound_branches() {
 		let (_, p) = meta.read_profile(alice, &r.id_tag).await.unwrap();
 		check(&mut rep, ids.1, &r, Deny, if p.follower { Allow } else { Deny });
 	}
-	settings.delete(alice, "profile.allow_followers").await.unwrap();
+	settings.delete(alice, ALLOW_FOLLOWERS_SETTING).await.unwrap();
 
 	// IDP:REG with `idp.enabled` off (the fixture default): refused, no identity created.
 	let created = || crate::fixture::IDP_CREATED.load(std::sync::atomic::Ordering::Relaxed);
@@ -519,14 +519,14 @@ async fn inbound_authority_and_effects() {
 		t
 	};
 	settings
-		.set(alice, "profile.connection_mode", mode("A"), &["SADM"])
+		.set(alice, CONNECTION_MODE_SETTING, mode("A"), &["SADM"])
 		.await
 		.unwrap();
 	let r = issuer(fx, ALICE, Relation::None, "", "ia-mode-a").await;
 	deliver(fx, ALICE, &sign(&r, &conn(&r))).await;
 	check(&mut rep, "IB-33", &r, Allow, connected(alice, r.id_tag.clone()).await);
 	settings
-		.set(alice, "profile.connection_mode", mode("I"), &["SADM"])
+		.set(alice, CONNECTION_MODE_SETTING, mode("I"), &["SADM"])
 		.await
 		.unwrap();
 	let r = issuer(fx, ALICE, Relation::None, "", "ia-mode-i").await;
@@ -534,11 +534,25 @@ async fn inbound_authority_and_effects() {
 	deliver(fx, ALICE, &tok).await;
 	let dropped = status_of(fx, alice, &action_hash(&tok)).await.as_deref() == Some("D");
 	check(&mut rep, "IB-34", &r, Deny, if dropped { Deny } else { Allow });
-	settings.delete(alice, "profile.connection_mode").await.unwrap();
-	settings
-		.set(club, "profile.connection_mode", mode("I"), &["SADM"])
-		.await
-		.unwrap();
+	// IB-189: the public profile shows ignore mode as manual, so a stranger cannot tell
+	// their request is being dropped. Allow = `settings.connectionMode` reads `M`.
+	let (_, me) = call(&fx.api, req(ALICE, Method::GET, "/api/me/full", None, Body::empty())).await;
+	let shown_manual =
+		me.pointer("/data/settings/connectionMode").and_then(|v| v.as_str()) == Some("M");
+	// Anonymous request, so not reported against the issuer `r`
+	rep.cell();
+	if !shown_manual {
+		rep.add(Mismatch {
+			op: "inbox:branch".into(),
+			rule: "IB-189",
+			expected: format!("{Allow:?}"),
+			actual: format!("{Deny:?}"),
+			subject: "anonymous".into(),
+			object: "IB-189".into(),
+		});
+	}
+	settings.delete(alice, CONNECTION_MODE_SETTING).await.unwrap();
+	settings.set(club, CONNECTION_MODE_SETTING, mode("I"), &["SADM"]).await.unwrap();
 	let r = issuer(fx, CLUB, Relation::None, "", "ia-mode-invited").await;
 	let mut i = row("a1~zqm-ia-club-invt", "INVT", CLUB);
 	let community = format!("@{CLUB}");
@@ -549,7 +563,7 @@ async fn inbound_authority_and_effects() {
 	t.aud = Some(CLUB.into());
 	deliver(fx, CLUB, &sign(&r, &t)).await;
 	check(&mut rep, "IB-35", &r, Allow, connected(club, r.id_tag.clone()).await);
-	settings.delete(club, "profile.connection_mode").await.unwrap();
+	settings.delete(club, CONNECTION_MODE_SETTING).await.unwrap();
 
 	// A deletion by someone other than the author leaves the target as it was.
 	let victim = "zqm-ia-victim.test";

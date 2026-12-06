@@ -29,6 +29,7 @@
 //! | `/api/files/{id}/tags/{tag}`          | | | `write()` ᶜ | | `write()` ᶜ |
 //! | `/api/files/{id}/user-data`           | | | | `user_data()` ᴱ | |
 //! | `/api/files/{id}/refresh`             | | `user_data()` ᴱ | | | |
+//! | `/api/files/{id}/crdt-update`         | | `user_data()` ᴱ ᴮ | | | |
 //! | `/api/files/{id}/shares`              | `shares()` ᴱ | `shares()` ᴱ | | | |
 //! | `/api/files/{id}/shares/{shareId}`    | | | | `shares()` ᴱ | `shares()` ᴱ |
 //! | `/api/shares`                         | `shares()` ᴱ | | | | |
@@ -130,11 +131,18 @@ pub(crate) fn app_management() -> Router<App> {
 ///
 /// Users can pin/star any file they have read access to. The refresh endpoint
 /// also lives here: it checks read-access on the destination row internally
-/// rather than going through the file-write ABAC layer.
+/// rather than going through the file-write ABAC layer, as does `crdt-update`.
 pub(crate) fn user_data() -> Router<App> {
 	Router::new()
 		.route("/api/files/{id}/user-data", patch(management::patch_file_user_data))
 		.route("/api/files/{id}/refresh", post(handler::refresh_file))
+		// Large CRDT updates: the handler checks write access like `/ws/crdt` and bounds
+		// the body itself; large bodies are spooled to `tmp_dir`, the permit is taken only
+		// for apply.
+		.route(
+			"/api/files/{id}/crdt-update",
+			post(crate::websocket::post_crdt_update).layer(DefaultBodyLimit::disable()),
+		)
 }
 
 /// Share-entry queries and file share management — authentication only; the

@@ -50,15 +50,36 @@ async fn audit_doc_open(
 	audit::record_by(app, ev, actor, addr).await;
 }
 
+/// `access.doc.open` details for a CRDT socket (`crdt`) or side-channel write (`crdt-update`).
+fn crdt_audit_details(
+	doc_id: &str,
+	content_id: &str,
+	level: AccessLevel,
+	read_only: bool,
+	kind: &str,
+) -> serde_json::Value {
+	serde_json::json!({
+		"fileId": doc_id,
+		"contentId": content_id,
+		"access": level.as_str(),
+		"readOnly": read_only,
+		"kind": kind,
+	})
+}
+
 /// Maximum size of a single inbound WebSocket frame.
 ///
 /// axum/tungstenite default to 16 MiB frames and 64 MiB messages, which is far
 /// more than any legitimate CRDT update / RTDB transaction / bus event and lets
 /// a single connection pin large buffers. These caps bound per-connection
 /// memory while staying generous enough for large collaborative documents.
-const WS_MAX_FRAME_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
+/// It is also the CRDT socket's whole-message cap and must equal `crdt::LARGE_UPDATE_BYTES`,
+/// so larger updates go to [`post_crdt_update`]. The client mirrors it as `WS_UPDATE_MAX`
+/// (`libs/crdt/src/large-update-socket.ts`).
+const WS_MAX_FRAME_SIZE: usize = crdt::LARGE_UPDATE_BYTES; // 4 MiB
 
-/// Maximum size of a reassembled inbound WebSocket message.
+/// Maximum size of a reassembled inbound WebSocket message (bus, RTDB, file changes; the CRDT
+/// socket uses [`WS_MAX_FRAME_SIZE`] instead).
 const WS_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 
 /// Apply the conservative frame/message size caps to a WebSocket upgrade.
@@ -363,6 +384,17 @@ impl std::fmt::Display for WsDeny {
 			WsDeny::TypeMismatch => "type_mismatch",
 			WsDeny::InvalidStore => "invalid_store",
 		})
+	}
+}
+
+impl From<WsDeny> for cloudillo_types::error::Error {
+	fn from(deny: WsDeny) -> Self {
+		match deny {
+			WsDeny::Access(e) => Self::from(e),
+			WsDeny::WriteDenied => Self::PermissionDenied,
+			WsDeny::TypeMismatch => Self::Conflict("store type mismatch".into()),
+			WsDeny::InvalidStore => Self::ValidationError("invalid store id".into()),
+		}
 	}
 }
 
@@ -795,7 +827,9 @@ pub async fn get_ws_crdt(
 
 	info!("WebSocket CRDT request for doc_id: {}, mode={:?}", doc_id, query.mode());
 
-	let ws = limit_ws(ws);
+	// Whole messages capped at one frame (4 MiB), so a fragmented message cannot reach the
+	// 16 MiB cap; larger updates use the HTTP side channel (spooled; permit only for apply).
+	let ws = limit_ws(ws).max_message_size(WS_MAX_FRAME_SIZE);
 	let is_guest = auth.is_none();
 
 	// Awareness identity: only a credential that names a person may be asserted on the
@@ -813,7 +847,6 @@ pub async fn get_ws_crdt(
 		.map(|ctx| normalize_id_tag(&ctx.id_tag).into_owned());
 
 	let user_id = auth.as_ref().map(|a| a.id_tag.to_string()).unwrap_or_default();
-	let user_tn_id = auth.as_ref().map_or(crate::types::TnId(tn_id), |a| a.tn_id);
 
 	let kind = WsKind::Crdt;
 	if let Err(deny) =
@@ -853,13 +886,7 @@ pub async fn get_ws_crdt(
 		tn_id,
 		awareness_id_tag.as_deref(),
 		&addr,
-		serde_json::json!({
-			"fileId": doc_id,
-			"contentId": content_id,
-			"access": access_level.as_str(),
-			"readOnly": read_only,
-			"kind": "crdt",
-		}),
+		crdt_audit_details(&doc_id, &content_id, access_level, read_only, "crdt"),
 	)
 	.await;
 	ws.on_upgrade(move |socket| {
@@ -870,10 +897,171 @@ pub async fn get_ws_crdt(
 			awareness_id_tag,
 			content_id,
 			app,
-			user_tn_id,
+			// The request tenant: the middleware refuses tokens issued for another one.
+			crate::types::TnId(tn_id),
 			read_only,
 		)
 	})
+}
+
+/// A side-channel update body: in memory (small) or spooled to `tmp_dir` (large).
+enum UpdateBody {
+	Memory(axum::body::Bytes),
+	Spooled(crate::file::TempFileGuard),
+}
+
+/// Read a `crdt-update` body against its `Content-Length`: 411 without one, 413 over
+/// `LARGE_HTTP_MAX`, 400 if the body is shorter or longer. Over `LARGE_UPDATE_BYTES` it is
+/// spooled to `tmp_dir` with no permit, so a slow upload holds only its own user's slot.
+async fn read_update_body(
+	app: &crate::app::App,
+	headers: &HeaderMap,
+	body: axum::body::Body,
+) -> Result<UpdateBody, Response> {
+	use axum::http::{StatusCode, header};
+	use axum::response::IntoResponse;
+	use cloudillo_types::error::Error;
+
+	let declared = headers
+		.get(header::CONTENT_LENGTH)
+		.and_then(|v| v.to_str().ok())
+		.and_then(|v| v.parse::<usize>().ok());
+	let Some(declared) = declared else {
+		return Err(StatusCode::LENGTH_REQUIRED.into_response());
+	};
+	if declared > crdt::LARGE_HTTP_MAX {
+		return Err(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+	}
+	let bad_length = || Error::ValidationError("body shorter or longer than Content-Length".into());
+	if declared > crdt::LARGE_UPDATE_BYTES {
+		use futures::TryStreamExt;
+		let guard = crate::file::TempFileGuard::scratch(&app.opts.tmp_dir, "crdt", ".upd")
+			.map_err(IntoResponse::into_response)?;
+		// Mapped first: unmapped, a client abort would become a 502 `NetworkError`.
+		let stream = body.into_data_stream().map_err(|_| bad_length());
+		match crate::file::write_capped(guard.path(), stream, declared as u64, |_| {}).await {
+			Ok(Some(n)) if n == declared as u64 => Ok(UpdateBody::Spooled(guard)),
+			// More bytes than declared is a bad length too: 413 is only for the declared size.
+			Ok(_) => Err(bad_length().into_response()),
+			Err(e) => Err(e.into_response()),
+		}
+	} else {
+		match axum::body::to_bytes(body, declared).await {
+			// hyper errors on a short body over the wire; a body that just ends early does not
+			Ok(data) if data.len() == declared => Ok(UpdateBody::Memory(data)),
+			_ => Err(bad_length().into_response()),
+		}
+	}
+}
+
+/// Bring an [`UpdateBody`] into memory. A spooled one first waits (without bound) for a
+/// large-apply permit, which bounds how many large updates sit in memory at once.
+async fn load_update_body(
+	body: UpdateBody,
+) -> Result<(axum::body::Bytes, Option<tokio::sync::SemaphorePermit<'static>>), Response> {
+	use axum::response::IntoResponse;
+	use cloudillo_types::error::Error;
+
+	match body {
+		UpdateBody::Memory(data) => Ok((data, None)),
+		UpdateBody::Spooled(guard) => {
+			let permit = crdt::large_apply_permit().await.map_err(IntoResponse::into_response)?;
+			let data = tokio::fs::read(guard.path())
+				.await
+				.map_err(|e| Error::from(e).into_response())?;
+			drop(guard);
+			Ok((axum::body::Bytes::from(data), Some(permit)))
+		}
+	}
+}
+
+/// `POST /api/files/{id}/crdt-update` — the side channel for a Yjs update too large for a
+/// `/ws/crdt` frame. The body is a y-sync message (Update or SyncStep2); the doc must be open
+/// on this node.
+///
+/// Signed-in writers only (anonymous share-link writers keep the WS path). One request per
+/// user at a time (429). See [`read_update_body`] for the `Content-Length` contract; a large
+/// body is spooled with no permit and only the apply takes one.
+///
+/// No `ws_prepare_store`: an open doc already has its store row (the socket's upgrade made
+/// it), so a refused request must not create one. The apply runs in its own task, so a client
+/// disconnect cannot cancel it between store and broadcast.
+#[expect(clippy::too_many_arguments, reason = "axum extractors")]
+pub async fn post_crdt_update(
+	ConnectInfo(addr): ConnectInfo<SocketAddr>,
+	Path(doc_id): Path<String>,
+	Query(query): Query<AccessQuery>,
+	State(app): State<crate::app::App>,
+	tn_id: crate::types::TnId,
+	IdTag(tenant_id_tag): IdTag,
+	OptionalAuth(auth): OptionalAuth,
+	headers: HeaderMap,
+	body: axum::body::Body,
+) -> Response {
+	use axum::http::StatusCode;
+	use axum::response::IntoResponse;
+	use cloudillo_types::error::Error;
+
+	// `names_holder`, not `!anonymous`: an owner session is sub-less too.
+	let Some(auth) = auth.filter(AuthCtx::names_holder) else {
+		return Error::Unauthorized.into_response();
+	};
+	let deny = |deny: WsDeny| -> Response {
+		tracing::warn!("CRDT update rejected ({}): user={}, doc={}", deny, auth.id_tag, doc_id);
+		Error::from(deny).into_response()
+	};
+	let (level, content_id) = match ws_file_access(
+		&app,
+		tn_id,
+		&tenant_id_tag,
+		Some(&auth),
+		&doc_id,
+		&query,
+		WsKind::Crdt,
+	)
+	.await
+	{
+		Ok((level, _)) if !level.can_write() => return deny(WsDeny::WriteDenied),
+		Ok(res) => res,
+		Err(d) => return deny(d),
+	};
+	let id_tag = normalize_id_tag(&auth.id_tag).into_owned();
+	// Held until the apply finishes.
+	let Some(slot) = crdt::http_update_slot((tn_id, id_tag.clone())) else {
+		return StatusCode::TOO_MANY_REQUESTS.into_response();
+	};
+	// Refuse before reading a body that could only be refused.
+	if !crdt::doc_is_open(tn_id, &content_id).await {
+		return Error::Conflict("document is not open on this node".into()).into_response();
+	}
+	let body = match read_update_body(&app, &headers, body).await {
+		Ok(b) => b,
+		Err(r) => return r,
+	};
+	// Audited once the body is in, before any permit wait.
+	audit_doc_open(
+		&app,
+		tn_id.0,
+		Some(&id_tag),
+		&addr,
+		crdt_audit_details(&doc_id, &content_id, level, false, "crdt-update"),
+	)
+	.await;
+	// Before the spawn, so a disconnect while waiting for the permit drops the request.
+	let (data, permit) = match load_update_body(body).await {
+		Ok(v) => v,
+		Err(r) => return r,
+	};
+	let applied = tokio::spawn(async move {
+		let _held = (permit, slot);
+		crdt::apply_http_update(&app, tn_id, &content_id, id_tag, data).await
+	})
+	.await;
+	match applied {
+		Ok(Ok(_)) => StatusCode::NO_CONTENT.into_response(),
+		Ok(Err(e)) => e.into_response(),
+		Err(_) => Error::Internal("CRDT update task failed".into()).into_response(),
+	}
 }
 
 #[cfg(test)]

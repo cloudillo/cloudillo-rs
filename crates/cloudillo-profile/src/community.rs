@@ -260,7 +260,7 @@ pub async fn post_community(
 	app.settings
 		.set(
 			community_tn_id,
-			"profile.connection_mode",
+			cloudillo_core::settings::CONNECTION_MODE_SETTING,
 			SettingValue::String("A".into()),
 			&auth.roles,
 		)

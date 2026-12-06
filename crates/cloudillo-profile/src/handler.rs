@@ -16,11 +16,15 @@ use crate::settings::{BADGES_SETTING, MAX_SHOWN_BADGES};
 use cloudillo_core::IdTag;
 use cloudillo_core::extract::OptionalAuth;
 use cloudillo_core::profile_visibility::{RequesterTier, SectionVisibility};
+use cloudillo_core::settings::{
+	ALLOW_FOLLOWERS_SETTING, CONNECTION_MODE_SETTING, DEFAULT_RELATION_SETTING,
+};
 use cloudillo_types::badges::{badge_levels, read_badge_issuer};
 use cloudillo_types::meta_adapter::{self, ProfileType};
 use cloudillo_types::roles::{hat_peer, parse_hat_roles};
 use cloudillo_types::types::{
-	ApiResponse, AppDomainRes, BadgeView, PROTOCOL_VERSION, Profile, ProfileBase, PublicProfile,
+	ApiResponse, AppDomainRes, BadgeView, ConnectionMode, DefaultRelation, PROTOCOL_VERSION,
+	Profile, ProfileBase, PublicProfile, PublicProfileSettings,
 };
 use cloudillo_types::utils::normalize_id_tag;
 
@@ -389,6 +393,40 @@ fn lists_partner(p: &meta_adapter::Profile<Box<str>>) -> bool {
 			.is_some_and(|m| !m.is_empty())
 }
 
+/// The profile settings in `/api/me/full`. Public to every caller by design: the profile UI
+/// picks the connect / follow action from them. A wrongly typed stored value drops the field;
+/// a storage error fails the request.
+async fn public_profile_settings(app: &App, tn_id: TnId) -> ClResult<PublicProfileSettings> {
+	/// A wrongly typed setting reads as unset; every other error stands.
+	fn lenient<T>(key: &str, r: ClResult<Option<T>>) -> ClResult<Option<T>> {
+		match r {
+			Err(Error::ValidationError(e)) => {
+				warn!("setting {key} has a wrongly typed value, treated as unset: {e}");
+				Ok(None)
+			}
+			r => r,
+		}
+	}
+
+	Ok(PublicProfileSettings {
+		connection_mode: lenient(
+			CONNECTION_MODE_SETTING,
+			app.settings.get_string_opt(tn_id, CONNECTION_MODE_SETTING).await,
+		)?
+		.and_then(|s| ConnectionMode::parse(&s))
+		.map(ConnectionMode::public),
+		allow_followers: lenient(
+			ALLOW_FOLLOWERS_SETTING,
+			app.settings.get_bool_opt(tn_id, ALLOW_FOLLOWERS_SETTING).await,
+		)?,
+		default_relation: lenient(
+			DEFAULT_RELATION_SETTING,
+			app.settings.get_string_opt(tn_id, DEFAULT_RELATION_SETTING).await,
+		)?
+		.and_then(|s| DefaultRelation::parse(&s)),
+	})
+}
+
 /// `GET /api/me/full` — the tier-filtered profile, plus a community's `partners` (public: only
 /// contracted ones, see [`lists_partner`]).
 ///
@@ -424,7 +462,6 @@ pub async fn get_tenant_profile(
 
 	let x_map = filter_sections(tenant_meta.x, tier);
 	let (badges, _) = shown_badges(&app, tn_id, &auth_profile.id_tag, tenant_meta.typ).await?;
-
 	let profile = Profile {
 		id_tag: auth_profile.id_tag.to_string(),
 		name: tenant_meta.name.to_string(),
@@ -436,6 +473,7 @@ pub async fn get_tenant_profile(
 		partners,
 		badges,
 		protocol_version: Some(PROTOCOL_VERSION),
+		settings: Some(public_profile_settings(&app, tn_id).await?),
 	};
 
 	let etag = compute_etag(&serde_json::to_vec(&profile)?);
@@ -545,6 +583,7 @@ mod tests {
 			partners,
 			badges: None,
 			protocol_version: None,
+			settings: None,
 		};
 		let etag = |p: &Profile| compute_etag(&serde_json::to_vec(p).unwrap());
 		let hidden = etag(&profile(None));
@@ -576,6 +615,7 @@ mod tests {
 				partners: None,
 				badges: None,
 				protocol_version: None,
+				settings: None,
 			};
 			compute_etag(&serde_json::to_vec(&p).unwrap())
 		};

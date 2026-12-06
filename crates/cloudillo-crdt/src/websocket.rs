@@ -14,31 +14,142 @@
 //! All messages are encoded/decoded using yrs::sync::Message.
 
 use crate::prelude::*;
+use axum::body::Bytes;
+use axum::extract::ws::CloseFrame;
 use axum::extract::ws::{Message, WebSocket};
 use futures::sink::SinkExt;
 use futures::stream::SplitSink;
 use futures::stream::StreamExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use yrs::block::ClientID;
 use yrs::sync::awareness::AwarenessUpdateEntry;
 use yrs::sync::{AwarenessUpdate, Message as YMessage, SyncMessage};
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
-use yrs::{Doc, Map, ReadTxn, StateVector, Transact, Update};
+use yrs::{Doc, Map, ReadTxn, StateVector, Transact, Update, WriteTxn};
 
 /// Throttle interval for access/modification tracking (60 seconds)
 const TRACKING_THROTTLE_SECS: u64 = 60;
 
-/// Convert `usize` to `f64`, accepting minor precision loss for values above 2^53.
-///
-/// Used for byte-size percentages where exact precision is not critical.
-#[allow(clippy::cast_precision_loss)]
-fn usize_to_f64(v: usize) -> f64 {
-	v as f64
+/// Updates above this hold [`LARGE_UPDATES`] while decoded, applied and stored.
+pub const LARGE_UPDATE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Body cap of the HTTP side channel (`POST /api/files/{id}/crdt-update`), which carries
+/// updates too large for a WebSocket frame.
+pub const LARGE_HTTP_MAX: usize = 32 * 1024 * 1024;
+
+/// How long one peer may take to accept a forwarded message before it is dropped, on top of
+/// the time [`PEER_MIN_RATE`] allows for the message's size.
+const PEER_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Slowest accepted peer, in bytes per second, for forwarding a large broadcast.
+const PEER_MIN_RATE: usize = 256 * 1024;
+
+/// Bytes of HTTP-side-channel broadcasts one doc may have in flight (held by a ring
+/// slot or a forwarder), so a stalled peer cannot pin unbounded memory.
+const DOC_BROADCAST_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Cap on the parked (pending) blocks of one doc, see [`apply_reporting_change`].
+const PARKED_MAX: usize = LARGE_UPDATE_BYTES;
+
+/// Large updates read into memory, decoded, applied and stored at once.
+const LARGE_APPLY_CONCURRENCY: usize = 2;
+
+// Memory ceiling for large updates being applied: LARGE_APPLY_CONCURRENCY × LARGE_HTTP_MAX.
+static LARGE_UPDATES: tokio::sync::Semaphore =
+	tokio::sync::Semaphore::const_new(LARGE_APPLY_CONCURRENCY);
+
+/// Take a [`LARGE_UPDATES`] permit, held while a spooled large update is read into memory,
+/// decoded, applied and stored. Waits without bound: waiters hold disk, not memory.
+pub async fn large_apply_permit() -> ClResult<tokio::sync::SemaphorePermit<'static>> {
+	LARGE_UPDATES
+		.acquire()
+		.await
+		.map_err(|_| Error::Internal("large-update semaphore closed".into()))
+}
+
+/// Removes its key from its set on drop.
+struct Queued(
+	&'static std::sync::LazyLock<parking_lot::Mutex<HashSet<(TnId, String)>>>,
+	(TnId, String),
+);
+
+impl Drop for Queued {
+	fn drop(&mut self) {
+		self.0.lock().remove(&self.1);
+	}
+}
+
+/// Users with an HTTP side-channel request in flight, keyed `(tenant, id tag)`.
+static HTTP_INFLIGHT: std::sync::LazyLock<parking_lot::Mutex<HashSet<(TnId, String)>>> =
+	std::sync::LazyLock::new(parking_lot::Mutex::default);
+
+/// One HTTP side-channel request per user at a time, large or small; the slot is freed when
+/// the returned guard drops. `None` if this user already has one in flight.
+pub fn http_update_slot(key: (TnId, String)) -> Option<impl Send + 'static> {
+	HTTP_INFLIGHT.lock().insert(key.clone()).then(|| Queued(&HTTP_INFLIGHT, key))
+}
+
+type BroadcastRx = tokio::sync::broadcast::Receiver<(String, Bytes)>;
+
+/// Bytes reserved against a doc's [`DocState::inflight`], released on drop.
+struct Reserved {
+	inflight: Arc<AtomicUsize>,
+	n: usize,
+}
+
+impl Reserved {
+	/// Reserve `n` bytes, or `None` if that would pass [`DOC_BROADCAST_BUDGET`].
+	fn take(inflight: &Arc<AtomicUsize>, n: usize) -> Option<Self> {
+		inflight
+			.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+				cur.checked_add(n).filter(|&t| t <= DOC_BROADCAST_BUDGET)
+			})
+			.ok()
+			.map(|_| Self { inflight: inflight.clone(), n })
+	}
+}
+
+impl Drop for Reserved {
+	fn drop(&mut self) {
+		self.inflight.fetch_sub(self.n, Ordering::SeqCst);
+	}
+}
+
+/// A broadcast payload, holding its doc's [`Reserved`] bytes until the last ring slot or
+/// forwarder holding it drops.
+struct Tracked {
+	data: Bytes,
+	_reserved: Reserved,
+}
+
+impl AsRef<[u8]> for Tracked {
+	fn as_ref(&self) -> &[u8] {
+		&self.data
+	}
+}
+
+/// Sets the doc's `unstored` flag on drop unless disarmed: whatever left the live doc ahead
+/// of the stored rows (store failure, a rejected update that integrated blocks, a cancelled
+/// future between apply and store) makes the next compaction write the full state.
+struct UnstoredGuard<'a>(Option<&'a AtomicBool>);
+
+impl UnstoredGuard<'_> {
+	fn disarm(mut self) {
+		self.0 = None;
+	}
+}
+
+impl Drop for UnstoredGuard<'_> {
+	fn drop(&mut self) {
+		if let Some(flag) = self.0 {
+			flag.store(true, Ordering::SeqCst);
+		}
+	}
 }
 
 /// CRDT connection tracking
@@ -50,14 +161,8 @@ struct CrdtConnection {
 	id_tag: Option<String>,
 	doc_id: String,
 	tn_id: TnId,
-	// Broadcast channel for awareness updates (conn_id, raw_awareness_data)
-	awareness_tx: Arc<tokio::sync::broadcast::Sender<(String, Vec<u8>)>>,
-	// Broadcast channel for sync updates (conn_id, raw_sync_data)
-	sync_tx: Arc<tokio::sync::broadcast::Sender<(String, Vec<u8>)>>,
-	// Live Y.Doc kept in memory for instant state vector / diff computation
-	doc: Arc<Mutex<Doc>>,
-	/// Shared with every other connection on this document — see [`DocState`].
-	awareness_owners: SharedAwarenessOwners,
+	/// Shared with every other connection on this document: broadcast channels, live doc.
+	state: DocState,
 	// User activity tracking state (throttled)
 	last_access_update: Mutex<Option<Instant>>,
 	last_modify_update: Mutex<Option<Instant>>,
@@ -98,9 +203,6 @@ const MAX_AWARENESS_CLIENT_IDS_PER_CONN: usize = 8;
 /// Both halves are always mutated under the same lock: `claimed[c]` is the number of
 /// `owners` entries whose `conn_id` is `c`, and [`drain_awareness_removal`] clears both.
 ///
-/// Inherits the CRDT registry's bare-`doc_id` key, so two tenants sharing a file id
-/// share this map along with the document — a known pre-existing flaw of the registry
-/// (`cloudillo_rtdb::presence::PresenceKey` documents it from the other side).
 #[derive(Default)]
 struct AwarenessOwners {
 	owners: HashMap<ClientID, AwarenessOwner>,
@@ -109,17 +211,64 @@ struct AwarenessOwners {
 
 type SharedAwarenessOwners = Arc<Mutex<AwarenessOwners>>;
 
+/// The v1 encoding of a doc's pending (parked) blocks, `None` while nothing is parked.
+/// Invariant: it equals the encoding of the live doc's current pending set. Only touched
+/// with the doc mutex held, and only re-encoded when that set changes.
+type ParkedCache = Arc<parking_lot::Mutex<Option<Vec<u8>>>>;
+
+/// The v1 encoding of `txn`'s pending blocks, for [`ParkedCache`].
+fn encode_parked<T: ReadTxn>(txn: &T) -> Option<Vec<u8>> {
+	txn.store().pending_update().map(|p| p.update.encode_v1())
+}
+
 /// Per-document state: broadcast channels + live Y.Doc
 #[derive(Clone)]
 struct DocState {
-	awareness_tx: Arc<tokio::sync::broadcast::Sender<(String, Vec<u8>)>>,
-	sync_tx: Arc<tokio::sync::broadcast::Sender<(String, Vec<u8>)>>,
+	awareness_tx: Arc<tokio::sync::broadcast::Sender<(String, Bytes)>>,
+	sync_tx: Arc<tokio::sync::broadcast::Sender<(String, Bytes)>>,
 	doc: Arc<Mutex<Doc>>,
 	awareness_owners: SharedAwarenessOwners,
+	/// Held while a closing connection compacts the doc, so two closers never compact at once:
+	/// the second waits, then compacts again. A tokio mutex releases on unwind.
+	compacting: Arc<tokio::sync::Mutex<()>>,
+	/// The live doc may hold changes no stored row has (see [`UnstoredGuard`]): the next
+	/// compaction writes the full state even when it would not shrink anything.
+	unstored: Arc<AtomicBool>,
+	/// Bytes of large broadcasts in flight, bounded by [`DOC_BROADCAST_BUDGET`].
+	inflight: Arc<AtomicUsize>,
+	/// See [`ParkedCache`].
+	parked: ParkedCache,
+}
+
+impl DocState {
+	/// `parked` is [`encode_parked`] of `doc`.
+	fn new(doc: Doc, parked: Option<Vec<u8>>) -> Self {
+		Self {
+			awareness_tx: Arc::new(tokio::sync::broadcast::channel(256).0),
+			sync_tx: Arc::new(tokio::sync::broadcast::channel(256).0),
+			doc: Arc::new(Mutex::new(doc)),
+			awareness_owners: Arc::new(Mutex::default()),
+			compacting: Arc::new(tokio::sync::Mutex::new(())),
+			unstored: Arc::new(AtomicBool::new(false)),
+			inflight: Arc::new(AtomicUsize::new(0)),
+			parked: Arc::new(parking_lot::Mutex::new(parked)),
+		}
+	}
+
+	/// No connection holds a receiver on either channel.
+	fn is_idle(&self) -> bool {
+		self.awareness_tx.receiver_count() == 0 && self.sync_tx.receiver_count() == 0
+	}
+
+	/// Join this doc: subscribe to both channels. Call with the registry guard held, so
+	/// the close path's idle check counts the joiner before the guard drops.
+	fn join(&self) -> (DocState, BroadcastRx, BroadcastRx) {
+		(self.clone(), self.sync_tx.subscribe(), self.awareness_tx.subscribe())
+	}
 }
 
 /// Type alias for the CRDT document registry
-type CrdtDocRegistry = tokio::sync::RwLock<HashMap<String, DocState>>;
+type CrdtDocRegistry = tokio::sync::RwLock<HashMap<(TnId, String), DocState>>;
 
 // Global registry of CRDT documents and their connections
 static CRDT_DOCS: std::sync::LazyLock<CrdtDocRegistry> =
@@ -159,35 +308,28 @@ pub async fn handle_crdt_connection(
 	// acquire a write lock to insert if missing. The write lock is held
 	// across load_or_init_doc so that only one connection ever initializes
 	// a given document (avoids duplicate initial updates for new docs).
-	let doc_state = {
-		let docs = CRDT_DOCS.read().await;
-		docs.get(&doc_id).cloned()
-	};
-	let doc_state = if let Some(state) = doc_state {
-		state
+	// Both paths subscribe while the guard is held — see [`DocState::join`].
+	let key = (tn_id, doc_id.clone());
+	let joined = CRDT_DOCS.read().await.get(&key).map(DocState::join);
+	let (doc_state, sync_rx, awareness_rx) = if let Some(joined) = joined {
+		joined
 	} else {
 		let mut docs = CRDT_DOCS.write().await;
 		// Re-check: another connection may have inserted while we waited
-		if let Some(state) = docs.get(&doc_id) {
-			state.clone()
+		if let Some(state) = docs.get(&key) {
+			state.join()
 		} else {
-			let live_doc = match load_or_init_doc(&app, tn_id, &doc_id).await {
-				Ok(doc) => doc,
+			let (live_doc, parked) = match load_or_init_doc(&app, tn_id, &doc_id).await {
+				Ok(loaded) => loaded,
 				Err(e) => {
 					warn!("Failed to load doc {}, closing connection: {}", doc_id, e);
 					return;
 				}
 			};
-			let (awareness_tx, _) = tokio::sync::broadcast::channel(256);
-			let (sync_tx, _) = tokio::sync::broadcast::channel(256);
-			let state = DocState {
-				awareness_tx: Arc::new(awareness_tx),
-				sync_tx: Arc::new(sync_tx),
-				doc: Arc::new(Mutex::new(live_doc)),
-				awareness_owners: Arc::new(Mutex::default()),
-			};
-			docs.insert(doc_id.clone(), state.clone());
-			state
+			let state = DocState::new(live_doc, parked);
+			let joined = state.join();
+			docs.insert(key, state);
+			joined
 		}
 	};
 
@@ -196,10 +338,7 @@ pub async fn handle_crdt_connection(
 		id_tag,
 		doc_id: doc_id.clone(),
 		tn_id,
-		awareness_tx: doc_state.awareness_tx,
-		sync_tx: doc_state.sync_tx,
-		doc: doc_state.doc,
-		awareness_owners: doc_state.awareness_owners,
+		state: doc_state,
 		last_access_update: Mutex::new(None),
 		last_modify_update: Mutex::new(None),
 		has_modified: AtomicBool::new(false),
@@ -214,7 +353,7 @@ pub async fn handle_crdt_connection(
 
 	// Send server's SyncStep1 (state vector from live doc — instant, no DB read)
 	{
-		let doc_guard = conn.doc.lock().await;
+		let doc_guard = conn.state.doc.lock().await;
 		let sv = doc_guard.transact().state_vector();
 		drop(doc_guard);
 		let y_msg = YMessage::Sync(SyncMessage::SyncStep1(sv));
@@ -229,26 +368,35 @@ pub async fn handle_crdt_connection(
 	// Heartbeat task - sends ping frames to keep connection alive
 	let heartbeat_task = spawn_heartbeat_task(user_id, ws_tx.clone());
 
-	// WebSocket receive task - handles incoming messages
-	let ws_recv_task =
-		spawn_receive_task(conn.clone(), ws_tx.clone(), ws_rx, app.clone(), tn_id, read_only);
-
-	// Sync broadcast task - forwards CRDT updates to other clients
-	let sync_task =
-		spawn_broadcast_task(conn.clone(), ws_tx.clone(), conn.sync_tx.subscribe(), "SYNC");
-
-	// Awareness broadcast task - forwards awareness updates to other clients
-	let awareness_task = spawn_broadcast_task(
+	// WebSocket receive task - handles incoming messages; `stop_tx` ends it between frames
+	let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+	let mut ws_recv_task = spawn_receive_task(
 		conn.clone(),
 		ws_tx.clone(),
-		conn.awareness_tx.subscribe(),
-		"AWARENESS",
+		ws_rx,
+		app.clone(),
+		tn_id,
+		read_only,
+		stop_rx,
 	);
 
-	// Wait for WebSocket receive task to complete (client disconnected)
-	// We don't need to select on all tasks - the ws_recv_task is the one that matters
-	let _ = ws_recv_task.await;
-	debug!("WebSocket receive task ended");
+	// Sync broadcast task - forwards CRDT updates to other clients
+	let mut sync_task = spawn_broadcast_task(conn.clone(), ws_tx.clone(), sync_rx, "SYNC");
+
+	// Awareness broadcast task - forwards awareness updates to other clients
+	let mut awareness_task =
+		spawn_broadcast_task(conn.clone(), ws_tx.clone(), awareness_rx, "AWARENESS");
+
+	// End on client disconnect, or when a forwarder dies (stalled or lagged peer): the
+	// connection then drops its receivers, and the client reconnects and resyncs. What a
+	// stalled peer pins is bounded by the send timeout and, for large updates, by
+	// DOC_BROADCAST_BUDGET.
+	let ended = tokio::select! {
+		_ = &mut ws_recv_task => Ended::Client,
+		_ = &mut sync_task => Ended::Sync,
+		_ = &mut awareness_task => Ended::Awareness,
+	};
+	debug!("CRDT connection ending ({:?})", ended);
 
 	// Record final file activity before closing
 	record_final_activity(&app, &conn).await;
@@ -258,10 +406,30 @@ pub async fn handle_crdt_connection(
 	heartbeat_task.abort();
 	sync_task.abort();
 	awareness_task.abort();
+	if ended != Ended::Client {
+		// Stop the receive loop between frames rather than abort it: an abort between storing
+		// an update and broadcasting it would leave peers without a stored update. A handler
+		// stuck past the timeout is aborted; a cancel before the store is covered by
+		// UnstoredGuard.
+		let _ = stop_tx.send(true);
+		if tokio::time::timeout(PEER_SEND_TIMEOUT, &mut ws_recv_task).await.is_err() {
+			ws_recv_task.abort();
+			let _ = ws_recv_task.await;
+		}
+	}
 
-	// Wait for aborted tasks to fully clean up (drop their receivers)
+	// Wait for aborted tasks to fully clean up (drop their receivers). The task that ended
+	// the select is already joined; a JoinHandle must not be polled again after completion.
 	// We can ignore the JoinError since we just aborted them
-	let _ = tokio::join!(heartbeat_task, sync_task, awareness_task);
+	for (task, finished) in [
+		(heartbeat_task, false),
+		(sync_task, ended == Ended::Sync),
+		(awareness_task, ended == Ended::Awareness),
+	] {
+		if !finished {
+			let _ = task.await;
+		}
+	}
 	info!("CRDT connection closed: {} (all tasks cleaned up)", conn.user_id());
 
 	broadcast_awareness_removal(&conn).await;
@@ -269,47 +437,124 @@ pub async fn handle_crdt_connection(
 	// Always log document statistics on close
 	log_doc_statistics(&app, tn_id, &conn.doc_id).await;
 
-	// Check if this was the last connection (read-only check).
+	compact_and_unregister_if_idle(app, tn_id, doc_id).await;
+}
+
+/// Which task ended a CRDT connection.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+	Client,
+	Sync,
+	Awareness,
+}
+
+/// Wait between retries of a failed forced compaction.
+const COMPACT_RETRY: Duration = Duration::from_mins(1);
+
+/// Retries of a failed forced compaction before the doc is left loaded for good.
+const COMPACT_RETRIES: u32 = 10;
+
+/// If `doc_id` has no connection left, wait a grace period, compact it and unregister it.
+/// A forced compaction that fails (the live doc is the only copy of some changes) is retried
+/// in the background; the doc stays loaded meanwhile.
+async fn compact_and_unregister_if_idle(app: App, tn_id: TnId, doc_id: String) {
+	if !compact_and_unregister_once(&app, tn_id, &doc_id).await {
+		return;
+	}
+	// Fixed retry count; a persistent DB fault leaves the doc resident until restart
+	tokio::spawn(async move {
+		for _ in 0..COMPACT_RETRIES {
+			tokio::time::sleep(COMPACT_RETRY).await;
+			if !compact_and_unregister_once(&app, tn_id, &doc_id).await {
+				return;
+			}
+		}
+		// Dropping it would lose the changes it alone holds.
+		error!(
+			"Doc {} still has unstored changes after {} compaction retries; keeping it loaded",
+			doc_id, COMPACT_RETRIES
+		);
+	});
+}
+
+/// Whether `state` is the one registered under `key`, not a stale copy of an unregistered one.
+async fn is_registered(key: &(TnId, String), state: &DocState) -> bool {
+	CRDT_DOCS.read().await.get(key).is_some_and(|s| Arc::ptr_eq(&s.doc, &state.doc))
+}
+
+/// One pass of [`compact_and_unregister_if_idle`]. Returns `true` when a forced compaction
+/// failed and should be retried.
+async fn compact_and_unregister_once(app: &App, tn_id: TnId, doc_id: &str) -> bool {
 	// We do NOT remove from the registry yet — a reconnecting client during the
 	// grace period must find the existing DocState (with the live Doc), not create
 	// a fresh one.
-	if is_last_connection(&conn.doc_id).await {
-		info!("Last connection closed for doc {}, waiting before optimization...", conn.doc_id);
+	let key = (tn_id, doc_id.to_owned());
+	if !CRDT_DOCS.read().await.get(&key).is_some_and(DocState::is_idle) {
+		return false;
+	}
+	info!("Last connection closed for doc {}, waiting before optimization...", doc_id);
 
-		// Wait a grace period to ensure:
-		// 1. No new connections are in the process of being established
-		// 2. All concurrent disconnections have completed
-		// 3. No pending updates are still being processed
-		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+	// Wait a grace period to ensure:
+	// 1. No new connections are in the process of being established
+	// 2. All concurrent disconnections have completed
+	// 3. No pending updates are still being processed
+	tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-		// Acquire write lock, re-check, and only then remove + extract DocState.
-		// This avoids TOCTOU: if a new connection joined during the grace period
-		// it will have receivers on the existing DocState, so we skip removal.
-		let removed = {
-			let mut docs = CRDT_DOCS.write().await;
-			if let Some(state) = docs.get(&conn.doc_id) {
-				if state.awareness_tx.receiver_count() == 0 && state.sync_tx.receiver_count() == 0 {
-					docs.remove(&conn.doc_id)
-				} else {
-					None
-				}
-			} else {
-				None
-			}
-		};
+	// Compact with no registry lock held; the entry stays registered, so a connection
+	// joining meanwhile reuses the same live doc. `compact_updates` only deletes seqs
+	// read at the start of `optimize_document`, and every row stored before that read
+	// was applied to the live doc first (apply, then store), so the merged encoding
+	// holds it. Rows stored later are not deleted. Joiners subscribe under the registry
+	// guard, so the write-locked idle check in `unregister_if_idle` cannot miss one.
+	let doc_state = CRDT_DOCS.read().await.get(&key).filter(|s| s.is_idle()).cloned();
+	let Some(doc_state) = doc_state else {
+		info!(
+			"New connection established for doc {} during grace period, skipping optimization",
+			doc_id
+		);
+		return false;
+	};
+	// A concurrent closer compacts first; this one then waits and compacts again.
+	let _guard = doc_state.compacting.lock().await;
+	if !doc_state.is_idle() {
+		info!("Doc {} was rejoined, its next closer compacts it", doc_id);
+		return false;
+	}
+	// The first closer may have unregistered this state, and a joiner loaded a fresh one: the
+	// stale doc lacks rows stored since, and compacting it would delete them.
+	if !is_registered(&key, &doc_state).await {
+		debug!("Doc {} was unregistered meanwhile, skipping its stale copy", doc_id);
+		return false;
+	}
+	info!("Confirmed no active connections for doc {}, proceeding with optimization", doc_id);
+	let force = doc_state.unstored.swap(false, Ordering::SeqCst);
+	let adapter = app.crdt_adapter.as_ref();
+	if !optimize_document(adapter, tn_id, doc_id, &doc_state.doc, force).await && force {
+		// The live doc is the only copy of some changes: keep it for a retry or the next closer.
+		doc_state.unstored.store(true, Ordering::SeqCst);
+		warn!("Doc {} has unstored changes and compaction failed; keeping it loaded", doc_id);
+		return true;
+	}
 
-		if let Some(doc_state) = removed {
-			info!(
-				"Confirmed no active connections for doc {}, proceeding with optimization",
-				conn.doc_id
-			);
-			optimize_document(&app, tn_id, &conn.doc_id, &doc_state.doc).await;
-		} else {
-			info!(
-				"New connection established for doc {} during grace period, skipping optimization",
-				conn.doc_id
-			);
-		}
+	// Unregister only if still idle; a connection that joined compacts again on close.
+	unregister_if_idle(tn_id, doc_id).await;
+	false
+}
+
+/// Drop `doc_id` from the registry if no connection holds a receiver and its live state
+/// holds no unstored changes (a later forced compaction stores them first). Returns whether
+/// it did.
+async fn unregister_if_idle(tn_id: TnId, doc_id: &str) -> bool {
+	let key = (tn_id, doc_id.to_owned());
+	let mut docs = CRDT_DOCS.write().await;
+	if docs
+		.get(&key)
+		.is_some_and(|s| s.is_idle() && !s.unstored.load(Ordering::SeqCst))
+	{
+		docs.remove(&key);
+		true
+	} else {
+		false
 	}
 }
 
@@ -317,7 +562,12 @@ pub async fn handle_crdt_connection(
 ///
 /// Called once per document when the first connection opens. The returned Doc is kept
 /// in-memory in the `CRDT_DOCS` registry for the lifetime of the document's connections.
-async fn load_or_init_doc(app: &App, tn_id: TnId, doc_id: &str) -> ClResult<Doc> {
+/// Also returns its [`encode_parked`], for [`DocState::new`].
+async fn load_or_init_doc(
+	app: &App,
+	tn_id: TnId,
+	doc_id: &str,
+) -> ClResult<(Doc, Option<Vec<u8>>)> {
 	let updates = app.crdt_adapter.get_updates(tn_id, doc_id).await?;
 
 	if updates.is_empty() {
@@ -342,7 +592,7 @@ async fn load_or_init_doc(app: &App, tn_id: TnId, doc_id: &str) -> ClResult<Doc>
 				info!("Document {} initialized", doc_id);
 			}
 		}
-		Ok(doc)
+		Ok((doc, None))
 	} else {
 		let total_bytes: usize = updates.iter().map(|u| u.data.len()).sum();
 		info!("Loading {} CRDT updates for doc {} ({} bytes)", updates.len(), doc_id, total_bytes);
@@ -373,11 +623,12 @@ async fn load_or_init_doc(app: &App, tn_id: TnId, doc_id: &str) -> ClResult<Doc>
 						}
 					}
 				}
-				doc
+				let parked = encode_parked(&doc.transact());
+				(doc, parked)
 			})
 			.await
 		{
-			Ok(doc) => Ok(doc),
+			Ok(loaded) => Ok(loaded),
 			Err(e) => {
 				warn!("Worker pool failed loading doc {}: {}", doc_id, e);
 				Err(Error::Internal(format!("Worker pool failed loading doc {}", doc_id)))
@@ -414,14 +665,26 @@ fn spawn_receive_task(
 	app: App,
 	tn_id: TnId,
 	read_only: bool,
+	mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
 	tokio::spawn(async move {
 		let mut ws_rx = ws_rx;
-		while let Some(msg) = ws_rx.next().await {
+		loop {
+			// Stop only while waiting for a frame, never while handling one.
+			let msg = tokio::select! {
+				msg = ws_rx.next() => msg,
+				_ = stop.changed() => break,
+			};
+			let Some(msg) = msg else { break };
 			match msg {
 				Ok(Message::Binary(data)) => {
 					// yrs messages are sent directly without our wrapper
-					handle_yrs_message(&conn, &data, &ws_tx, &app, tn_id, read_only).await;
+					let close =
+						handle_yrs_message(&conn, &data, &ws_tx, &app, tn_id, read_only).await;
+					if let Some(frame) = close {
+						let _ = ws_tx.lock().await.send(Message::Close(Some(frame))).await;
+						break;
+					}
 				}
 				Ok(Message::Close(_) | Message::Ping(_) | Message::Pong(_)) => {
 					// Ignore control frames
@@ -443,7 +706,7 @@ fn spawn_receive_task(
 fn spawn_broadcast_task(
 	conn: Arc<CrdtConnection>,
 	ws_tx: Arc<tokio::sync::Mutex<SplitSink<WebSocket, Message>>>,
-	mut rx: tokio::sync::broadcast::Receiver<(String, Vec<u8>)>,
+	mut rx: BroadcastRx,
 	label: &'static str,
 ) -> tokio::task::JoinHandle<()> {
 	tokio::spawn(async move {
@@ -473,8 +736,11 @@ fn spawn_broadcast_task(
 						continue;
 					}
 
+					// A large broadcast gets time for its size, so it does not drop a slow peer.
+					let timeout = PEER_SEND_TIMEOUT
+						+ Duration::from_secs((data.len() / PEER_MIN_RATE) as u64);
 					// Forward update to this client (data is already yrs-encoded, send directly)
-					let ws_msg = Message::Binary(data.into());
+					let ws_msg = Message::Binary(data);
 
 					debug!(
 						"Forwarding {} update from conn {} to conn {} (user {}) for doc {}",
@@ -485,24 +751,41 @@ fn spawn_broadcast_task(
 						conn.doc_id
 					);
 
-					let mut tx = ws_tx.lock().await;
-					if tx.send(ws_msg).await.is_err() {
-						debug!("Client disconnected while forwarding {} update", label);
-						return;
+					// A peer that stops reading must not pin every later broadcast payload.
+					let sent = tokio::time::timeout(timeout, async {
+						ws_tx.lock().await.send(ws_msg).await
+					})
+					.await;
+					match sent {
+						Ok(Ok(())) => {
+							debug!("{} update forwarded to conn {}", label, conn.conn_id);
+						}
+						Ok(Err(_)) => {
+							debug!("Client disconnected while forwarding {} update", label);
+							return;
+						}
+						Err(_) => {
+							warn!(
+								"Conn {} stalled on {} for doc {}, dropping it",
+								conn.conn_id, label, conn.doc_id
+							);
+							return;
+						}
 					}
-					debug!("{} update successfully forwarded to conn {}", label, conn.conn_id);
 				}
 				Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
 					if label == "SYNC" {
+						// Missed updates cannot be replayed: end the connection so the client
+						// reconnects and resyncs.
 						warn!(
-							"Client {} lagged behind on {} updates for doc {}",
+							"Client {} lagged behind on {} updates for doc {}, dropping it",
 							conn.user_id(),
 							label,
 							conn.doc_id
 						);
-					} else {
-						debug!("Connection {} lagged on {} updates", conn.conn_id, label);
+						return;
 					}
+					debug!("Connection {} lagged on {} updates", conn.conn_id, label);
 				}
 				Err(tokio::sync::broadcast::error::RecvError::Closed) => {
 					debug!("{} broadcast channel closed", label);
@@ -515,11 +798,11 @@ fn spawn_broadcast_task(
 
 /// Broadcast a message and log the result
 fn broadcast_message(
-	tx: &Arc<tokio::sync::broadcast::Sender<(String, Vec<u8>)>>,
+	tx: &Arc<tokio::sync::broadcast::Sender<(String, Bytes)>>,
 	conn_id: &str,
 	user_id: &str,
 	doc_id: &str,
-	payload: Vec<u8>,
+	payload: Bytes,
 	label: &str,
 ) {
 	match tx.send((conn_id.to_string(), payload)) {
@@ -543,21 +826,18 @@ async fn send_echo_raw(
 	conn_id: &str,
 	user_id: &str,
 	doc_id: &str,
-	payload: &[u8],
+	payload: Bytes,
 	label: &str,
 ) {
-	let ws_msg = Message::Binary(payload.to_vec().into());
+	let len = payload.len();
+	let ws_msg = Message::Binary(payload);
 	let mut tx = ws_tx.lock().await;
 
 	match tx.send(ws_msg).await {
 		Ok(()) => {
 			debug!(
 				"CRDT {} echo sent back to conn {} (user {}) for doc {} ({} bytes)",
-				label,
-				conn_id,
-				user_id,
-				doc_id,
-				payload.len()
+				label, conn_id, user_id, doc_id, len
 			);
 		}
 		Err(e) => {
@@ -566,12 +846,252 @@ async fn send_echo_raw(
 	}
 }
 
-/// Handle a yrs-encoded message
+/// What applying an update did to a doc.
+#[derive(Debug, PartialEq, Eq)]
+enum Applied {
+	/// Nothing new (e.g. a replay, or a SyncStep2 with only redundant delete-set metadata).
+	Noop,
+	/// Inserts or deletes were integrated, or the pending set changed.
+	Changed,
+	/// The parked blocks grew past [`PARKED_MAX`]: the parked set was rolled back to
+	/// what it held before, so the update must be rejected. Blocks the update integrated stay
+	/// in the live doc unstored; [`apply_to_doc`] sets [`DocState::unstored`], so compaction on
+	/// close persists them, as after a store failure.
+	PendingOverflow,
+}
+
+/// The rejection message for [`Refused::PendingOverflow`] over HTTP.
+const PENDING_OVERFLOW: &str = "too many blocks waiting on dependencies";
+
+/// Why an update was not applied; [`refusal_frame`] maps it to a close code.
+#[derive(Debug)]
+enum Refused {
+	/// It did not decode: nothing was integrated.
+	Malformed(String),
+	/// yrs refused it while applying: some blocks may be integrated.
+	Failed(String),
+	/// See [`Applied::PendingOverflow`].
+	PendingOverflow,
+	Other(Error),
+}
+
+impl From<Error> for Refused {
+	fn from(e: Error) -> Self {
+		Refused::Other(e)
+	}
+}
+
+impl From<Refused> for Error {
+	fn from(r: Refused) -> Self {
+		match r {
+			Refused::Malformed(m) | Refused::Failed(m) => Error::ValidationError(m),
+			Refused::PendingOverflow => Error::ValidationError(PENDING_OVERFLOW.into()),
+			Refused::Other(e) => e,
+		}
+	}
+}
+
+/// A v1 update carrying only `ds` (no blocks). `Update.delete_set` is crate-private in yrs.
+fn delete_only_update(ds: &yrs::IdSet) -> ClResult<Update> {
+	use yrs::encoding::write::Write;
+	use yrs::updates::encoder::{Encoder, EncoderV1};
+	let mut enc = EncoderV1::new();
+	enc.write_var(0u32);
+	ds.encode(&mut enc);
+	Update::decode_v1(&enc.to_vec())
+		.map_err(|e| Error::Internal(format!("re-encoding pending deletes: {e}")))
+}
+
+/// Apply `update` to `doc` and report whether the doc now holds anything it did not before.
 ///
-/// Decode, apply to the live Doc, and persist an update from a client.
+/// Integrated inserts or deletes count, and so does a change to the pending set: an update
+/// depending on another client's unarrived one is parked as pending by yrs — still new
+/// data, lost on reload unless stored. If the parked blocks pass [`PARKED_MAX`], the
+/// parked set is restored to what it held before and [`Applied::PendingOverflow`] reported,
+/// bounding both the parked memory and the cost of [`mark`]-ing them on every later update.
 ///
-/// Returns `true` if the update was successfully stored (caller should broadcast),
-/// or `false` if it was rejected/skipped/failed (caller should return early).
+/// `parked` is the doc's [`ParkedCache`]: it is the pre-update parked set for the rollback,
+/// and is re-encoded only when the pending set changes.
+// pending_ds not size-capped: deletes are range-encoded and small
+fn apply_reporting_change(
+	doc: &Doc,
+	update: Update,
+	parked: &mut Option<Vec<u8>>,
+) -> Result<Applied, Refused> {
+	// Block ids only, no content encoding. `IdSet` compares canonical (sorted, coalesced)
+	// ranges, so equal sets compare equal however they were built.
+	fn mark<T: ReadTxn>(txn: &T) -> (Option<yrs::IdSet>, Option<yrs::IdSet>) {
+		let store = txn.store();
+		(store.pending_update().map(|p| p.update.insertions(true)), store.pending_ds().cloned())
+	}
+	fn failed(e: &yrs::error::UpdateError) -> Refused {
+		Refused::Failed(format!("update failed to apply: {e}"))
+	}
+	let mut txn = doc.transact_mut();
+	let before = mark(&txn);
+	if let Err(e) = txn.apply_update(update) {
+		// It may have parked part of the update: keep the cache equal to the pending set.
+		*parked = encode_parked(&txn);
+		return Err(failed(&e));
+	}
+	let integrated = !txn.insert_set().is_empty() || !txn.delete_set().is_empty();
+	if mark(&txn) == before {
+		return Ok(if integrated { Applied::Changed } else { Applied::Noop });
+	}
+	let now = encode_parked(&txn);
+	if now.as_ref().map_or(0, Vec::len) <= PARKED_MAX {
+		*parked = now;
+		return Ok(Applied::Changed);
+	}
+	// Drop everything parked, then re-park what was there before this update: those blocks
+	// were stored and acked already. The pending set is then `parked` again.
+	txn.prune_pending();
+	let rollback = (|| -> Result<(), Refused> {
+		if let Some(b) = parked.as_deref() {
+			let prev = Update::decode_v1(b)
+				.map_err(|e| Error::Internal(format!("re-decoding parked blocks: {e}")))?;
+			txn.apply_update(prev).map_err(|e| failed(&e))?;
+		}
+		if let Some(ds) = &before.1 {
+			txn.apply_update(delete_only_update(ds)?).map_err(|e| failed(&e))?;
+		}
+		Ok(())
+	})();
+	if let Err(e) = rollback {
+		*parked = encode_parked(&txn);
+		return Err(e);
+	}
+	*parked = encode_parked(&txn);
+	Ok(Applied::PendingOverflow)
+}
+
+/// Store an update that changed a doc, then nudge the search index.
+async fn store_and_record(
+	app: &App,
+	tn_id: TnId,
+	doc_id: &str,
+	user_id: &str,
+	data: Vec<u8>,
+) -> ClResult<()> {
+	let update = cloudillo_types::crdt_adapter::CrdtUpdate::with_client(data, user_id.to_owned());
+	app.crdt_adapter.store_update(tn_id, doc_id, update).await?;
+	// The hook only enqueues a debounced task, so an editing burst collapses into one
+	// run well after the document goes quiet. Same seam `cloudillo-rtdb` uses after a
+	// committed transaction.
+	if let Ok(index) = app.ext::<cloudillo_core::SearchIndexFn>() {
+		index(app, tn_id, doc_id);
+	}
+	Ok(())
+}
+
+/// Decode `data` and apply it to `doc`, which the caller holds locked. yrs::Update is !Send,
+/// so it is decoded where it is applied.
+fn decode_locked(
+	doc: &Doc,
+	parked: &parking_lot::Mutex<Option<Vec<u8>>>,
+	data: &[u8],
+) -> Result<Applied, Refused> {
+	let update = Update::decode_v1(data)
+		.map_err(|e| Refused::Malformed(format!("malformed update: {e}")))?;
+	apply_reporting_change(doc, update, &mut parked.lock())
+}
+
+/// [`decode_locked`]. An update over [`LARGE_UPDATE_BYTES`] runs on the worker pool so it
+/// does not stall the runtime. Returns the outcome and the bytes, owned for storage. `parked`
+/// is the doc's [`ParkedCache`].
+async fn decode_and_apply(
+	app: &App,
+	doc: &Arc<Mutex<Doc>>,
+	parked: &ParkedCache,
+	data: &[u8],
+) -> Result<(Applied, Vec<u8>), Refused> {
+	if data.len() <= LARGE_UPDATE_BYTES {
+		let guard = doc.lock().await;
+		return Ok((decode_locked(&guard, parked, data)?, data.to_vec()));
+	}
+	let guard = doc.clone().lock_owned().await;
+	let parked = parked.clone();
+	let data = data.to_vec();
+	let (applied, data) = app
+		.worker
+		.run_immed(move || {
+			let applied = decode_locked(&guard, &parked, &data);
+
+			(applied, data)
+		})
+		.await?;
+	Ok((applied?, data))
+}
+
+/// Decode, apply to the live doc, and persist an update. `sender` is the connection id, for
+/// logs.
+///
+/// `Ok(true)`: stored, the caller should broadcast. `Ok(false)`: a no-op. `Err`: rejected or
+/// failed, already logged. Whenever the live doc may be left ahead of the stored rows,
+/// `unstored` is set (see [`UnstoredGuard`]); a malformed update touched nothing, so not then.
+#[expect(clippy::too_many_arguments, reason = "doc identity plus the update and log context")]
+async fn apply_to_doc(
+	app: &App,
+	tn_id: TnId,
+	doc_id: &str,
+	state: &DocState,
+	user_id: &str,
+	sender: &str,
+	update_data: &[u8],
+	msg_type: &str,
+) -> Result<bool, Refused> {
+	let guard = UnstoredGuard(Some(&state.unstored));
+	// Apply to the live doc first to detect no-ops (e.g., SyncStep2 with only
+	// redundant delete-set metadata).
+	let data = match decode_and_apply(app, &state.doc, &state.parked, update_data).await {
+		Err(e) => {
+			warn!("Rejecting {} from conn {} for doc {}: {:?}", msg_type, sender, doc_id, e);
+			if matches!(e, Refused::Malformed(_)) {
+				guard.disarm();
+			}
+			return Err(e);
+		}
+		Ok((Applied::Noop, _)) => {
+			debug!(
+				"{} is a no-op for doc {} ({} bytes) - skipping persist",
+				msg_type,
+				doc_id,
+				update_data.len()
+			);
+			guard.disarm();
+			return Ok(false);
+		}
+		Ok((Applied::PendingOverflow, _)) => {
+			warn!(
+				"Rejecting {} from conn {} for doc {}: parked blocks passed {} bytes",
+				msg_type, sender, doc_id, PARKED_MAX
+			);
+			return Err(Refused::PendingOverflow);
+		}
+		Ok((Applied::Changed, data)) => data,
+	};
+
+	// Persist to DB — the live doc is already updated. On persist failure the
+	// live doc is ahead of DB; the guard flags it, so compaction on close
+	// persists the full merged state.
+	if let Err(e) = store_and_record(app, tn_id, doc_id, user_id, data).await {
+		warn!("{} FAILED to store for doc {}: {} - live doc is ahead of DB", msg_type, doc_id, e);
+		return Err(e.into());
+	}
+	guard.disarm();
+
+	info!(
+		"{} stored for doc {} from user {} ({} bytes)",
+		msg_type,
+		doc_id,
+		user_id,
+		update_data.len()
+	);
+	Ok(true)
+}
+
+/// [`apply_to_doc`] for an update from a WebSocket client. `Ok(false)` also covers read-only
+/// and empty updates. On `Ok(true)` the caller broadcasts, then records the modification.
 async fn apply_and_store(
 	app: &App,
 	tn_id: TnId,
@@ -579,100 +1099,173 @@ async fn apply_and_store(
 	update_data: &[u8],
 	read_only: bool,
 	msg_type: &str,
-) -> bool {
+) -> Result<bool, Refused> {
 	if read_only {
 		debug!(
 			"Ignoring {} from read-only conn {} for doc {}",
 			msg_type, conn.conn_id, conn.doc_id
 		);
-		return false;
+		return Ok(false);
 	}
 	if update_data.is_empty() {
 		debug!("Received empty {} from conn {}", msg_type, conn.conn_id);
-		return false;
+		return Ok(false);
 	}
 
-	// Apply to the live doc first to detect no-ops (e.g., SyncStep2 with only
-	// redundant delete-set metadata). yrs::Update is !Send so we must decode
-	// inside the lock scope.
-	let is_noop = {
-		let doc_guard = conn.doc.lock().await;
-		let snapshot_before = doc_guard.transact().snapshot();
-		match Update::decode_v1(update_data) {
-			Ok(decoded) => {
-				if let Err(e) = doc_guard.transact_mut().apply_update(decoded) {
-					warn!("Failed to apply {} to live doc {}: {}", msg_type, conn.doc_id, e);
-					return false;
-				}
-			}
-			Err(e) => {
-				warn!(
-					"Rejecting malformed {} from conn {} - decode failed: {}",
-					msg_type, conn.conn_id, e
-				);
-				return false;
-			}
-		}
-		let snapshot_after = doc_guard.transact().snapshot();
-		snapshot_before == snapshot_after
-	};
-
-	if is_noop {
-		debug!(
-			"{} is a no-op for doc {} ({} bytes) - skipping persist",
-			msg_type,
-			conn.doc_id,
-			update_data.len()
+	// The socket caps messages below this (`get_ws_crdt`); larger ones use the HTTP side
+	// channel, which spools them to disk and takes a permit only to apply them.
+	if update_data.len() > LARGE_UPDATE_BYTES {
+		return Err(
+			Error::ValidationError("update too large for a WebSocket message".into()).into()
 		);
-		return false;
 	}
 
-	// Persist to DB — the live doc is already updated. On persist failure the
-	// live doc is ahead of DB, but this self-corrects: compaction on close
-	// will persist the full merged state.
-	let update = cloudillo_types::crdt_adapter::CrdtUpdate::with_client(
-		update_data.to_vec(),
-		conn.user_id().to_owned(),
-	);
-	if let Err(e) = app.crdt_adapter.store_update(tn_id, &conn.doc_id, update).await {
-		warn!(
-			"{} FAILED to store for doc {}: {} - live doc is ahead of DB",
-			msg_type, conn.doc_id, e
-		);
-		return false;
-	}
-
-	info!(
-		"{} stored for doc {} from user {} ({} bytes)",
-		msg_type,
-		conn.doc_id,
+	apply_to_doc(
+		app,
+		tn_id,
+		&conn.doc_id,
+		&conn.state,
 		conn.user_id(),
-		update_data.len()
-	);
-	record_file_modification_throttled(app, conn).await;
-	// The hook only enqueues a debounced task, so an editing burst collapses into one
-	// run well after the document goes quiet. Same seam `cloudillo-rtdb` uses after a
-	// committed transaction.
-	if let Ok(index) = app.ext::<cloudillo_core::SearchIndexFn>() {
-		index(app, conn.tn_id, &conn.doc_id);
+		&conn.conn_id,
+		update_data,
+		msg_type,
+	)
+	.await
+}
+
+/// The bytes peers get for an applied sync message. SyncStep2 is a handshake response, not
+/// a live update, so it is re-encoded as Update; anything else is relayed as received.
+fn sync_broadcast_payload(msg: &SyncMessage, raw: &Bytes) -> Bytes {
+	match msg {
+		SyncMessage::SyncStep2(update) => {
+			YMessage::Sync(SyncMessage::Update(update.clone())).encode_v1().into()
+		}
+		_ => raw.clone(),
 	}
-	true
+}
+
+fn not_an_update() -> Error {
+	Error::ValidationError("expected a sync Update or SyncStep2".into())
+}
+
+/// Decode an HTTP side-channel body; anything but a sync message is refused.
+fn parse_http_update(data: &[u8]) -> ClResult<SyncMessage> {
+	match YMessage::decode_v1(data) {
+		Ok(YMessage::Sync(msg)) => Ok(msg),
+		_ => Err(not_an_update()),
+	}
+}
+
+/// Join `doc_id` of `tn_id` if a connection has it open here, or `Conflict`. The receivers
+/// keep the doc registered (not idle) while they live.
+async fn open_doc(tn_id: TnId, doc_id: &str) -> ClResult<(DocState, BroadcastRx, BroadcastRx)> {
+	CRDT_DOCS
+		.read()
+		.await
+		.get(&(tn_id, doc_id.to_owned()))
+		.map(DocState::join)
+		.ok_or_else(|| Error::Conflict("document is not open on this node".into()))
+}
+
+/// Whether a connection has `doc_id` of `tn_id` open on this node.
+pub async fn doc_is_open(tn_id: TnId, doc_id: &str) -> bool {
+	CRDT_DOCS.read().await.contains_key(&(tn_id, doc_id.to_owned()))
+}
+
+/// Apply an update that arrived over HTTP because it is too large for a WebSocket frame,
+/// and broadcast it to the doc's connections. The caller has checked write access, and
+/// holds [`large_apply_permit`] for a body over [`LARGE_UPDATE_BYTES`].
+///
+/// The sender always has a socket open on the doc, so it is loaded; otherwise `Conflict`.
+/// `Ok(false)` is a no-op. An update while the doc's HTTP broadcasts in flight would pass
+/// [`DOC_BROADCAST_BUDGET`] gets `ServiceUnavailable`.
+pub async fn apply_http_update(
+	app: &App,
+	tn_id: TnId,
+	doc_id: &str,
+	id_tag: String,
+	data: Bytes,
+) -> ClResult<bool> {
+	let msg = parse_http_update(&data)?;
+	let (update, msg_type) = match &msg {
+		SyncMessage::Update(update) => (update, "Update"),
+		SyncMessage::SyncStep2(update) => (update, "SyncStep2"),
+		SyncMessage::SyncStep1(_) => return Err(not_an_update()),
+	};
+	if update.is_empty() {
+		return Ok(false);
+	}
+	// The receivers pin the doc: nothing unregisters it while the update applies.
+	let (state, sync_rx, awareness_rx) = open_doc(tn_id, doc_id).await?;
+	let cleanup = IdleCleanup {
+		app: app.clone(),
+		tn_id,
+		doc_id: doc_id.to_owned(),
+		state,
+		rx: Some((sync_rx, awareness_rx)),
+	};
+	let state = &cleanup.state;
+	// Reserved before applying, so concurrent requests cannot overshoot the budget together.
+	// Released on any early return; a stored update moves it into the broadcast payload.
+	let reserved = Reserved::take(&state.inflight, data.len())
+		.ok_or_else(|| Error::ServiceUnavailable("document busy, retry".into()))?;
+	let sender = format!("http-{}", cloudillo_types::utils::random_id()?);
+	let stored = apply_to_doc(app, tn_id, doc_id, state, &id_tag, &sender, update, msg_type)
+		.await
+		.map_err(Error::from)?;
+	if stored {
+		// No echo: the sender gets the broadcast like every other connection, a no-op for it.
+		let payload = Bytes::from_owner(Tracked {
+			data: sync_broadcast_payload(&msg, &data),
+			_reserved: reserved,
+		});
+		broadcast_message(&state.sync_tx, &sender, &id_tag, doc_id, payload, "SYNC");
+		// Unthrottled, unlike the WS path (no `CrdtConnection` here): `http_update_slot` allows
+		// one request in flight per user and large ones also wait for the apply permit, so
+		// writes stay rare; recording right after the store also covers the final activity.
+		if let Err(e) = app.meta_adapter.record_file_modification(tn_id, &id_tag, doc_id).await {
+			debug!("Failed to record file modification for doc {}: {}", doc_id, e);
+		}
+	}
+	Ok(stored)
+}
+
+/// Drops [`apply_http_update`]'s receivers, then, if every socket closed meanwhile (their
+/// close paths saw our receivers and skipped compaction), compacts and unregisters the doc,
+/// or its entry leaks. A guard, so it also runs if the request future is cancelled.
+struct IdleCleanup {
+	app: App,
+	tn_id: TnId,
+	doc_id: String,
+	state: DocState,
+	rx: Option<(BroadcastRx, BroadcastRx)>,
+}
+
+impl Drop for IdleCleanup {
+	fn drop(&mut self) {
+		drop(self.rx.take());
+		if self.state.is_idle() {
+			let doc_id = std::mem::take(&mut self.doc_id);
+			tokio::spawn(compact_and_unregister_if_idle(self.app.clone(), self.tn_id, doc_id));
+		}
+	}
 }
 
 /// The `read_only` parameter controls whether Update messages are accepted.
 /// Read-only connections can still receive SyncStep1/2 for initial sync,
-/// but their Update messages (actual edits) will be rejected.
+/// but their Update messages (actual edits) will be rejected. Returns the close frame to
+/// end the connection with when an update is refused (see [`refusal_frame`]).
 async fn handle_yrs_message(
 	conn: &Arc<CrdtConnection>,
-	data: &[u8],
+	data: &Bytes,
 	ws_tx: &Arc<tokio::sync::Mutex<SplitSink<WebSocket, Message>>>,
 	app: &App,
 	tn_id: TnId,
 	read_only: bool,
-) {
+) -> Option<CloseFrame> {
 	if data.is_empty() {
 		warn!("Empty message from conn {}", conn.conn_id);
-		return;
+		return None;
 	}
 
 	// Decode using yrs
@@ -705,7 +1298,7 @@ async fn handle_yrs_message(
 						conn.doc_id,
 						data.len()
 					);
-					let doc_guard = conn.doc.lock().await;
+					let doc_guard = conn.state.doc.lock().await;
 					let server_sv = doc_guard.transact().state_vector();
 					debug!(
 						"SV comparison for doc {}: server={} clients, client={} clients",
@@ -731,7 +1324,7 @@ async fn handle_yrs_message(
 							);
 						}
 					}
-					return;
+					return None;
 				}
 				SyncMessage::SyncStep2(update_data) => {
 					// SyncStep2 from client may contain redundant data (the
@@ -745,37 +1338,36 @@ async fn handle_yrs_message(
 						conn.doc_id,
 						update_data.len()
 					);
-					if !apply_and_store(app, tn_id, conn, update_data, read_only, "SyncStep2").await
+					match apply_and_store(app, tn_id, conn, update_data, read_only, "SyncStep2")
+						.await
 					{
-						return;
+						Ok(true) => {}
+						Ok(false) => return None,
+						Err(e) => return Some(refusal_frame(&e)),
 					}
 				}
 				SyncMessage::Update(update_data) => {
-					if !apply_and_store(app, tn_id, conn, update_data, read_only, "Update").await {
-						return;
+					match apply_and_store(app, tn_id, conn, update_data, read_only, "Update").await
+					{
+						Ok(true) => {}
+						Ok(false) => return None,
+						Err(e) => return Some(refusal_frame(&e)),
 					}
 				}
 			}
 
 			// Broadcast successfully stored updates to other clients.
-			// SyncStep2 data must be re-encoded as Update for protocol conformance:
-			// SyncStep2 is a handshake response, not a live update message.
-			let broadcast_data = match &sync_msg {
-				SyncMessage::SyncStep2(update_data) => {
-					let msg = YMessage::Sync(SyncMessage::Update(update_data.clone()));
-					msg.encode_v1()
-				}
-				_ => data.to_vec(),
-			};
+			let broadcast_data = sync_broadcast_payload(&sync_msg, data);
 
 			broadcast_message(
-				&conn.sync_tx,
+				&conn.state.sync_tx,
 				&conn.conn_id,
 				conn.user_id(),
 				&conn.doc_id,
 				broadcast_data.clone(),
 				"SYNC",
 			);
+			record_file_modification_throttled(app, conn).await;
 
 			// Echo back to sender as keepalive (y-websocket disconnects after 30s
 			// without data messages; PING frames don't count as they bypass onmessage).
@@ -785,7 +1377,7 @@ async fn handle_yrs_message(
 				&conn.conn_id,
 				conn.user_id(),
 				&conn.doc_id,
-				&broadcast_data,
+				broadcast_data,
 				"SYNC",
 			)
 			.await;
@@ -807,15 +1399,15 @@ async fn handle_yrs_message(
 			// The owners lock is held only for the stamp: the map is per-document and
 			// awareness fires on every cursor move.
 			let stamped_data = {
-				let mut owners = conn.awareness_owners.lock().await;
+				let mut owners = conn.state.awareness_owners.lock().await;
 				match stamp_awareness_identity(
 					&awareness_update,
 					conn.id_tag.as_deref(),
 					&conn.conn_id,
 					&mut owners,
 				) {
-					Stamped::Unchanged => data.to_vec(),
-					Stamped::Rewritten(update) => YMessage::Awareness(update).encode_v1(),
+					Stamped::Unchanged => data.clone(),
+					Stamped::Rewritten(update) => YMessage::Awareness(update).encode_v1().into(),
 					Stamped::Empty => {
 						debug!(
 							"Awareness from conn {} (user {}) for doc {} carried only relayed peer states",
@@ -823,7 +1415,7 @@ async fn handle_yrs_message(
 							conn.user_id(),
 							conn.doc_id
 						);
-						return;
+						return None;
 					}
 					Stamped::Undecodable => {
 						warn!(
@@ -832,14 +1424,14 @@ async fn handle_yrs_message(
 							conn.user_id(),
 							conn.doc_id
 						);
-						return;
+						return None;
 					}
 				}
 			};
 
 			// Broadcast to other clients
 			broadcast_message(
-				&conn.awareness_tx,
+				&conn.state.awareness_tx,
 				&conn.conn_id,
 				conn.user_id(),
 				&conn.doc_id,
@@ -853,7 +1445,7 @@ async fn handle_yrs_message(
 				&conn.conn_id,
 				conn.user_id(),
 				&conn.doc_id,
-				&stamped_data,
+				stamped_data,
 				"AWARENESS",
 			)
 			.await;
@@ -865,6 +1457,21 @@ async fn handle_yrs_message(
 			warn!("Failed to decode yrs message from conn {}: {}", conn.conn_id, e);
 		}
 	}
+	None
+}
+
+/// The close frame for an update [`apply_and_store`] refused. Clients should treat 1009 and
+/// 1003 as fatal for that update rather than reconnect and resend it in a loop; 1013 means
+/// retry later, 1011 a server fault. The reason carries no internal detail.
+fn refusal_frame(e: &Refused) -> CloseFrame {
+	let (code, reason) = match e {
+		Refused::PendingOverflow => (1009, "too many pending blocks"),
+		Refused::Malformed(_) | Refused::Failed(_) => (1003, "update refused"),
+		Refused::Other(Error::ServiceUnavailable(_)) => (1013, "busy, retry later"),
+		Refused::Other(_) => (1011, "update failed"),
+	};
+
+	CloseFrame { code, reason: reason.into() }
 }
 
 /// Assert this connection's identity over an awareness update: drop entries belonging
@@ -1044,7 +1651,7 @@ fn drain_awareness_removal(owners: &mut AwarenessOwners, conn_id: &str) -> Aware
 /// testable.
 async fn broadcast_awareness_removal(conn: &CrdtConnection) {
 	let update = {
-		let mut owners = conn.awareness_owners.lock().await;
+		let mut owners = conn.state.awareness_owners.lock().await;
 		drain_awareness_removal(&mut owners, &conn.conn_id)
 	};
 
@@ -1057,9 +1664,9 @@ async fn broadcast_awareness_removal(conn: &CrdtConnection) {
 		conn.doc_id,
 		update.clients.len()
 	);
-	let bytes = YMessage::Awareness(update).encode_v1();
+	let bytes = YMessage::Awareness(update).encode_v1().into();
 	broadcast_message(
-		&conn.awareness_tx,
+		&conn.state.awareness_tx,
 		&conn.conn_id,
 		conn.user_id(),
 		&conn.doc_id,
@@ -1126,21 +1733,25 @@ async fn log_doc_statistics(app: &App, tn_id: TnId, doc_id: &str) {
 /// Uses the in-memory Doc (already has all updates applied) to produce the merged
 /// state — no DB reads or doc reconstruction needed. The replacement is atomic
 /// (single database transaction) — no data loss on crash.
-async fn optimize_document(app: &App, tn_id: TnId, doc_id: &str, doc: &Arc<Mutex<Doc>>) {
+///
+/// `force` (the live doc holds unstored changes) writes the merged state even when there is
+/// at most one row or it would not shrink anything; with no rows it is stored as a new one.
+/// Returns whether the stored rows now hold the live doc; a skipped non-forced run counts.
+async fn optimize_document(
+	adapter: &dyn cloudillo_types::crdt_adapter::CrdtAdapter,
+	tn_id: TnId,
+	doc_id: &str,
+	doc: &Arc<Mutex<Doc>>,
+	force: bool,
+) -> bool {
 	// Get all existing updates (with seq numbers) for size comparison and seq tracking
-	let updates = match app.crdt_adapter.get_updates(tn_id, doc_id).await {
+	let updates = match adapter.get_updates(tn_id, doc_id).await {
 		Ok(u) => u,
 		Err(e) => {
 			warn!("Failed to get updates for optimization of doc {}: {}", doc_id, e);
-			return;
+			return false;
 		}
 	};
-
-	// Skip optimization if there's only 0 or 1 update
-	if updates.len() <= 1 {
-		debug!("Skipping optimization for doc {} (only {} updates)", doc_id, updates.len());
-		return;
-	}
 
 	let updates_before = updates.len();
 
@@ -1156,13 +1767,13 @@ async fn optimize_document(app: &App, tn_id: TnId, doc_id: &str, doc: &Arc<Mutex
 	}
 	let size_before: usize = updates.iter().map(|u| u.data.len()).sum();
 
-	if all_seqs.len() <= 1 {
+	if !force && all_seqs.len() <= 1 {
 		debug!(
 			"Skipping optimization for doc {} (only {} updates with seq)",
 			doc_id,
 			all_seqs.len()
 		);
-		return;
+		return true;
 	}
 
 	// Encode merged state from the live Doc (instant — no reconstruction)
@@ -1172,64 +1783,39 @@ async fn optimize_document(app: &App, tn_id: TnId, doc_id: &str, doc: &Arc<Mutex
 
 	if merged_update.is_empty() {
 		warn!("Merged update for doc {} is empty! Aborting optimization.", doc_id);
-		return;
+		return !force;
 	}
 
 	let size_after = merged_update.len();
 
 	// Only proceed if optimization actually reduces size
-	if size_after >= size_before {
+	if !force && size_after >= size_before {
 		info!(
 			"Skipping optimization for doc {} (no size reduction: {} -> {})",
 			doc_id, size_before, size_after
 		);
-		return;
+		return true;
 	}
 
 	// Atomically replace all updates with the compacted result
 	let merged_crdt_update =
 		cloudillo_types::crdt_adapter::CrdtUpdate::with_client(merged_update, "system".to_string());
 
-	if let Err(e) = app
-		.crdt_adapter
-		.compact_updates(tn_id, doc_id, &all_seqs, merged_crdt_update)
-		.await
-	{
+	let res = if all_seqs.is_empty() {
+		adapter.store_update(tn_id, doc_id, merged_crdt_update).await
+	} else {
+		adapter.compact_updates(tn_id, doc_id, &all_seqs, merged_crdt_update).await
+	};
+	if let Err(e) = res {
 		warn!("Failed to compact updates for doc {}: {}", doc_id, e);
-		return;
+		return false;
 	}
-
-	let size_reduction = size_before - size_after;
-	let reduction_percent = (usize_to_f64(size_reduction) / usize_to_f64(size_before)) * 100.0;
 
 	info!(
-		"CRDT doc optimized [{}]: {} -> 1 updates, {} -> {} bytes ({:.1}% reduction)",
-		doc_id, updates_before, size_before, size_after, reduction_percent
+		"CRDT doc optimized [{}]: {} -> 1 updates, {} -> {} bytes (forced: {})",
+		doc_id, updates_before, size_before, size_after, force
 	);
-}
-
-/// Check if a document has no remaining active connections (read-only).
-///
-/// Returns `true` if the doc is in the registry with zero receivers on both
-/// channels, meaning optimization should be attempted after a grace period.
-/// Does **not** remove the entry — that happens later under a write lock to
-/// avoid TOCTOU races with reconnecting clients.
-async fn is_last_connection(doc_id: &str) -> bool {
-	let docs = CRDT_DOCS.read().await;
-	if let Some(state) = docs.get(doc_id) {
-		let awareness_count = state.awareness_tx.receiver_count();
-		let sync_count = state.sync_tx.receiver_count();
-
-		info!(
-			"Checking CRDT registry for doc {}: {} awareness receivers, {} sync receivers",
-			doc_id, awareness_count, sync_count
-		);
-
-		awareness_count == 0 && sync_count == 0
-	} else {
-		info!("Doc {} not found in registry during cleanup check", doc_id);
-		false
-	}
+	true
 }
 
 /// Record file access with throttling (max once per TRACKING_THROTTLE_SECS)
@@ -1310,6 +1896,7 @@ async fn record_final_activity(app: &App, conn: &CrdtConnection) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use yrs::{GetString, Text};
 
 	/// A fresh, empty ownership registry. Every helper below drives the real one.
 	fn owners() -> AwarenessOwners {
@@ -1353,6 +1940,327 @@ mod tests {
 			stamp_awareness_identity(&update_with(json), id_tag, "conn-a", &mut owners),
 			Stamped::Unchanged
 		)
+	}
+
+	// Split-update persistence //
+	//**************************//
+
+	/// Apply with a cache rebuilt from the doc, so the cache invariant is checked each time.
+	fn apply(doc: &Doc, data: &[u8]) -> Result<Applied, Box<dyn std::error::Error>> {
+		let mut parked = encode_parked(&doc.transact());
+		let applied = apply_reporting_change(doc, Update::decode_v1(data)?, &mut parked)
+			.map_err(|e| format!("{e:?}"))?;
+		assert_eq!(parked, encode_parked(&doc.transact()), "cache matches the pending set");
+		Ok(applied)
+	}
+
+	/// Client A's "hello", and client B's " world" typed after it (origin in A's item).
+	fn dependent_pair() -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
+		let a = Doc::with_client_id(1);
+		let text = a.get_or_insert_text("t");
+		text.insert(&mut a.transact_mut(), 0, "hello");
+		let update_a = a.transact().encode_state_as_update_v1(&StateVector::default());
+
+		let b = Doc::with_client_id(2);
+		b.transact_mut().apply_update(Update::decode_v1(&update_a)?)?;
+		let sv_after_a = b.transact().state_vector();
+		let text_b = b.get_or_insert_text("t");
+		text_b.insert(&mut b.transact_mut(), 5, " world");
+		let update_b = b.transact().encode_state_as_update_v1(&sv_after_a);
+		Ok((update_a, update_b))
+	}
+
+	/// A delete of items the server lacks parks in `pending_ds`.
+	#[test]
+	fn a_delete_with_unmet_dependencies_is_stored() -> Result<(), Box<dyn std::error::Error>> {
+		let a = Doc::with_client_id(1);
+		let text = a.get_or_insert_text("t");
+		text.insert(&mut a.transact_mut(), 0, "hello world");
+		let insert = a.transact().encode_state_as_update_v1(&StateVector::default());
+		let sv = a.transact().state_vector();
+		text.remove_range(&mut a.transact_mut(), 5, 6);
+		let delete = a.transact().encode_state_as_update_v1(&sv);
+
+		let server = Doc::new();
+		assert_eq!(apply(&server, &delete)?, Applied::Changed);
+		assert!(server.transact().store().pending_ds().is_some());
+		assert_eq!(apply(&server, &delete)?, Applied::Noop);
+		assert_eq!(apply(&server, &insert)?, Applied::Changed);
+		let t = server.get_or_insert_text("t");
+		assert_eq!(t.get_string(&server.transact()), "hello");
+		assert!(server.transact().store().pending_ds().is_none());
+		Ok(())
+	}
+
+	#[test]
+	fn an_orphan_chunk_replayed_while_pending_is_a_noop() -> Result<(), Box<dyn std::error::Error>>
+	{
+		let (update_a, update_b) = dependent_pair()?;
+		let server = Doc::new();
+		assert_eq!(apply(&server, &update_b)?, Applied::Changed);
+		assert!(server.transact().store().pending_update().is_some());
+		assert_eq!(apply(&server, &update_b)?, Applied::Noop);
+		assert_eq!(apply(&server, &update_a)?, Applied::Changed);
+		assert!(server.transact().store().pending_update().is_none());
+		Ok(())
+	}
+
+	/// Client B types after client A's text, so B's item has its origin in A's.
+	/// Applied B-first, B parks as pending; both must still count as a change.
+	#[test]
+	fn a_chunk_with_unmet_dependencies_is_stored() -> Result<(), Box<dyn std::error::Error>> {
+		let (update_a, update_b) = dependent_pair()?;
+		let server = Doc::new();
+		assert_eq!(apply(&server, &update_b)?, Applied::Changed);
+		assert_eq!(apply(&server, &update_a)?, Applied::Changed);
+		let t = server.get_or_insert_text("t");
+		assert_eq!(t.get_string(&server.transact()), "hello world");
+
+		// Replaying either is now a no-op.
+		assert_eq!(apply(&server, &update_a)?, Applied::Noop);
+		assert_eq!(apply(&server, &update_b)?, Applied::Noop);
+		Ok(())
+	}
+
+	/// A diff that only deletes text the server already holds is a change once.
+	#[test]
+	fn a_delete_only_update_is_stored() -> Result<(), Box<dyn std::error::Error>> {
+		let a = Doc::with_client_id(1);
+		let text = a.get_or_insert_text("t");
+		text.insert(&mut a.transact_mut(), 0, "hello world");
+		let insert = a.transact().encode_state_as_update_v1(&StateVector::default());
+		let sv = a.transact().state_vector();
+		text.remove_range(&mut a.transact_mut(), 5, 6);
+		let delete = a.transact().encode_state_as_update_v1(&sv);
+
+		let server = Doc::new();
+		assert_eq!(apply(&server, &insert)?, Applied::Changed);
+		assert_eq!(apply(&server, &delete)?, Applied::Changed);
+		let t = server.get_or_insert_text("t");
+		assert_eq!(t.get_string(&server.transact()), "hello");
+
+		assert_eq!(apply(&server, &delete)?, Applied::Noop);
+		Ok(())
+	}
+
+	/// Parked blocks past the cap are pruned and the update rejected.
+	#[test]
+	fn an_oversized_orphan_chunk_is_pruned() -> Result<(), Box<dyn std::error::Error>> {
+		let a = Doc::with_client_id(1);
+		a.get_or_insert_text("t").insert(&mut a.transact_mut(), 0, "hello");
+		let b = Doc::with_client_id(2);
+		let update_a = a.transact().encode_state_as_update_v1(&StateVector::default());
+		b.transact_mut().apply_update(Update::decode_v1(&update_a)?)?;
+		let sv_after_a = b.transact().state_vector();
+		let big = "x".repeat(LARGE_UPDATE_BYTES + 1024);
+		b.get_or_insert_text("t").insert(&mut b.transact_mut(), 5, &big);
+		let update_b = b.transact().encode_state_as_update_v1(&sv_after_a);
+
+		let server = Doc::new();
+		assert_eq!(apply(&server, &update_b)?, Applied::PendingOverflow);
+		assert!(server.transact().store().pending_update().is_none());
+		Ok(())
+	}
+
+	/// An oversized orphan after a small one is rejected, and the small one survives.
+	#[test]
+	fn an_oversized_orphan_keeps_earlier_parked_chunks() -> Result<(), Box<dyn std::error::Error>> {
+		let (update_a, small_b) = dependent_pair()?;
+		let c = Doc::with_client_id(3);
+		c.transact_mut().apply_update(Update::decode_v1(&update_a)?)?;
+		let sv_after_a = c.transact().state_vector();
+		let big = "x".repeat(LARGE_UPDATE_BYTES + 1024);
+		c.get_or_insert_text("t").insert(&mut c.transact_mut(), 0, &big);
+		let big_c = c.transact().encode_state_as_update_v1(&sv_after_a);
+
+		let server = Doc::new();
+		assert_eq!(apply(&server, &small_b)?, Applied::Changed);
+		assert_eq!(apply(&server, &big_c)?, Applied::PendingOverflow);
+		assert!(server.transact().store().pending_update().is_some());
+		assert_eq!(apply(&server, &update_a)?, Applied::Changed);
+		let t = server.get_or_insert_text("t");
+		assert_eq!(t.get_string(&server.transact()), "hello world");
+		Ok(())
+	}
+
+	/// An update that integrates some blocks still hits the cap on the rest.
+	#[test]
+	fn an_integrating_update_still_hits_the_cap() -> Result<(), Box<dyn std::error::Error>> {
+		let a = Doc::with_client_id(1);
+		a.get_or_insert_text("t").insert(&mut a.transact_mut(), 0, "hello");
+		let update_a = a.transact().encode_state_as_update_v1(&StateVector::default());
+
+		let b = Doc::with_client_id(2);
+		b.transact_mut().apply_update(Update::decode_v1(&update_a)?)?;
+		let sv_after_a = b.transact().state_vector();
+		b.get_or_insert_text("u").insert(&mut b.transact_mut(), 0, "z");
+		let big = "x".repeat(LARGE_UPDATE_BYTES + 1024);
+		b.get_or_insert_text("t").insert(&mut b.transact_mut(), 5, &big);
+		let diff = b.transact().encode_state_as_update_v1(&sv_after_a);
+
+		let server = Doc::new();
+		assert_eq!(apply(&server, &diff)?, Applied::PendingOverflow);
+		let u = server.get_or_insert_text("u");
+		assert_eq!(u.get_string(&server.transact()), "z");
+		assert!(server.transact().store().pending_update().is_none());
+		Ok(())
+	}
+
+	// Registry //
+	//**********//
+
+	fn doc_state() -> DocState {
+		DocState::new(Doc::new(), None)
+	}
+
+	/// A closer holding a copy of an unregistered state must not compact it.
+	#[tokio::test]
+	async fn a_stale_state_is_not_registered() {
+		let key = (TnId(1), "test-stale-state".to_owned());
+		let a = doc_state();
+		CRDT_DOCS.write().await.insert(key.clone(), a.clone());
+		assert!(is_registered(&key, &a).await);
+		let b = doc_state();
+		CRDT_DOCS.write().await.insert(key.clone(), b.clone());
+		assert!(!is_registered(&key, &a).await);
+		assert!(is_registered(&key, &b).await);
+		CRDT_DOCS.write().await.remove(&key);
+		assert!(!is_registered(&key, &b).await);
+	}
+
+	// Refusals //
+	//**********//
+
+	#[test]
+	fn refusals_map_to_close_codes() {
+		let code = |r: Refused| refusal_frame(&r).code;
+		assert_eq!(code(Refused::PendingOverflow), 1009);
+		assert_eq!(code(Refused::Malformed("x".into())), 1003);
+		assert_eq!(code(Refused::Failed("x".into())), 1003);
+		assert_eq!(code(Error::ServiceUnavailable("x".into()).into()), 1013);
+		assert_eq!(code(Error::Internal("x".into()).into()), 1011);
+		assert_eq!(code(Error::ValidationError("x".into()).into()), 1011);
+	}
+
+	#[test]
+	fn the_unstored_guard_sets_the_flag_unless_disarmed() {
+		let flag = AtomicBool::new(false);
+		UnstoredGuard(Some(&flag)).disarm();
+		assert!(!flag.load(Ordering::SeqCst), "disarmed (malformed or stored)");
+		drop(UnstoredGuard(Some(&flag)));
+		assert!(flag.load(Ordering::SeqCst), "armed (failed or cancelled)");
+	}
+
+	#[test]
+	fn a_malformed_update_is_refused_as_malformed() {
+		let doc = Doc::new();
+		let parked = parking_lot::Mutex::new(None);
+		let r = decode_locked(&doc, &parked, b"\xff\xff\xff");
+		assert!(matches!(r, Err(Refused::Malformed(_))), "{r:?}");
+	}
+
+	#[test]
+	fn a_reservation_counts_while_held_and_respects_the_budget() {
+		let inflight = Arc::new(AtomicUsize::new(0));
+		let reserved = Reserved::take(&inflight, 100).expect("within budget");
+		assert!(Reserved::take(&inflight, DOC_BROADCAST_BUDGET).is_none(), "over budget");
+		assert_eq!(inflight.load(Ordering::SeqCst), 100, "a refused reservation is released");
+		let payload =
+			Bytes::from_owner(Tracked { data: Bytes::from(vec![0u8; 100]), _reserved: reserved });
+		let copy = payload.clone();
+		assert_eq!(inflight.load(Ordering::SeqCst), 100);
+		drop(payload);
+		assert_eq!(inflight.load(Ordering::SeqCst), 100, "a clone still holds it");
+		drop(copy);
+		assert_eq!(inflight.load(Ordering::SeqCst), 0);
+	}
+
+	/// A live doc with unstored changes and no stored row: forced compaction stores it, where
+	/// a non-forced run would skip ("≤1 rows") and lose it on unregister.
+	#[tokio::test]
+	async fn forced_compaction_stores_an_unstored_doc() -> Result<(), Box<dyn std::error::Error>> {
+		use cloudillo_crdt_adapter_redb::{AdapterConfig, CrdtAdapterRedb};
+		use cloudillo_types::crdt_adapter::CrdtAdapter;
+		let dir = tempfile::tempdir()?;
+		let config = AdapterConfig { auto_evict: false, ..AdapterConfig::default() };
+		let adapter = CrdtAdapterRedb::new(dir.path(), false, config).await?;
+		let state = doc_state();
+		state.unstored.store(true, Ordering::SeqCst);
+		{
+			let doc = state.doc.lock().await;
+			doc.get_or_insert_text("t").insert(&mut doc.transact_mut(), 0, "unstored");
+		}
+		let live = state
+			.doc
+			.lock()
+			.await
+			.transact()
+			.encode_state_as_update_v1(&StateVector::default());
+		let (tn, id) = (TnId(1), "test-forced-compaction");
+
+		assert!(optimize_document(&adapter, tn, id, &state.doc, false).await);
+		assert!(adapter.get_updates(tn, id).await?.is_empty(), "non-forced run skips");
+		assert!(optimize_document(&adapter, tn, id, &state.doc, true).await);
+		let rows = adapter.get_updates(tn, id).await?;
+		assert_eq!(rows.len(), 1);
+		assert_eq!(rows[0].data, live);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn unregister_waits_for_the_last_receiver() {
+		let joined = {
+			let mut docs = CRDT_DOCS.write().await;
+			let state = doc_state();
+			let joined = state.join();
+			docs.insert((TnId(1), "test-unregister".into()), state);
+			joined
+		};
+		assert!(!unregister_if_idle(TnId(1), "test-unregister").await);
+		assert!(doc_is_open(TnId(1), "test-unregister").await);
+		drop(joined);
+		assert!(unregister_if_idle(TnId(1), "test-unregister").await);
+		assert!(!doc_is_open(TnId(1), "test-unregister").await);
+	}
+
+	#[tokio::test]
+	async fn unregister_keeps_a_doc_with_unstored_changes() {
+		let unstored = {
+			let mut docs = CRDT_DOCS.write().await;
+			let state = doc_state();
+			state.unstored.store(true, Ordering::SeqCst);
+			let unstored = state.unstored.clone();
+			docs.insert((TnId(1), "test-unregister-unstored".into()), state);
+			unstored
+		};
+		assert!(!unregister_if_idle(TnId(1), "test-unregister-unstored").await);
+		assert!(doc_is_open(TnId(1), "test-unregister-unstored").await);
+		unstored.store(false, Ordering::SeqCst);
+		assert!(unregister_if_idle(TnId(1), "test-unregister-unstored").await);
+		assert!(!doc_is_open(TnId(1), "test-unregister-unstored").await);
+	}
+
+	// HTTP side channel //
+	//*******************//
+
+	#[tokio::test]
+	async fn an_update_for_a_doc_not_open_here_conflicts() {
+		assert!(matches!(open_doc(TnId(1), "test-not-open").await, Err(Error::Conflict(_))));
+	}
+
+	#[tokio::test]
+	async fn an_update_for_another_tenants_open_doc_conflicts() {
+		CRDT_DOCS.write().await.insert((TnId(1), "test-xtenant".into()), doc_state());
+		assert!(matches!(open_doc(TnId(2), "test-xtenant").await, Err(Error::Conflict(_))));
+		assert!(open_doc(TnId(1), "test-xtenant").await.is_ok());
+		CRDT_DOCS.write().await.remove(&(TnId(1), "test-xtenant".to_owned()));
+	}
+
+	#[test]
+	fn a_non_sync_body_is_refused() {
+		let awareness = YMessage::Awareness(update_with("{}")).encode_v1();
+		assert!(matches!(parse_http_update(&awareness), Err(Error::ValidationError(_))));
+		assert!(matches!(parse_http_update(b"garbage"), Err(Error::ValidationError(_))));
 	}
 
 	// Identity stamping //

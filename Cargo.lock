@@ -691,6 +691,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "yrs",
 ]
 
 [[package]]
@@ -872,9 +873,12 @@ version = "0.8.22"
 dependencies = [
  "axum",
  "cloudillo-core",
+ "cloudillo-crdt-adapter-redb",
  "cloudillo-types",
  "futures",
+ "parking_lot",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "yrs",

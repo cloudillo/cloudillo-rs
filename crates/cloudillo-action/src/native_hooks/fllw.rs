@@ -83,7 +83,7 @@ pub async fn on_create(app: App, context: HookContext) -> ClResult<HookResult> {
 /// This hook is called when someone follows or unfollows us.
 /// The action itself (stored in DB) represents the follow relationship.
 /// We just need to:
-/// - Check if user allows followers (profile.allow_followers setting)
+/// - Check if user allows followers (`cloudillo_core::settings::ALLOW_FOLLOWERS_SETTING`)
 /// - Sync the issuer's profile (the follower) if not already known
 /// - Record the directional `follower` flag on the issuer's profile
 /// - Log the event for auditing
@@ -94,15 +94,17 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 	let audience = context.audience.as_deref().unwrap_or("unknown");
 
 	// Check if target user allows followers
-	let allow_followers =
-		app.settings.get_bool(tn_id, "profile.allow_followers").await.unwrap_or(true);
+	let allow_followers = app
+		.settings
+		.get_bool(tn_id, cloudillo_core::settings::ALLOW_FOLLOWERS_SETTING)
+		.await
+		.unwrap_or(true);
 
 	if !allow_followers {
-		// Silently drop the follow rather than returning PermissionDenied.
-		// Returning an error to the remote sender (a) leaks the local privacy
-		// setting and (b) invites retry storms. Mirror CONN's ignore-mode:
-		// rest the action at 'D' and continue. The post-store pipeline
-		// (process.rs) writes this status once.
+		// Silently drop rather than PermissionDenied: `allow_followers` is public
+		// (`/api/me/full` `settings.allowFollowers`), so an error hides nothing and only
+		// invites retry storms. Mirror CONN's ignore-mode: rest the action at 'D' and
+		// continue; the post-store pipeline (process.rs) writes this status once.
 		info!(
 			"FLLW: Ignoring follow from {} - {} does not accept followers",
 			context.issuer, audience

@@ -55,9 +55,7 @@ pub const PRESENCE_QUEUE_DEPTH: usize = 64;
 
 /// A room's identity: tenant plus file.
 ///
-/// Keyed on both halves deliberately. The CRDT registry keys on a bare `doc_id`,
-/// which lets two tenants that happen to share a file id share a document; that is a
-/// known flaw and is not reproduced here.
+/// Keyed on both halves deliberately. Same key shape as the CRDT registry.
 pub type PresenceKey = (TnId, Box<str>);
 
 /// Why a presence frame was refused. The wire `error` frame carries it as a 400
@@ -883,7 +881,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn two_tenants_with_the_same_file_id_do_not_share_a_room() {
-		// Regression guard for the CRDT registry's bare-`doc_id` key.
+		// Two tenants may share a file id; their rooms must stay apart.
 		let registry = PresenceRegistry::new();
 		let one = key(1, "file-1");
 		let two = key(2, "file-1");

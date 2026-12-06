@@ -771,6 +771,8 @@ pub const FC: &[Row] = &[
 		"Allow",
 	),
 ];
+/// The large CRDT update side channel; an empty body, as every refusal comes before the read.
+const CRDT_UPDATE: Route = Call("POST", "/api/files/{obj}/crdt-update", "");
 const FOLDER_CHILD: &str = "folderchild-blob-d-active@alice";
 /// club's open-room file (`open-contrib`, floor contributor).
 const OPEN_FILE: &str = "cur-chan-open-contrib-file@club";
@@ -1547,6 +1549,8 @@ pub const SE: &[Row] = &[
 const ADMIN_TENANTS: Route = Call("GET", "/api/admin/tenants", "");
 const ADMIN_PROXY: Route = Call("GET", "/api/admin/proxy-sites", "");
 const SET_USER: Route = Call("PUT", "/api/settings/file.sync_max_vis", r#"{"value":"md"}"#);
+const SET_DEFAULT_RELATION: Route =
+	Call("PUT", "/api/settings/profile.default_relation", r#"{"value":"follow"}"#);
 // Instance-wide (Global/Admin) and tenant Admin settings: SADM writes them, nobody else.
 const SET_PEERS: Route =
 	Call("PUT", "/api/settings/federation.peers", r#"{"value":{"mode":"open","allow":[]}}"#);
@@ -2567,6 +2571,105 @@ pub const MG: &[Row] = &[
 		"Leak:extra.zqmrole",
 	),
 	("MG-495", "m_follower@club", "", Fields("/api/me/full", &["extra.zqmrole"]), "Clean"),
+	// `/api/me/full` `settings`: public relationship settings reach every caller, link and
+	// idp key included; an unset `defaultRelation` is omitted.
+	(
+		"MG-882",
+		"stranger@alice",
+		"",
+		Fields("/api/me/full", &["settings.connectionMode"]),
+		"Leak:settings.connectionMode",
+	),
+	(
+		"MG-883",
+		"follower@alice",
+		"",
+		Fields("/api/me/full", &["settings.allowFollowers"]),
+		"Leak:settings.allowFollowers",
+	),
+	(
+		"MG-884",
+		"sharelink-r@alice",
+		"",
+		Fields("/api/me/full", &["settings.connectionMode"]),
+		"Leak:settings.connectionMode",
+	),
+	(
+		"MG-885",
+		"idp-ident@alice",
+		"",
+		Fields("/api/me/full", &["settings.connectionMode"]),
+		"Leak:settings.connectionMode",
+	),
+	("MG-886", "owner@alice", "", Fields("/api/me/full", &["settings.defaultRelation"]), "Clean"),
+	// club stores `A` when created through the API (`community.rs`); any value is served.
+	(
+		"MG-887",
+		"stranger@club",
+		"",
+		Fields("/api/me/full", &["settings.connectionMode"]),
+		"Leak:settings.connectionMode",
+	),
+	(
+		"MG-888",
+		"anon@alice",
+		"",
+		Fields("/api/me/full", &["settings.connectionMode"]),
+		"Leak:settings.connectionMode",
+	),
+	// The fixture sets club's `profile.default_relation` to `follow`.
+	(
+		"MG-889",
+		"stranger@club",
+		"",
+		Fields("/api/me/full", &["settings.defaultRelation"]),
+		"Leak:settings.defaultRelation",
+	),
+	// Writing `profile.default_relation`, mirroring MG-11..18. The leader writes `follow`, which
+	// the fixture already set on club, so MG-889 still holds. No owner@alice Allow row: a
+	// successful write on alice would break MG-886, which expects her value unset.
+	("MG-890", "m_leader@club", "", SET_DEFAULT_RELATION, "Allow"),
+	("MG-891", "stranger@alice", "", SET_DEFAULT_RELATION, "Deny"),
+	("MG-892", "follower@alice", "", SET_DEFAULT_RELATION, "Deny"),
+	("MG-893", "m_contributor@club", "", SET_DEFAULT_RELATION, "Deny"),
+	("MG-894", "sharelink-w@alice", "", SET_DEFAULT_RELATION, "Deny"),
+	("MG-895", "owner-scoped-w@alice", "", SET_DEFAULT_RELATION, "Deny"),
+	("MG-896", "apikey-dav@alice", "", SET_DEFAULT_RELATION, "Deny"),
+	("MG-897", "idp-ident@alice", "", SET_DEFAULT_RELATION, "Deny"),
+	("MG-898", "anon@alice", "", SET_DEFAULT_RELATION, "Deny"),
+	// `POST /api/files/{id}/crdt-update`, the large-update side channel of `/ws/crdt`: signed-in
+	// writers only. The owner passes every check and gets 409 (the doc is not open on this
+	// node); everyone else is refused before the body is read. `sharelink-w` writes on its root
+	// over the socket, but as an anonymous credential it keeps the 4 MiB WS path.
+	("MG-899", "owner@alice", "tenant-crdt-d-active@alice", CRDT_UPDATE, "409"),
+	("MG-900", "stranger@alice", "tenant-crdt-d-active@alice", CRDT_UPDATE, "Deny"),
+	("MG-901", "follower@alice", "tenant-crdt-d-active@alice", CRDT_UPDATE, "Deny"),
+	("MG-902", "g_read@alice", "tenant-crdt-d-active@alice", CRDT_UPDATE, "Deny"),
+	("MG-903", "sharelink-r@alice", "root@alice", CRDT_UPDATE, "Deny"),
+	("MG-904", "sharelink-w@alice", "root@alice", CRDT_UPDATE, "Deny"),
+	("MG-905", "idp-ident@alice", "tenant-crdt-d-active@alice", CRDT_UPDATE, "Deny"),
+	("MG-906", "apikey-dav@alice", "tenant-crdt-d-active@alice", CRDT_UPDATE, "Deny"),
+	("MG-907", "anon@alice", "tenant-crdt-d-active@alice", CRDT_UPDATE, "Deny"),
+	("MG-908", "m_follower@club", "tenant-crdt-d-active@club", CRDT_UPDATE, "Deny"),
+	("MG-909", "m_contributor@club", "tenant-crdt-d-active@club", CRDT_UPDATE, "409"),
+	// Owner token scoped `file:<this doc>:W`: names its holder and writes the doc.
+	("MG-910", "owner-scoped-w@alice", "tenant-crdt-d-active@alice", CRDT_UPDATE, "409"),
+	// `file:<this doc>:R` API key: carries the tenant's id_tag, but read only.
+	("MG-911", "apikey-file@alice", "tenant-crdt-d-active@alice", CRDT_UPDATE, "Deny"),
+	// The same owner token on another doc, outside its `file:<root>:W` scope.
+	("MG-912", "owner-scoped-w@alice", "tenant-crdt-p-active@alice", CRDT_UPDATE, "Deny"),
+	// A grantee's scoped PROXY exchange: it carries a `sub` (the grantee), so `names_holder`
+	// holds, and g_write has `W` on the doc, so it passes and gets the owner's 409.
+	("MG-913", "g-write-scoped-w@alice", "tenant-crdt-d-active@alice", CRDT_UPDATE, "409"),
+	// Another tenant's doc on this host: alice's session is refused for club's tenant.
+	("MG-914", "owner@alice", "tenant-crdt-d-active@club", CRDT_UPDATE, "Deny"),
+	// Club's unscoped API key on alice's doc.
+	("MG-915", "apikey-unscoped@club", "tenant-crdt-d-active@alice", CRDT_UPDATE, "Deny"),
+	// A commenter opens the doc over the socket (read-only) but may not write it here.
+	// (`root@alice` is this doc: MG-902 and MG-904 cover g_read and sharelink-w on it.)
+	("MG-916", "g_comment@alice", "tenant-crdt-d-active@alice", CRDT_UPDATE, "Deny"),
+	// The fixture has no write-scoped `file:` API key (only `apikey-file@alice`,
+	// `file:<alice root>:R`): MG-911 (read key) plus MG-910 (write-scoped token) cover it.
 	// Audit and TOTP: the account reads its own; SADM reads all through the admin routes;
 	// a community leader is not the account (MG-496..506 deny the rest).
 	("MG-507", "owner@alice", "", Get("/api/auth/audit"), "Allow"),

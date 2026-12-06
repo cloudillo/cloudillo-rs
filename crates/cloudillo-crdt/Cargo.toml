@@ -17,13 +17,18 @@ cloudillo-types = { workspace = true }
 
 axum = { version = "0.8", features = ["ws"] }
 futures = "0.3"
+parking_lot = "0.12"
 # Awareness client states are JSON strings; the relay rewrites `user.idTag` in them.
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "sync"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tracing = "0.1"
 
 # CRDT (exclusive to this crate)
 yrs = "0.28"
+
+[dev-dependencies]
+cloudillo-crdt-adapter-redb = { workspace = true }
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -13,7 +13,7 @@ use axum::extract::Request;
 use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -128,6 +128,188 @@ async fn ws_real() {
 		tokio::time::sleep(Duration::from_millis(100)).await;
 	}
 	assert!(stamped, "the owner's bus left no presence stamp");
+}
+
+type WsStream =
+	tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Open `path` on `host` with `token` in `?token=` and keep the stream.
+async fn open(addr: SocketAddr, host: &str, path: &str, token: &str) -> WsStream {
+	let mut r = format!("ws://{addr}{path}?token={token}").into_client_request().unwrap();
+	r.headers_mut().insert(header::HOST, host.parse().unwrap());
+	tokio_tungstenite::connect_async(r).await.unwrap().0
+}
+
+/// Whether `ws` gets a binary frame equal to `want` within `wait`; other frames are skipped.
+async fn binary_within(ws: &mut WsStream, want: &[u8], wait: Duration) -> bool {
+	let deadline = tokio::time::Instant::now() + wait;
+	loop {
+		match tokio::time::timeout_at(deadline, ws.next()).await {
+			Ok(Some(Ok(Message::Binary(b)))) if b.as_ref() == want => return true,
+			Ok(Some(Ok(_))) => {}
+			Ok(Some(Err(_)) | None) | Err(_) => return false,
+		}
+	}
+}
+
+/// `POST /api/files/{id}/crdt-update` reaches every open socket and is stored, for a small
+/// (in-memory) and a large (spooled to `tmp_dir`) body; the refusals (409 not open, 403, 411,
+/// 413, 400 short or malformed, small or large with no scratch file left, 429 concurrent) and
+/// a malformed update over a real socket (close 1003).
+///
+/// Not tested: that a refused POST writes no audit row (the `access` category is off unless a
+/// setting enables it).
+///
+/// The forwarder's stalled-peer drop (`PEER_SEND_TIMEOUT`) and lag drop cannot be triggered
+/// deterministically here: kernel socket buffers absorb the backlog before a forwarder stalls
+/// or lags. The cloudillo-crdt unit tests cover the reachable negatives (overflow, registry).
+#[tokio::test]
+async fn crdt_http_update() {
+	use yrs::sync::{Message as YMessage, SyncMessage};
+	use yrs::updates::encoder::Encode;
+	use yrs::{Doc, ReadTxn, StateVector, Text, Transact};
+
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let addr = serve(fx).await;
+	let file = crate::objects::file_id(ALICE, "tenant-crdt-d-active");
+	let path = format!("/ws/crdt/{file}");
+	let token = bearer(fx.subject("owner@alice")).unwrap().to_owned();
+	let uri = format!("/api/files/{file}/crdt-update");
+	let post = |tok: &str, body: Vec<u8>, len: Option<usize>| {
+		let mut r = req(ALICE, Method::POST, &uri, Some(tok), body.into());
+		if let Some(len) = len {
+			r.headers_mut().insert(header::CONTENT_LENGTH, len.into());
+		}
+		r
+	};
+
+	// Nobody has the doc open yet: refused before the body is read.
+	let (st, resp) = call(&fx.api, post(&token, vec![0; 8], Some(8))).await;
+	assert_eq!(st, StatusCode::CONFLICT, "doc not open: {resp}");
+
+	let mut a = open(addr, ALICE, &path, &token).await;
+	let mut b = open(addr, ALICE, &path, &token).await;
+	// Let both connections register before posting.
+	tokio::time::sleep(Duration::from_millis(300)).await;
+
+	let doc = Doc::new();
+	doc.get_or_insert_text("t")
+		.insert(&mut doc.transact_mut(), 0, "zqm-http-update");
+	let update = doc.transact().encode_state_as_update_v1(&StateVector::default());
+	let body = YMessage::Sync(SyncMessage::Update(update.clone())).encode_v1();
+
+	let (st, resp) = call(&fx.api, post(&token, body.clone(), Some(body.len()))).await;
+	assert_eq!(st, StatusCode::NO_CONTENT, "crdt-update: {resp}");
+	assert!(binary_within(&mut a, &body, Duration::from_secs(3)).await, "socket a missed it");
+	assert!(binary_within(&mut b, &body, Duration::from_secs(3)).await, "socket b missed it");
+	let alice = fx.tenants.alice.tn_id;
+	let rows = fx.app.crdt_adapter.get_updates(alice, &file).await.unwrap();
+	assert!(rows.iter().any(|u| u.data == update), "the update was not stored");
+
+	// Grantees without write are refused while the doc is open, and store nothing. Both can
+	// read it (WS-88, WS-07), so the refusal is 403, not 404.
+	let other = Doc::new();
+	other.get_or_insert_text("t").insert(&mut other.transact_mut(), 0, "zqm-denied");
+	let denied = other.transact().encode_state_as_update_v1(&StateVector::default());
+	let denied = YMessage::Sync(SyncMessage::Update(denied)).encode_v1();
+	for name in ["g-read@alice.test", "g-comment@alice.test"] {
+		let grantee = bearer(fx.subject(name)).unwrap().to_owned();
+		let (st, resp) = call(&fx.api, post(&grantee, denied.clone(), Some(denied.len()))).await;
+		assert_eq!(st, StatusCode::FORBIDDEN, "{name} crdt-update: {resp}");
+	}
+	let after = fx.app.crdt_adapter.get_updates(alice, &file).await.unwrap();
+	assert_eq!(after.len(), rows.len(), "a refused update was stored");
+
+	// A large body (over the WS cap) goes through the spooled path and reaches both sockets.
+	let large = Doc::new();
+	large.get_or_insert_text("t").insert(
+		&mut large.transact_mut(),
+		0,
+		&"x".repeat(cloudillo_crdt::LARGE_UPDATE_BYTES + 1024),
+	);
+	let large = large.transact().encode_state_as_update_v1(&StateVector::default());
+	let large_body = YMessage::Sync(SyncMessage::Update(large.clone())).encode_v1();
+	let (st, resp) = call(&fx.api, post(&token, large_body.clone(), Some(large_body.len()))).await;
+	assert_eq!(st, StatusCode::NO_CONTENT, "large crdt-update: {resp}");
+	let wait = Duration::from_secs(10);
+	assert!(binary_within(&mut a, &large_body, wait).await, "socket a missed the large one");
+	assert!(binary_within(&mut b, &large_body, wait).await, "socket b missed the large one");
+	let rows = fx.app.crdt_adapter.get_updates(alice, &file).await.unwrap();
+	assert!(rows.iter().any(|u| u.data == large), "the large update was not stored");
+
+	// A large body shorter than its Content-Length: 400, and the scratch file is gone.
+	let short = vec![0; cloudillo_crdt::LARGE_UPDATE_BYTES + 1];
+	let short_len = short.len() + 10;
+	let (st, resp) = call(&fx.api, post(&token, short, Some(short_len))).await;
+	assert_eq!(st, StatusCode::BAD_REQUEST, "short large body: {resp}");
+	// The guard deletes in a spawned task, so poll.
+	let scratch_left = || {
+		std::fs::read_dir(&fx.app.opts.tmp_dir)
+			.unwrap()
+			.any(|e| e.unwrap().file_name().to_string_lossy().starts_with("crdt_"))
+	};
+	let mut left = scratch_left();
+	for _ in 0..50 {
+		if !left {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		left = scratch_left();
+	}
+	assert!(!left, "a crdt_ scratch file was left in tmp_dir");
+
+	let (st, resp) = call(&fx.api, post(&token, body.clone(), None)).await;
+	assert_eq!(st, StatusCode::LENGTH_REQUIRED, "no Content-Length: {resp}");
+
+	// Over the cap: refused on the declared length (a header only), before any body is read.
+	let over = cloudillo_crdt::LARGE_HTTP_MAX + 1;
+	let (st, resp) = call(&fx.api, post(&token, Vec::new(), Some(over))).await;
+	assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "over LARGE_HTTP_MAX: {resp}");
+
+	// A body shorter than its Content-Length.
+	let (st, resp) = call(&fx.api, post(&token, body.clone(), Some(body.len() + 10))).await;
+	assert_eq!(st, StatusCode::BAD_REQUEST, "short body: {resp}");
+
+	// A correctly sized body that is not a y-sync message.
+	let garbage = b"garbage".to_vec();
+	let (st, resp) = call(&fx.api, post(&token, garbage.clone(), Some(garbage.len()))).await;
+	assert_eq!(st, StatusCode::BAD_REQUEST, "malformed body: {resp}");
+
+	// One request per user in flight: hold one open on a body that never arrives.
+	let (tx, rx) = futures::channel::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+	let stalled = Body::from_stream(rx);
+	let mut r = req(ALICE, Method::POST, &uri, Some(&token), stalled);
+	r.headers_mut().insert(header::CONTENT_LENGTH, 100.into());
+	let api = fx.api.clone();
+	let first = tokio::spawn(async move { call(&api, r).await.0 });
+	let mut second = StatusCode::OK;
+	for _ in 0..50 {
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		second = call(&fx.api, post(&token, body.clone(), Some(body.len()))).await.0;
+		if second == StatusCode::TOO_MANY_REQUESTS {
+			break;
+		}
+	}
+	assert_eq!(second, StatusCode::TOO_MANY_REQUESTS, "a concurrent POST was admitted");
+	drop(tx);
+	assert_eq!(first.await.unwrap(), StatusCode::BAD_REQUEST, "the stalled POST");
+	// The slot is free again.
+	let (st, resp) = call(&fx.api, post(&token, body.clone(), Some(body.len()))).await;
+	assert_eq!(st, StatusCode::NO_CONTENT, "after the stalled POST: {resp}");
+
+	// A malformed update over the socket closes it with 1003 (refused, do not resend).
+	let bad = YMessage::Sync(SyncMessage::Update(vec![0xff; 16])).encode_v1();
+	b.send(Message::Binary(bad.into())).await.unwrap();
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+	let code = loop {
+		match tokio::time::timeout_at(deadline, b.next()).await {
+			Ok(Some(Ok(Message::Close(frame)))) => break frame.map(|f| u16::from(f.code)),
+			Ok(Some(Ok(_))) => {}
+			Ok(Some(Err(_)) | None) | Err(_) => break None,
+		}
+	};
+	assert_eq!(code, Some(1003), "malformed update over the socket");
 }
 
 /// A `filesChanged` text frame within `wait`; pings and other frames are skipped.

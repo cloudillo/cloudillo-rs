@@ -785,12 +785,11 @@ async fn edge_mints(
 }
 
 /// Subjects no curated row uses.
-const UNUSED_SUBJECTS: [&str; 9] = [
+const UNUSED_SUBJECTS: [&str; 8] = [
 	"sharelink-c@club",
 	"sharelink-a@club",
 	"owner-scoped-c@alice",
 	"g-write-scoped-c@alice",
-	"g-write-scoped-w@alice",
 	"g-comment@club.test",
 	"g-admin@club.test",
 	"g-folder@club.test",

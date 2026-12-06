@@ -38,7 +38,7 @@ pub enum PermissionLevel {
 	Admin,
 	/// User: The tenant's owner — or a community's leader — can change that
 	/// tenant's value. Not "any authenticated user": these keys carry privacy
-	/// and configuration decisions (`profile.allow_followers`,
+	/// and configuration decisions ([`super::ALLOW_FOLLOWERS_SETTING`],
 	/// `profile.visibility_cap`, `app.*`), so a mere member holding a proxy
 	/// token must not reach them.
 	#[serde(rename = "user")]

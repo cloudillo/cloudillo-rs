@@ -33,7 +33,7 @@ use cloudillo::identity_provider_adapter::{
 use cloudillo::meta_adapter::{
 	Channel, ProfileConnectionStatus, ProfileType, UpdateTenantData, UpsertProfileFields,
 };
-use cloudillo::settings::SettingValue;
+use cloudillo::settings::{DEFAULT_RELATION_SETTING, SettingValue};
 use cloudillo::types::{Patch, Timestamp, TnId};
 use cloudillo::websocket::{
 	AccessQuery, WsKind, ws_bus_admission, ws_file_access, ws_file_changes_admission,
@@ -438,6 +438,10 @@ async fn build() -> Fixture {
 	let limit = SettingValue::Int(100);
 	let key = "federation.history_sync.limit";
 	app.settings.set(tenants.alice.tn_id, key, limit, &["SADM"]).await.unwrap();
+	// `/api/me/full` `settings.defaultRelation` is served once set (MG-889).
+	let follow = SettingValue::String("follow".into());
+	let key = DEFAULT_RELATION_SETTING;
+	app.settings.set(tenants.club.tn_id, key, follow, &["SADM"]).await.unwrap();
 
 	let remotes = Remotes {
 		stranger: remote("stranger"),

@@ -58,6 +58,7 @@ p384 = { version = "0.14.0", features = ["pkcs8", "pem", "getrandom"] }
 tempfile = "3.27"
 base64 = "0.23"
 tokio-tungstenite = "0.30"
+yrs = "0.28"
 async-trait = "0.1.92"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "fs", "sync", "net", "time"] }
 
