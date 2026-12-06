@@ -73,8 +73,10 @@ async fn api_not_found() -> Error {
 }
 
 fn init_api_service(app: App) -> Router {
-	let cors_layer = tower_http::cors::CorsLayer::very_permissive()
-		.expose_headers([axum::http::HeaderName::from_static(policy::VERSION_HEADER)]);
+	let cors_layer = tower_http::cors::CorsLayer::very_permissive().expose_headers([
+		axum::http::HeaderName::from_static(policy::VERSION_HEADER),
+		axum::http::header::RETRY_AFTER,
+	]);
 
 	// Browser-facing routes get the permissive CORS layer. The fallback sits inside it so a
 	// cross-origin `E-CORE-NOROUTE` body is readable; merged routers below must have none.
