@@ -295,6 +295,9 @@ pub(crate) async fn mint_api_key(
 		})),
 	)
 	.await;
+	let summary = created.info.name.as_deref().unwrap_or(&created.info.key_prefix);
+	let data = serde_json::json!({ "summary": summary, "keyId": created.info.key_id });
+	crate::handler::notify_security(app, tn_id, "security.apikey", data).await;
 	Ok(created)
 }
 

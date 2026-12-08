@@ -15,8 +15,9 @@ use std::sync::Arc;
 
 use cloudillo_meta_adapter_sqlite::MetaAdapterSqlite;
 use cloudillo_types::meta_adapter::{
-	CreateFile, CreateRefOptions, CreateShareEntry, FileId, FileStatus, MetaAdapter,
-	PROFILE_INVITE_REF_TYPE, PublishSiteDoc, SHARE_FILE_REF_TYPE, UpsertSite,
+	CreateFile, CreateRefOptions, CreateShareEntry, FileId, FileStatus, ListNotificationOptions,
+	MetaAdapter, NewNotification, PROFILE_INVITE_REF_TYPE, PublishSiteDoc, SHARE_FILE_REF_TYPE,
+	UpsertSite,
 };
 use cloudillo_types::types::{Patch, Timestamp, TnId};
 use cloudillo_types::worker::WorkerPool;
@@ -574,24 +575,33 @@ async fn purging_a_tenant_takes_its_site_with_it() {
 	assert_eq!(adapter.list_site_docs(other_tn_id).await.expect("list site docs").len(), 1);
 }
 
-/// The notification log is tenant-keyed: a purged tenant's rows go, another tenant's stay.
+/// The notification inbox is tenant-keyed: a purged tenant's rows go, another tenant's stay.
 #[tokio::test]
-async fn purging_a_tenant_takes_its_notification_log_with_it() {
+async fn purging_a_tenant_takes_its_notifications_with_it() {
 	let (adapter, _temp) = create_test_adapter().await;
 	let (tn_id, other_tn_id) = (TnId(1), TnId(2));
 	adapter.create_tenant(tn_id, "alice").await.expect("create tenant");
 	adapter.create_tenant(other_tn_id, "bob").await.expect("create other tenant");
 	for tn in [tn_id, other_tn_id] {
-		adapter.append_notification(tn, "{}").await.expect("append notification");
+		let n = NewNotification {
+			kind: "system.test".into(),
+			ref_: None,
+			actor: None,
+			for_role: None,
+			data: serde_json::json!({}),
+			group_key: None,
+		};
+		adapter.upsert_notification(tn, &n).await.expect("upsert notification");
 	}
 
 	adapter.delete_tenant(tn_id).await.expect("delete tenant");
 
+	let opts = ListNotificationOptions::default();
 	assert!(
-		adapter.list_notifications_since(tn_id, 0, 100).await.expect("list").is_empty(),
+		adapter.list_notifications(tn_id, &opts).await.expect("list").is_empty(),
 		"notifications row survived"
 	);
-	assert_eq!(adapter.list_notifications_since(other_tn_id, 0, 100).await.expect("list").len(), 1);
+	assert_eq!(adapter.list_notifications(other_tn_id, &opts).await.expect("list").len(), 1);
 }
 
 // vim: ts=4

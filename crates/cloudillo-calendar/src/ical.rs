@@ -208,79 +208,82 @@ pub fn parse_to_input(ical: &str) -> Option<(CalendarObjectInput, Vec<String>)> 
 	Some((CalendarObjectInput { uid, ..input }, warnings))
 }
 
-/// Decode every VEVENT/VTODO in a VCALENDAR blob to a structured input. The master
-/// (`recurrence_id == None`) comes first when present; recurrence overrides follow in
-/// file order. Used by the CalDAV PUT path so that an .ics file carrying a master
-/// plus per-occurrence overrides round-trips into separate DB rows.
-pub fn parse_all_to_inputs(ical: &str) -> (Vec<CalendarObjectInput>, Vec<String>) {
-	let mut warnings: Vec<String> = Vec::new();
-	let mut stack: Vec<String> = Vec::new();
-	let mut components: Vec<FullComponent> = Vec::new();
-	let mut current: Option<FullComponent> = None;
-	let mut current_alarm: Option<Alarm> = None;
-
-	for line in unfold(ical) {
-		let trimmed_line = line.trim();
-		if trimmed_line.is_empty() {
+/// Split the recurrence overrides (top-level VEVENT/VTODO carrying `RECURRENCE-ID`) out of a
+/// VCALENDAR blob, one standalone VCALENDAR each. Works on the raw lines, so every override
+/// keeps its TZIDs, VALARMs and unknown properties verbatim; the calendar's VERSION / PRODID /
+/// CALSCALE and every VTIMEZONE block are copied into each output so TZID references resolve.
+pub fn split_overrides(ical: &str) -> Vec<String> {
+	#[derive(Clone, Copy, PartialEq)]
+	enum Sink {
+		Drop,
+		Header,
+		Comp,
+	}
+	let mut header = String::new();
+	let mut comp = String::new();
+	let mut is_override = false;
+	let mut out = Vec::new();
+	let mut depth = 0usize;
+	let mut sink = Sink::Drop;
+	for raw in ical.split('\n') {
+		let line = raw.strip_suffix('\r').unwrap_or(raw);
+		// Folded continuation lines follow the line they continue.
+		if line.starts_with(' ') || line.starts_with('\t') {
+			let buf = match sink {
+				Sink::Header => &mut header,
+				Sink::Comp => &mut comp,
+				Sink::Drop => continue,
+			};
+			buf.push_str(line);
+			buf.push_str("\r\n");
 			continue;
 		}
-		let Some(raw) = parse_line(&line, false) else {
-			warnings.push(format!("malformed line: {trimmed_line:.80}"));
-			continue;
+		let upper = line.to_ascii_uppercase();
+		if let Some(name) = upper.strip_prefix("BEGIN:") {
+			if depth == 1 {
+				sink = match name.trim() {
+					"VTIMEZONE" => Sink::Header,
+					"VEVENT" | "VTODO" => {
+						comp.clear();
+						is_override = false;
+						Sink::Comp
+					}
+					_ => Sink::Drop,
+				};
+			}
+			depth += 1;
+		} else if upper.starts_with("END:") {
+			depth = depth.saturating_sub(1);
+		} else if depth == 1 {
+			let name = upper.split([':', ';']).next().unwrap_or("");
+			sink = if matches!(name, "VERSION" | "PRODID" | "CALSCALE") {
+				Sink::Header
+			} else {
+				Sink::Drop
+			};
+		} else if depth == 2
+			&& sink == Sink::Comp
+			&& (upper.starts_with("RECURRENCE-ID:") || upper.starts_with("RECURRENCE-ID;"))
+		{
+			is_override = true;
+		}
+		let buf = match sink {
+			Sink::Header => &mut header,
+			Sink::Comp => &mut comp,
+			Sink::Drop => continue,
 		};
-		match raw.name.as_str() {
-			"BEGIN" => {
-				let comp = raw.value.to_ascii_uppercase();
-				stack.push(comp.clone());
-				if current.is_none() && (comp == "VEVENT" || comp == "VTODO") {
-					current = Some(FullComponent::new(comp));
-				} else if current.is_some() && comp == "VALARM" && current_alarm.is_none() {
-					current_alarm = Some(Alarm::default());
-				}
+		buf.push_str(line);
+		buf.push_str("\r\n");
+		if depth == 1 && upper.starts_with("END:") {
+			if sink == Sink::Comp && is_override {
+				out.push(std::mem::take(&mut comp));
 			}
-			"END" => {
-				let comp = raw.value.to_ascii_uppercase();
-				if stack.last().map(String::as_str) == Some(comp.as_str()) {
-					stack.pop();
-				} else {
-					warnings.push(format!("unbalanced END:{comp}"));
-				}
-				if comp == "VALARM"
-					&& let Some(alarm) = current_alarm.take()
-					&& let Some(c) = current.as_mut()
-				{
-					c.alarms.push(alarm);
-				}
-				if let Some(done) = current.take_if(|c| c.kind == comp) {
-					components.push(done);
-				}
-			}
-			_ if current_alarm.is_some() => {
-				if let Some(alarm) = current_alarm.as_mut() {
-					alarm.ingest(&raw);
-				}
-			}
-			_ if current.is_some() => {
-				if let Some(acc) = current.as_mut() {
-					acc.ingest(&raw);
-				}
-			}
-			_ => {}
+			sink = Sink::Drop;
 		}
 	}
-
-	// Master first; overrides preserve source order.
-	components.sort_by_key(|c| i64::from(c.recurrence_id.is_some()));
-
-	let inputs: Vec<CalendarObjectInput> = components
-		.into_iter()
-		.map(|c| {
-			let uid = c.uid.clone();
-			let input = c.into_input();
-			CalendarObjectInput { uid, ..input }
-		})
-		.collect();
-	(inputs, warnings)
+	out.into_iter()
+		.map(|c| format!("BEGIN:VCALENDAR\r\n{header}{c}END:VCALENDAR\r\n"))
+		.collect()
 }
 
 struct FullComponent {
@@ -931,6 +934,32 @@ mod tests {
 		assert_eq!(date_to_unix(2100, 2, 29), None);
 		// 400-year leap: Feb 29 valid
 		assert!(date_to_unix(2000, 2, 29).is_some());
+	}
+
+	#[test]
+	fn split_overrides_keeps_tzid_and_vtimezone() {
+		let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//T//EN\r\n\
+			BEGIN:VTIMEZONE\r\nTZID:Europe/Budapest\r\nBEGIN:STANDARD\r\n\
+			DTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\n\
+			END:STANDARD\r\nEND:VTIMEZONE\r\n\
+			BEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=Europe/Budapest:20260601T090000\r\n\
+			RRULE:FREQ=WEEKLY\r\nSUMMARY:Master\r\nEND:VEVENT\r\n\
+			BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;TZID=Europe/Budapest:20260608T090000\r\n\
+			DTSTART;TZID=Europe/Budapest:20260608T100000\r\nSUMMARY:Moved\r\n\x20folded\r\n\
+			BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\n\
+			END:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+		let parts = split_overrides(ics);
+		assert_eq!(parts.len(), 1);
+		let blob = &parts[0];
+		assert!(blob.contains("DTSTART;TZID=Europe/Budapest:20260608T100000"));
+		assert!(blob.contains("BEGIN:VTIMEZONE"));
+		assert!(blob.contains("PRODID:-//T//EN"));
+		assert!(blob.contains("TRIGGER:-PT15M"));
+		assert!(blob.contains(" folded"));
+		assert!(!blob.contains("Master"));
+		let (ext, uid, _) = parse(blob).unwrap();
+		assert!(ext.recurrence_id.is_some());
+		assert_eq!(uid.as_deref(), Some("u1"));
 	}
 
 	#[test]

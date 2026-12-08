@@ -81,6 +81,34 @@ const READER_STATE_DDL: [&str; 2] = [
 	"CREATE INDEX IF NOT EXISTS idx_reader_state_last ON reader_state(tn_id, kind, last_at DESC)",
 ];
 
+/// `notifications`: the tenant's inbox, one row per notification (`MetaAdapter::Notification`).
+/// `[0]` (the table) runs in the base schema; the indexes run in the fresh-DB block and in
+/// migration 69, since on a pre-69 DB the base `CREATE TABLE IF NOT EXISTS` meets the old
+/// push-log table and the index columns do not exist yet.
+const NOTIFICATIONS_DDL: [&str; 3] = [
+	"CREATE TABLE IF NOT EXISTS notifications (
+		notif_id TEXT NOT NULL PRIMARY KEY,
+		tn_id INTEGER NOT NULL,
+		seq INTEGER NOT NULL,		-- per tenant, monotonic; bumped on a group upsert
+		for_role TEXT,				-- community: min role that sees it; NULL = leaders
+		kind TEXT NOT NULL,			-- dotted, e.g. 'action.FSHR'
+		ref TEXT,					-- action id / file id / event uid
+		actor TEXT,					-- idTag
+		data JSON NOT NULL DEFAULT '{}',	-- render snapshot
+		group_key TEXT,
+		push JSON,					-- {title, body, path, image?} when a push was sent
+		created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+		updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+		read_at INTEGER,
+		archived_at INTEGER,
+		UNIQUE (tn_id, seq)
+	)",
+	"CREATE INDEX IF NOT EXISTS idx_notifications_inbox \
+	 ON notifications(tn_id, archived_at, updated_at DESC)",
+	"CREATE INDEX IF NOT EXISTS idx_notifications_group \
+	 ON notifications(tn_id, group_key) WHERE group_key IS NOT NULL",
+];
+
 /// The database version from the vars table: `None` when there is no row (a fresh DB), `Err`
 /// when it can't be read or parsed — never "fresh", which would skip every migration.
 async fn get_db_version(tx: &mut Transaction<'_, Sqlite>) -> Result<Option<i64>, sqlx::Error> {
@@ -448,10 +476,14 @@ async fn migrate_v58_entries(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sql
 	Ok(())
 }
 
+/// Partial index backing the cross-tenant due-alarm sweep (migration 70).
+const CALENDAR_ALARM_INDEX_DDL: &str = "CREATE INDEX IF NOT EXISTS idx_cobj_next_alarm \
+	 ON calendar_objects(next_alarm_at) WHERE next_alarm_at IS NOT NULL AND deleted_at IS NULL";
+
 /// Initialize the database schema with all required tables and indexes
 pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 	// Current schema version - update this when adding new migrations
-	const CURRENT_DB_VERSION: i64 = 68;
+	const CURRENT_DB_VERSION: i64 = 71;
 
 	let mut tx = db.begin().await?;
 
@@ -566,18 +598,8 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 		.execute(&mut *tx)
 		.await?;
 
-	// Notification log: every payload handed to push `send_to_tenant`, for catch-up polling
-	sqlx::query(
-		"CREATE TABLE IF NOT EXISTS notifications (
-			tn_id integer NOT NULL,
-			seq integer NOT NULL,
-			payload json NOT NULL,
-			created_at INTEGER DEFAULT (unixepoch()),
-			PRIMARY KEY(tn_id, seq)
-		)",
-	)
-	.execute(&mut *tx)
-	.await?;
+	// Notifications inbox (indexes: fresh-DB block / migration 69, see NOTIFICATIONS_DDL)
+	sqlx::query(NOTIFICATIONS_DDL[0]).execute(&mut *tx).await?;
 
 	// Profiles
 	sqlx::query(
@@ -874,7 +896,9 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			issuer_tag text NOT NULL,
 			hat_tag text,					-- Community whose hat the issuer wore (signed `h` claim)
 			channel text,					-- Absolute channel `@tenant~name`; NULL => open floor
-			status char(1) DEFAULT 'P',		-- 'P' - Pending, 'A' - Active/finalized, 'D' - Deleted
+			status char(1) DEFAULT 'P',		-- A active, C awaiting confirmation, X rejected,
+											-- D deleted, R draft, S scheduled, P pending,
+											-- V verifying (inbound), F failed
 			audience text,
 			subject text,
 			content json,
@@ -1686,6 +1710,7 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			rrule TEXT,
 			exdate TEXT,
 			recurrence_id INTEGER,
+			next_alarm_at INTEGER,
 			sequence INTEGER NOT NULL DEFAULT 0,
 			deleted_at INTEGER,
 			created_at INTEGER DEFAULT (unixepoch()),
@@ -1734,6 +1759,8 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 	)
 	.execute(&mut *tx)
 	.await?;
+	// idx_cobj_next_alarm is created in the fresh-install block / migration 70: on an existing
+	// DB this point runs before the migration adds `next_alarm_at`.
 
 	sqlx::query(
 		"CREATE TRIGGER IF NOT EXISTS calendars_insert_at AFTER INSERT ON calendars FOR EACH ROW \
@@ -1938,6 +1965,12 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 		)
 		.execute(&mut *tx)
 		.await?;
+		// Notifications inbox indexes (migration 69).
+		for &ddl in &NOTIFICATIONS_DDL[1..] {
+			sqlx::query(ddl).execute(&mut *tx).await?;
+		}
+		// Calendar due-alarm sweep index (migration 70).
+		sqlx::query(CALENDAR_ALARM_INDEX_DDL).execute(&mut *tx).await?;
 
 		set_db_version(&mut tx, CURRENT_DB_VERSION).await?;
 		version = CURRENT_DB_VERSION;
@@ -3306,7 +3339,7 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 	}
 
 	if version < 63 {
-		// notifications table (created idempotently in init_db)
+		// push-log notifications table (created idempotently in init_db; replaced in 69)
 		set_db_version(&mut tx, 63).await?;
 	}
 
@@ -3377,6 +3410,103 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			.execute(&mut *tx)
 			.await?;
 		set_db_version(&mut tx, 68).await?;
+	}
+
+	if version < 69 {
+		// The 7-day push log becomes the notifications inbox (hard cut: the log is dropped).
+		sqlx::query("DROP TABLE IF EXISTS notifications").execute(&mut *tx).await?;
+		for ddl in NOTIFICATIONS_DDL {
+			sqlx::query(ddl).execute(&mut *tx).await?;
+		}
+		// Backfill one unread row per inbound action awaiting a response ('C') or shown as a
+		// notification ('N'): issued by someone else and addressed to the tenant (or to nobody).
+		sqlx::query(
+			"INSERT INTO notifications \
+			 (notif_id, tn_id, seq, kind, ref, actor, for_role, data, group_key, \
+			 created_at, updated_at) \
+			 SELECT lower(hex(randomblob(16))), a.tn_id, \
+			 ROW_NUMBER() OVER (PARTITION BY a.tn_id ORDER BY a.created_at, a.a_id), \
+			 'action.' || a.type, a.action_id, a.issuer_tag, \
+			 CASE WHEN a.type = 'SUBS' THEN 'moderator' END, \
+			 CASE WHEN a.type IN ('SUBS', 'INVT') THEN json_object('subject', a.subject) \
+			 WHEN a.type = 'CONN' AND a.sub_type = 'DEL' THEN json_object('subType', 'DEL') \
+			 ELSE '{}' END, \
+			 NULL, \
+			 coalesce(a.created_at, unixepoch()), coalesce(a.created_at, unixepoch()) \
+			 FROM actions a JOIN tenants t ON t.tn_id = a.tn_id \
+			 WHERE a.status IN ('C', 'N') AND a.action_id IS NOT NULL \
+			 AND a.issuer_tag <> t.id_tag AND coalesce(a.audience, t.id_tag) = t.id_tag",
+		)
+		.execute(&mut *tx)
+		.await?;
+		// Status 'N' is gone: inbox state lives on the notification now.
+		sqlx::query("UPDATE actions SET status = 'A' WHERE status = 'N'")
+			.execute(&mut *tx)
+			.await?;
+		set_db_version(&mut tx, 69).await?;
+	}
+
+	// Migration v70: calendar_objects.next_alarm_at — next VALARM fire time (unix seconds),
+	// swept by the calendar alarm task. NULL = no pending alarm (or not yet backfilled).
+	if version < 70 {
+		let has_col: (i64,) = sqlx::query_as(
+			"SELECT COUNT(*) FROM pragma_table_info('calendar_objects') WHERE name = 'next_alarm_at'",
+		)
+		.fetch_one(&mut *tx)
+		.await?;
+		if has_col.0 == 0 {
+			sqlx::query("ALTER TABLE calendar_objects ADD COLUMN next_alarm_at INTEGER")
+				.execute(&mut *tx)
+				.await?;
+		}
+		sqlx::query(CALENDAR_ALARM_INDEX_DDL).execute(&mut *tx).await?;
+		set_db_version(&mut tx, 70).await?;
+	}
+
+	// Renamed `notify.{push,email}.*` keys: connection → connections, file_share → files,
+	// mention → mentions, and follow/comment/reaction/post fold into social (on if any of them
+	// was on). The fold only sees explicitly set rows: a tenant on the old defaults (comment on)
+	// deliberately falls back to the new `social` default (off).
+	if version < 71 {
+		for ch in ["push", "email"] {
+			for (old, new) in
+				[("connection", "connections"), ("file_share", "files"), ("mention", "mentions")]
+			{
+				sqlx::query(
+					"INSERT OR IGNORE INTO settings (tn_id, name, value) \
+					 SELECT tn_id, ?, value FROM settings WHERE name = ?",
+				)
+				.bind(format!("notify.{ch}.{new}"))
+				.bind(format!("notify.{ch}.{old}"))
+				.execute(&mut *tx)
+				.await?;
+			}
+			let social =
+				["follow", "comment", "reaction", "post"].map(|k| format!("notify.{ch}.{k}"));
+			sqlx::query(
+				"INSERT OR IGNORE INTO settings (tn_id, name, value) \
+				 SELECT tn_id, ?, CASE WHEN SUM(value = 'true') > 0 THEN 'true' ELSE 'false' END \
+				 FROM settings WHERE name IN (?, ?, ?, ?) GROUP BY tn_id",
+			)
+			.bind(format!("notify.{ch}.social"))
+			.bind(&social[0])
+			.bind(&social[1])
+			.bind(&social[2])
+			.bind(&social[3])
+			.execute(&mut *tx)
+			.await?;
+			sqlx::query("DELETE FROM settings WHERE name IN (?, ?, ?, ?, ?, ?, ?)")
+				.bind(format!("notify.{ch}.connection"))
+				.bind(format!("notify.{ch}.file_share"))
+				.bind(format!("notify.{ch}.mention"))
+				.bind(&social[0])
+				.bind(&social[1])
+				.bind(&social[2])
+				.bind(&social[3])
+				.execute(&mut *tx)
+				.await?;
+		}
+		set_db_version(&mut tx, 71).await?;
 	}
 
 	// Unversioned and idempotent: a DB that reached v58 on a pre-rename build still has
@@ -3741,6 +3871,44 @@ mod tests {
 			vec![
 				("A:CONV".into(), "conv".into(), Some("gm2".into()), Some(30), 1),
 				("P:MSG".into(), "dave".into(), Some("dm2".into()), Some(60), 0),
+			]
+		);
+	}
+
+	// v71 renames the `notify.*` keys; the social fold is on if any old social key was on.
+	#[tokio::test]
+	async fn v71_migrates_notify_keys() {
+		let db = SqlitePoolOptions::new()
+			.max_connections(1)
+			.connect("sqlite::memory:")
+			.await
+			.expect("connect");
+		super::init_db(&db).await.expect("init");
+		for sql in [
+			"INSERT INTO settings (tn_id, name, value) VALUES \
+			 (1, 'notify.push.connection', 'false'), \
+			 (1, 'notify.push.comment', 'false'), \
+			 (1, 'notify.push.follow', 'true'), \
+			 (1, 'notify.push.mention', 'false'), \
+			 (2, 'notify.email.comment', 'false')",
+			"UPDATE vars SET value = '70' WHERE key = 'db_version'",
+		] {
+			sqlx::query(sql).execute(&db).await.expect("seed");
+		}
+		super::init_db(&db).await.expect("re-init");
+		let rows: Vec<(i64, String, String)> = sqlx::query_as(
+			"SELECT tn_id, name, value FROM settings WHERE name LIKE 'notify.%' ORDER BY tn_id, name",
+		)
+		.fetch_all(&db)
+		.await
+		.expect("rows");
+		assert_eq!(
+			rows,
+			vec![
+				(1, "notify.push.connections".into(), "false".into()),
+				(1, "notify.push.mentions".into(), "false".into()),
+				(1, "notify.push.social".into(), "true".into()),
+				(2, "notify.email.social".into(), "false".into()),
 			]
 		);
 	}

@@ -201,7 +201,9 @@ pub struct TodoPatch {
 	pub description: Option<String>,
 	pub dtstart: Option<String>,
 	pub due: Option<String>,
-	pub completed: Option<String>,
+	/// `null` clears it (reopening a completed task).
+	#[serde(default)]
+	pub completed: Patch<String>,
 	pub priority: Option<u8>,
 	pub status: Option<String>,
 	pub rrule: Option<String>,
@@ -240,6 +242,9 @@ pub struct CalendarObjectOutput {
 	pub recurrence_id: Option<String>,
 	/// `EXDATE` list (ISO-8601) on the master; `None` on override rows or when absent.
 	pub exdate: Option<Vec<String>>,
+	pub attendees: Option<Vec<Attendee>>,
+	pub categories: Option<Vec<String>>,
+	pub alarms: Option<Vec<Alarm>>,
 	/// Present when the stored iCalendar blob could not be parsed.
 	pub parse_error: Option<String>,
 	pub created_at: ApiTime,

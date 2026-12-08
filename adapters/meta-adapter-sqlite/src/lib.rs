@@ -21,6 +21,7 @@ mod file;
 mod file_user_data;
 mod installed_app;
 mod maintenance;
+mod notification;
 mod partner;
 mod profile;
 mod push;
@@ -50,15 +51,16 @@ use cloudillo_types::{
 		CreateCalendarData, CreateFile, CreateRefOptions, CreateShareEntry, CreatedFile,
 		DeleteFileResult, DocFormat, EntryVersion, FileId, FileResolution, FileUserData,
 		FileVariant, FileView, FinalizeActionOptions, InstallApp, InstalledApp, ListActionOptions,
-		ListCalendarObjectOptions, ListContactOptions, ListFileOptions, ListProfileOptions,
-		ListReaderStateOptions, ListRefsOptions, ListTaskOptions, ListTenantsMetaOptions,
-		MetaAdapter, NotificationLogEntry, PartnerEdge, PatchReaderState, Profile, ProfileBadgeRow,
-		ProfileData, ProfileRelation, PublicProfileRow, PublishSiteDoc, PushSubscription,
-		PushSubscriptionData, ReaderState, RefData, SearchObject, SearchOptions, SearchPart,
-		SearchRow, ShareEntry, Site, SiteDoc, SpaceReport, Task, TaskPatch, Tenant, TenantListMeta,
-		UpdateActionDataOptions, UpdateAddressBookData, UpdateCalendarData, UpdateChannelData,
-		UpdateFileOptions, UpdateRefOptions, UpdateShareEntryOptions, UpdateTenantData,
-		UpsertDocFormat, UpsertProfileFields, UpsertResult, UpsertSite,
+		ListCalendarObjectOptions, ListContactOptions, ListFileOptions, ListNotificationOptions,
+		ListProfileOptions, ListReaderStateOptions, ListRefsOptions, ListTaskOptions,
+		ListTenantsMetaOptions, MetaAdapter, NewNotification, Notification, NotificationCounts,
+		PartnerEdge, PatchReaderState, Profile, ProfileBadgeRow, ProfileData, ProfileRelation,
+		PublicProfileRow, PublishSiteDoc, PushSubscription, PushSubscriptionData, ReaderState,
+		RefData, SearchObject, SearchOptions, SearchPart, SearchRow, ShareEntry, Site, SiteDoc,
+		SpaceReport, Task, TaskPatch, Tenant, TenantListMeta, UpdateActionDataOptions,
+		UpdateAddressBookData, UpdateCalendarData, UpdateChannelData, UpdateFileOptions,
+		UpdateRefOptions, UpdateShareEntryOptions, UpdateTenantData, UpsertDocFormat,
+		UpsertProfileFields, UpsertResult, UpsertSite,
 	},
 	prelude::*,
 	snapshot::SnapshotPart,
@@ -992,24 +994,85 @@ impl MetaAdapter for MetaAdapterSqlite {
 		push::delete(&self.db, tn_id, subscription_id).await
 	}
 
-	// Notification Log
-	//*****************
+	// Notifications
+	//***************
 
-	async fn append_notification(&self, tn_id: TnId, payload_json: &str) -> ClResult<u64> {
-		push::append_notification(&self.db, tn_id, payload_json).await
-	}
-
-	async fn list_notifications_since(
+	async fn upsert_notification(
 		&self,
 		tn_id: TnId,
-		since: u64,
-		limit: u32,
-	) -> ClResult<Vec<NotificationLogEntry>> {
-		push::list_notifications_since(&self.dbr, tn_id, since, limit).await
+		n: &NewNotification,
+	) -> ClResult<(Notification, bool)> {
+		notification::upsert(&self.db, tn_id, n).await
 	}
 
-	async fn prune_notifications(&self, older_than: Timestamp) -> ClResult<u64> {
-		push::prune_notifications(&self.db, older_than).await
+	async fn list_notifications(
+		&self,
+		tn_id: TnId,
+		opts: &ListNotificationOptions,
+	) -> ClResult<Vec<Notification>> {
+		notification::list(&self.dbr, tn_id, opts).await
+	}
+
+	async fn update_notification(
+		&self,
+		tn_id: TnId,
+		notif_id: &str,
+		read: Option<bool>,
+		archived: Option<bool>,
+		roles: Option<&[Box<str>]>,
+	) -> ClResult<Notification> {
+		notification::update(&self.db, tn_id, notif_id, read, archived, roles).await
+	}
+
+	async fn read_all_notifications(
+		&self,
+		tn_id: TnId,
+		kind_prefix: Option<&str>,
+		roles: Option<&[Box<str>]>,
+	) -> ClResult<u64> {
+		notification::read_all(&self.db, tn_id, kind_prefix, roles).await
+	}
+
+	async fn set_notification_push(
+		&self,
+		tn_id: TnId,
+		notif_id: &str,
+		push: &serde_json::Value,
+	) -> ClResult<()> {
+		notification::set_push(&self.db, tn_id, notif_id, push).await
+	}
+
+	async fn count_notifications(
+		&self,
+		tn_id: TnId,
+		roles: Option<&[Box<str>]>,
+	) -> ClResult<NotificationCounts> {
+		notification::count(&self.dbr, tn_id, roles).await
+	}
+
+	async fn archive_notifications_by_ref(
+		&self,
+		tn_id: TnId,
+		ref_: &str,
+		data_patch: Option<&serde_json::Value>,
+	) -> ClResult<u64> {
+		notification::archive_by_ref(&self.db, tn_id, ref_, data_patch).await
+	}
+
+	async fn read_notifications_by_ref(&self, tn_id: TnId, ref_: &str) -> ClResult<u64> {
+		notification::read_by_ref(&self.db, tn_id, ref_).await
+	}
+
+	async fn set_notification_seen(&self, tn_id: TnId, until: Timestamp) -> ClResult<()> {
+		notification::set_seen(&self.db, tn_id, until).await
+	}
+
+	async fn prune_notifications(
+		&self,
+		read_before: Timestamp,
+		unread_before: Timestamp,
+	) -> ClResult<u64> {
+		notification::prune(&self.db, read_before, unread_before).await
 	}
 
 	// Share Entry Management
@@ -1640,5 +1703,60 @@ impl MetaAdapter for MetaAdapterSqlite {
 	) -> ClResult<Vec<CalendarObject>> {
 		calendar::query_calendar_objects_in_range(&self.dbr, tn_id, cal_id, component, start, end)
 			.await
+	}
+
+	async fn set_calendar_next_alarm(
+		&self,
+		tn_id: TnId,
+		cal_id: u64,
+		uid: &str,
+		recurrence_id: Option<Timestamp>,
+		next_alarm_at: Option<Timestamp>,
+	) -> ClResult<()> {
+		calendar::set_calendar_next_alarm(
+			&self.db,
+			tn_id,
+			cal_id,
+			uid,
+			recurrence_id,
+			next_alarm_at,
+		)
+		.await
+	}
+
+	async fn replace_calendar_next_alarm(
+		&self,
+		tn_id: TnId,
+		cal_id: u64,
+		uid: &str,
+		recurrence_id: Option<Timestamp>,
+		expected: Option<Timestamp>,
+		next_alarm_at: Option<Timestamp>,
+	) -> ClResult<bool> {
+		calendar::replace_calendar_next_alarm(
+			&self.db,
+			tn_id,
+			cal_id,
+			uid,
+			recurrence_id,
+			expected,
+			next_alarm_at,
+		)
+		.await
+	}
+
+	async fn list_due_calendar_alarms(
+		&self,
+		before: Timestamp,
+		limit: u32,
+	) -> ClResult<Vec<(TnId, u64, Box<str>, Option<Timestamp>, Timestamp)>> {
+		calendar::list_due_calendar_alarms(&self.dbr, before, limit).await
+	}
+
+	async fn list_calendar_objects_needing_alarm_backfill(
+		&self,
+		limit: u32,
+	) -> ClResult<Vec<(TnId, u64, Box<str>, Option<Timestamp>)>> {
+		calendar::list_calendar_objects_needing_alarm_backfill(&self.dbr, limit).await
 	}
 }

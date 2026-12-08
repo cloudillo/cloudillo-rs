@@ -52,7 +52,6 @@ pub enum Route {
 	ActCreate,
 	ActAccept,
 	ActReject,
-	ActDismiss,
 	ActPublish,
 	ActCancel,
 	ActDelete,
@@ -166,7 +165,6 @@ impl Route {
 			ActCreate => Op::Action(A::Create),
 			ActAccept => Op::Action(A::Accept),
 			ActReject => Op::Action(A::Reject),
-			ActDismiss => Op::Action(A::Dismiss),
 			ActPublish => Op::Action(A::Publish),
 			ActCancel => Op::Action(A::Cancel),
 			ActDelete => Op::Action(A::Delete),
@@ -816,11 +814,6 @@ pub const AC: &[Row] = &[
 	("AC-06", "owner@alice", "post-p-tenant-deleted@alice", ActGet, "Deny"),
 	("AC-07", "owner@alice", "post-p-tenant-deleted@alice", ActList, "Absent"),
 	("AC-08", "owner@alice", "post-p-remote-pending@alice", ActList, "Present"),
-	("AC-09", "owner@alice", "cur-dismiss-owner@alice", ActDismiss, "Allow"),
-	("AC-10", "m_moderator@club", "post-p-tenant-dismissed@club", ActDismiss, "Deny"),
-	("AC-11", "m_leader@club", "cur-dismiss-leader@club", ActDismiss, "Allow"),
-	// Dismissing an already-active action is an idempotent no-op.
-	("AC-12", "owner@alice", "post-p-tenant-active@alice", ActDismiss, "Allow"),
 	("AC-13", "owner@alice", "cur-draft-patch@alice", ActPatch, "Allow"),
 	("AC-14", "m_leader@club", "post-p-tenant-draft@club", ActPatch, "Deny"),
 	("AC-15", "owner@alice", "cur-draft-publish@alice", ActPublish, "Allow"),
@@ -868,16 +861,13 @@ pub const AC: &[Row] = &[
 	// A Blocked profile's stored contributor role counts for nothing (`effective_roles`).
 	("AC-54", "blocked-session@club", "", POST_ZQM, "Deny"),
 	("AC-55", "blocked-session@club", "folder@club", FileCreate, "Deny"),
-	// Publish, cancel and dismiss are the tenant's: no stranger, link or `idp_` key.
+	// Publish and cancel are the tenant's: no stranger, link or `idp_` key.
 	("AC-56", "stranger@alice", "cur-draft-publish@alice", ActPublish, "Deny"),
 	("AC-57", "sharelink-w@alice", "cur-draft-publish@alice", ActPublish, "Deny"),
 	("AC-58", "idp-mgmt@alice", "cur-draft-publish@alice", ActPublish, "Deny"),
 	("AC-59", "stranger@alice", "cur-sched-cancel@alice", ActCancel, "Deny"),
 	("AC-60", "sharelink-w@alice", "cur-sched-cancel@alice", ActCancel, "Deny"),
 	("AC-61", "idp-mgmt@alice", "cur-sched-cancel@alice", ActCancel, "Deny"),
-	("AC-62", "stranger@alice", "cur-dismiss-owner@alice", ActDismiss, "Deny"),
-	("AC-63", "sharelink-w@alice", "cur-dismiss-owner@alice", ActDismiss, "Deny"),
-	("AC-64", "idp-mgmt@alice", "cur-dismiss-owner@alice", ActDismiss, "Deny"),
 	("AC-65", "stranger@alice", "post-p-tenant-active@alice", RS_READ, "Deny"),
 	("AC-66", "idp-mgmt@alice", "post-p-tenant-active@alice", RS_READ, "Deny"),
 	// `apkg:publish` posts an APKG and nothing else.
@@ -942,6 +932,10 @@ pub const AC: &[Row] = &[
 	("AC-114", "sharelink-r@alice", "cur-reject-alice@alice", ActReject, "Deny"),
 	("AC-115", "idp-ident@alice", "cur-reject-alice@alice", ActReject, "Deny"),
 	("AC-116", "owner@alice", "cur-reject-alice@alice", ActReject, "Allow"),
+	// A rejected ('X') action is final: no accept, no second reject, and it reads as gone.
+	("AC-259", "owner@alice", "cur-rejected-alice@alice", ActAccept, "404"),
+	("AC-260", "owner@alice", "cur-rejected-alice@alice", ActReject, "404"),
+	("AC-261", "owner@alice", "cur-rejected-alice@alice", ActGet, "Deny"),
 	("AC-117", "sharelink-r@alice", "container-p-tenant-active@alice", RS_NOTIFY, "Deny"),
 	// BDG: issued by a community moderator+ (`post_action` role gate), never the base type or an
 	// unknown slot (base `BDG` is server_emitted), never by a person tenant, only to a person
@@ -1607,6 +1601,10 @@ const CALENDARS: Route = Call("GET", "/api/calendars", "");
 const SITES: Route = Call("GET", "/api/site", "");
 const PUSH_SUB: Route = Call("POST", "/api/notifications/subscriptions", "{}");
 const NOTIF_LIST: Route = Call("GET", "/api/notifications", "");
+const NOTIF_COUNT: Route = Get("/api/notifications/count");
+const NOTIF_PATCH: Route = Call("PATCH", "/api/notifications/zqm-none", r#"{"read":true}"#);
+const NOTIF_READ_ALL: Route = Call("POST", "/api/notifications/read-all", "{}");
+const NOTIF_SEEN: Route = Call("PUT", "/api/notifications/seen", "{}");
 const BLOB_CHECK: Route = Call("POST", "/api/files/{entry}/blob-check", r#"{"blobIds":[]}"#);
 const REINDEX: Route = Call("POST", "/api/search/reindex", "");
 const API_KEYS: Route = Call("GET", "/api/auth/api-keys", "");
@@ -2837,11 +2835,52 @@ pub const MG: &[Row] = &[
 		Call("POST", SHARES_VARIANT, SHARE_U),
 		"404",
 	),
-	// The notification log is the account's own: a community member holding `leader` passes
-	// `require_leader` but not the handler's tenant-self check.
+	// The inbox: a community moderator or leader reads it (filtered by `for_role`); below
+	// `moderator` the route tier refuses.
 	("MG-658", "owner@alice", "", NOTIF_LIST, "Allow"),
-	("MG-659", "m_leader@club", "", NOTIF_LIST, "Deny"),
+	("MG-659", "m_leader@club", "", NOTIF_LIST, "Allow"),
 	("MG-660", "m_contributor@club", "", NOTIF_LIST, "Deny"),
+	// The other inbox routes. The full denied-subject sweep already runs through `NOTIF_LIST` in
+	// `ACCOUNT_ROUTES × ACCOUNT_DENIED`; these rows only prove each route is wired to the same
+	// check (a read-scoped key reads the count, never writes).
+	("MG-917", "owner@alice", "", NOTIF_COUNT, "Allow"),
+	("MG-918", "m_leader@club", "", NOTIF_COUNT, "Allow"),
+	("MG-919", "m_moderator@club", "", NOTIF_COUNT, "Allow"),
+	("MG-920", "stranger@alice", "", NOTIF_COUNT, "Deny"),
+	("MG-921", "sharelink-r@alice", "", NOTIF_COUNT, "Deny"),
+	("MG-922", "idp-key@alice", "", NOTIF_COUNT, "Deny"),
+	("MG-923", "owner@alice", "", NOTIF_PATCH, "404"),
+	("MG-924", "m_leader@club", "", NOTIF_PATCH, "404"),
+	("MG-925", "m_moderator@club", "", NOTIF_PATCH, "404"),
+	("MG-926", "stranger@alice", "", NOTIF_PATCH, "Deny"),
+	("MG-927", "sharelink-r@alice", "", NOTIF_PATCH, "Deny"),
+	("MG-928", "idp-key@alice", "", NOTIF_PATCH, "Deny"),
+	("MG-929", "owner@alice", "", NOTIF_READ_ALL, "Allow"),
+	("MG-930", "m_leader@club", "", NOTIF_READ_ALL, "Allow"),
+	("MG-931", "m_moderator@club", "", NOTIF_READ_ALL, "Allow"),
+	("MG-932", "stranger@alice", "", NOTIF_READ_ALL, "Deny"),
+	("MG-933", "sharelink-r@alice", "", NOTIF_READ_ALL, "Deny"),
+	("MG-934", "idp-key@alice", "", NOTIF_READ_ALL, "Deny"),
+	("MG-935", "owner@alice", "", NOTIF_SEEN, "Allow"),
+	("MG-936", "m_leader@club", "", NOTIF_SEEN, "Allow"),
+	("MG-937", "m_moderator@club", "", NOTIF_SEEN, "Allow"),
+	("MG-938", "stranger@alice", "", NOTIF_SEEN, "Deny"),
+	("MG-939", "sharelink-r@alice", "", NOTIF_SEEN, "Deny"),
+	("MG-940", "idp-key@alice", "", NOTIF_SEEN, "Deny"),
+	("MG-941", "device-notif@alice", "", NOTIF_COUNT, "Allow"),
+	("MG-942", "device-notif@alice", "", NOTIF_PATCH, "Deny"),
+	("MG-943", "device-notif@alice", "", NOTIF_READ_ALL, "Deny"),
+	("MG-944", "device-notif@alice", "", NOTIF_SEEN, "Deny"),
+	("MG-945", "follower@alice", "", NOTIF_READ_ALL, "Deny"),
+	("MG-946", "g_read@alice", "", NOTIF_READ_ALL, "Deny"),
+	// Moderators get the inbox (`require_moderator`), not the push subscriptions (leader-only);
+	// contributors get neither.
+	("MG-947", "m_moderator@club", "", NOTIF_LIST, "Allow"),
+	("MG-948", "m_contributor@club", "", NOTIF_COUNT, "Deny"),
+	("MG-949", "m_contributor@club", "", NOTIF_PATCH, "Deny"),
+	("MG-950", "m_contributor@club", "", NOTIF_READ_ALL, "Deny"),
+	("MG-951", "m_contributor@club", "", NOTIF_SEEN, "Deny"),
+	("MG-952", "m_moderator@club", "", PUSH_SUB, "Deny"),
 	// Blob-check probes for hashes: the account itself, or a scope bounded to the folder.
 	// The fixture has no `:W` folder share link (`sharelink-w` is on the doc root), so the
 	// scoped allow path is covered by `device_key_scope_bounds` in `management_flows.rs`.
@@ -2870,7 +2909,7 @@ pub const MG: &[Row] = &[
 	// parentId browse inside the root lists its children (MG-685).
 	("MG-680", "device@alice", "folder-blob-d-active@alice", FileListQ(""), "Present"),
 	("MG-681", "device@alice", "tenant-blob-d-active@alice", FileListQ(""), "Absent"),
-	// The notification log needs `notifications:read`; key 8 carries only `notifications:push`.
+	// The notification inbox needs `notifications:read`; key 8 carries only `notifications:push`.
 	("MG-682", "device@alice", "", NOTIF_LIST, "Deny"),
 	("MG-683", "device@alice", "", Call("POST", "/api/actions", "{}"), "Deny"),
 	("MG-684", "device@alice", "", API_KEYS, "Deny"),
@@ -4029,7 +4068,7 @@ const CONN_COMM: &str = "/api/profiles?type=community&connection=connected";
 const CONN_PERSON: &str = "/api/profiles?type=person&connection=connected";
 const CONN_REQ: &str = "/api/profiles?connection=pending";
 const CONNECTED: &[&str] = &["connected"];
-const EVERY_STATUS: &str = "status=active,confirmation,deleted,notification,verifying,failed";
+const EVERY_STATUS: &str = "status=active,confirmation,deleted,rejected,verifying,failed";
 
 /// List visibility: relationship-revealing filters and fields, explicit action statuses,
 /// settings reads and an `idp_` management key. alice keeps the default
@@ -4230,13 +4269,6 @@ pub const LV: &[Row] = &[
 	),
 	("LV-65", "anon@alice", "post-p-tenant-deleted@alice", ActListQ(EVERY_STATUS), "Absent"),
 	("LV-66", "stranger@alice", "post-p-tenant-pending@alice", ActListQ(EVERY_STATUS), "Absent"),
-	(
-		"LV-67",
-		"anon@alice",
-		"post-p-tenant-dismissed@alice",
-		ActListQ("status=notification"),
-		"Present",
-	),
 	("LV-68", "anon@alice", "post-p-tenant-active@alice", ActListQ(EVERY_STATUS), "Present"),
 	("LV-69", "owner@alice", "post-p-tenant-deleted@alice", ActListQ("status=deleted"), "Absent"),
 	("LV-70", "owner@alice", "post-p-tenant-deleted@alice", ActListQ(EVERY_STATUS), "Absent"),
@@ -4245,13 +4277,6 @@ pub const LV: &[Row] = &[
 		"owner@alice",
 		"post-p-tenant-pending@alice",
 		ActListQ("status=confirmation"),
-		"Present",
-	),
-	(
-		"LV-72",
-		"owner@alice",
-		"post-p-tenant-dismissed@alice",
-		ActListQ("status=notification"),
 		"Present",
 	),
 	("LV-73", "owner@alice", "post-p-tenant-active@alice", ActListQ("status=active"), "Present"),
@@ -4401,7 +4426,6 @@ pub const TIERS: &[(&str, &[&str])] = &[
 			"PATCH /api/actions/{id}",
 			"POST /api/actions/{id}/publish",
 			"POST /api/actions/{id}/cancel",
-			"POST /api/actions/{id}/dismiss",
 		],
 	),
 	("action.create", &["POST /api/actions"]),

@@ -258,6 +258,31 @@ impl DslEngine {
 		if self.definitions.contains_key(typ) { Some(typ.to_string()) } else { None }
 	}
 
+	/// Whether `action_type` has a `hook_type` hook: DSL operations in its definition, or a
+	/// native hook in the `HookRegistry` (where [`Self::execute_hook`] falls through to).
+	pub async fn has_hook(
+		&self,
+		app: &App,
+		action_type: &str,
+		hook_type: HookType,
+	) -> ClResult<bool> {
+		use crate::hooks::HookImplementation;
+		let Some(definition) = self.definitions.get(action_type) else { return Ok(false) };
+		let implementation = match hook_type {
+			HookType::OnCreate => &definition.hooks.on_create,
+			HookType::OnReceive => &definition.hooks.on_receive,
+			HookType::OnAccept => &definition.hooks.on_accept,
+			HookType::OnReject => &definition.hooks.on_reject,
+		};
+		if let HookImplementation::Dsl(ops) = implementation
+			&& !ops.is_empty()
+		{
+			return Ok(true);
+		}
+		let hook_reg = app.ext::<Arc<tokio::sync::RwLock<crate::hooks::HookRegistry>>>()?;
+		Ok(hook_reg.read().await.has_hook(action_type, hook_type))
+	}
+
 	/// Execute a hook for an action type
 	///
 	/// Returns `true` if processing should continue, `false` if the hook
@@ -483,6 +508,7 @@ impl DslEngine {
 						continue_processing: true,
 						return_value: None,
 						status: None,
+						notify: None,
 					})
 				};
 

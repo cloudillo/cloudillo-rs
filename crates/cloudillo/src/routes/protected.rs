@@ -58,7 +58,7 @@ use crate::prelude::*;
 use cloudillo_action::perm::check_perm_action;
 use cloudillo_core::create_perm::check_perm_create;
 use cloudillo_core::middleware::{
-	require_auth, require_auth_public_data, require_leader, require_tenant_self,
+	require_auth, require_auth_public_data, require_leader, require_moderator, require_tenant_self,
 };
 use cloudillo_core::rate_limit::RateLimitLayer;
 use cloudillo_profile::perm::check_perm_profile;
@@ -115,6 +115,8 @@ pub(super) fn init(app: App) -> Router<App> {
 				.merge(tables::file::app_management())
 				.layer(middleware::from_fn(require_leader)),
 		)
+		// The notification inbox: moderators too (handler filters by `for_role`; NULL = leaders)
+		.merge(tables::misc::notification_inbox().layer(middleware::from_fn(require_moderator)))
 		// Auth only — handler self-enforces ownership
 		.merge(tables::misc::settings())
 		// Auth only — handler self-enforces ownership

@@ -417,7 +417,7 @@ async fn reindex_profiles(app: &App, tn_id: TnId) -> ClResult<SweepStats> {
 /// "no filter" in the meta adapter — `push_action_filters` reads it as the
 /// client-facing allowlist `VISIBLE_ACTION_STATUSES`, which hides exactly the rows
 /// the sweep has to visit in order to *un*-index them.
-const ALL_ACTION_STATUSES: [&str; 6] = ["A", "P", "R", "D", "V", "F"];
+const ALL_ACTION_STATUSES: [&str; 9] = ["A", "P", "R", "D", "V", "F", "C", "S", "X"];
 
 /// Re-index every action of a tenant.
 ///
@@ -512,6 +512,9 @@ impl ReindexTask {
 			serde_json::json!({ "ok": false, "willRetry": will_retry, "error": error }),
 		)
 		.await;
+		if !will_retry {
+			cloudillo_core::notify::notify_system_task(app, tn_id, "reindex", false, None).await;
+		}
 	}
 }
 
@@ -585,6 +588,16 @@ impl Task<App> for ReindexTask {
 						"indexRev": crate::INDEX_REV,
 						"elapsedMs": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 					}),
+				)
+				.await;
+				let indexed = stats.files + stats.documents + stats.profiles + stats.actions;
+				let summary = format!("{indexed} items indexed, {} failed", stats.failed);
+				cloudillo_core::notify::notify_system_task(
+					app,
+					*tn_id,
+					"reindex",
+					true,
+					Some(summary),
 				)
 				.await;
 				Ok(())

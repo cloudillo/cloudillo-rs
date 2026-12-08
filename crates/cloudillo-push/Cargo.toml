@@ -13,7 +13,10 @@ readme = "../../README.md"
 
 [dependencies]
 cloudillo-core = { workspace = true }
+cloudillo-email = { workspace = true }
 cloudillo-types = { workspace = true }
+
+async-trait = "0.1"
 
 # HTTP framework
 axum = { version = "0.8", features = ["http2", "macros"] }

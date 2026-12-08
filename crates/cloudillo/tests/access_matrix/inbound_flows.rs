@@ -80,6 +80,22 @@ pub(crate) fn obj_id(fx: &Fixture, host: &str, name: &str) -> String {
 		.unwrap_or_else(|| panic!("{name}@{host}"))
 }
 
+/// Actors of `tn`'s notifications (archived or not) whose kind starts with `kind`.
+async fn notif_actors(fx: &Fixture, tn: TnId, kind: &str) -> Vec<String> {
+	let mut out = Vec::new();
+	for archived in [false, true] {
+		let opts = cloudillo::meta_adapter::ListNotificationOptions {
+			kind_prefix: Some(kind.into()),
+			archived: Some(archived),
+			limit: Some(1000),
+			..Default::default()
+		};
+		let rows = fx.app.meta_adapter.list_notifications(tn, &opts).await.unwrap();
+		out.extend(rows.into_iter().filter_map(|n| n.actor.map(String::from)));
+	}
+	out
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn check(rep: &mut Report, id: &'static str, who: &RemoteId, want: Actual, got: Actual) {
 	rep.cell();
@@ -168,9 +184,13 @@ async fn inbound_branches() {
 	let forger = crate::fixture::remote("ib-bdg-forger");
 	let t = bdg(&victim, "BDG:STD", ALICE);
 	check(&mut rep, "IB-BDG-14", &victim, Deny, deliver(fx, ALICE, &sign(&forger, &t)).await);
+	let actors = notif_actors(fx, alice, "").await;
+	assert!(!actors.contains(&victim.id_tag), "IB-BDG-14: the forged BDG notified");
 	// Positive controls: a followed and a connected community.
 	let t = bdg(&r, "BDG:STD", ALICE);
 	check(&mut rep, "IB-BDG-09", &r, Allow, deliver(fx, ALICE, &sign(&r, &t)).await);
+	let actors = notif_actors(fx, alice, "action.BDG").await;
+	assert!(actors.contains(&r.id_tag), "IB-BDG-09: no action.BDG notification from {}", r.id_tag);
 	let r2 = community_issuer(fx, alice, Relation::Connected, "ib-bdg-connected").await;
 	let mut t = bdg(&r2, "BDG:PAT", ALICE);
 	t.c = Some(json!({ "b": "gold" }));
@@ -525,6 +545,9 @@ async fn inbound_authority_and_effects() {
 	let r = issuer(fx, ALICE, Relation::None, "", "ia-mode-a").await;
 	deliver(fx, ALICE, &sign(&r, &conn(&r))).await;
 	check(&mut rep, "IB-33", &r, Allow, connected(alice, r.id_tag.clone()).await);
+	// IB-190: the auto-accepted CONN still notifies the tenant ("connected with you").
+	let notified = notif_actors(fx, alice, "action.CONN").await.contains(&r.id_tag);
+	check(&mut rep, "IB-190", &r, Allow, if notified { Allow } else { Deny });
 	settings
 		.set(alice, CONNECTION_MODE_SETTING, mode("I"), &["SADM"])
 		.await
@@ -1173,7 +1196,7 @@ async fn inbound_unknown_visibility() {
 async fn status_of(fx: &Fixture, tn: TnId, action_id: &str) -> Option<String> {
 	let opts = ListActionOptions {
 		action_id: Some(action_id.into()),
-		status: Some(["A", "C", "D", "F", "N", "P", "V"].map(String::from).to_vec()),
+		status: Some(["A", "C", "D", "F", "P", "V", "X"].map(String::from).to_vec()),
 		..Default::default()
 	};
 	let mut last = None;
@@ -1640,6 +1663,67 @@ async fn inbound_edges() {
 	check(&mut rep, "IB-82", &r, Deny, deliver(fx, CLUB, &sign(&r, &t)).await);
 
 	rep.finish();
+}
+
+/// Two knocks on a closed room keep one inbox row each (no group key, so each keeps its `ref`):
+/// both count as pending, the moderator sees them (`for_role = moderator`), and accepting one
+/// reads only its own row.
+#[tokio::test]
+async fn knock_notifications_stay_per_knock() {
+	use cloudillo::meta_adapter::ListNotificationOptions;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let m = fx.subject("m-moderator@club.test");
+	let get = async |uri: &str| {
+		let r = req(CLUB, Method::GET, uri, bearer(m), Body::empty());
+		let (st, b) = call(&fx.api, r).await;
+		assert!(st.is_success(), "{uri}: {st} {b}");
+		b
+	};
+	let pending = async || get("/api/notifications/count").await["data"]["pending"].as_u64();
+	let before = pending().await.unwrap_or_default();
+	let mut knocks = Vec::new();
+	for name in ["ie-knock-pair-1", "ie-knock-pair-2"] {
+		let r = issuer(fx, CLUB, Relation::Member, "contributor", name).await;
+		let mut t = claims(&r, "SUBS");
+		t.aud = Some(CLUB.into());
+		t.sub = Some("@club.test~closed-w".into());
+		let tok = sign(&r, &t);
+		deliver(fx, CLUB, &tok).await;
+		let id = action_hash(&tok);
+		assert_eq!(status_of(fx, club, &id).await.as_deref(), Some("C"), "{name} pending");
+		knocks.push(id);
+	}
+	let row = async |id: &str| {
+		let opts = ListNotificationOptions {
+			ref_: Some(id.into()),
+			limit: Some(10),
+			..Default::default()
+		};
+		let rows = meta.list_notifications(club, &opts).await.unwrap();
+		assert_eq!(rows.len(), 1, "one row per knock: {rows:?}");
+		rows[0].clone()
+	};
+	for id in &knocks {
+		let n = row(id).await;
+		assert_eq!(n.for_role.as_deref(), Some("moderator"), "knock row role");
+		assert!(n.read_at.is_none(), "knock row starts unread");
+	}
+	let listed = get("/api/notifications?kind=action.SUBS&limit=100").await;
+	for id in &knocks {
+		let seen = listed["data"].as_array().is_some_and(|a| a.iter().any(|i| i["ref"] == **id));
+		assert!(seen, "the moderator does not see knock {id}: {listed}");
+	}
+	assert_eq!(pending().await, Some(before + 2), "both knocks pending");
+
+	let uri = format!("/api/actions/{}/accept", knocks[1]);
+	let (st, b) = call(&fx.api, req(CLUB, Method::POST, &uri, bearer(m), Body::empty())).await;
+	assert!(st.is_success(), "accept knock 2: {st} {b}");
+	assert!(row(&knocks[1]).await.read_at.is_some(), "the accepted knock's row stayed unread");
+	assert!(row(&knocks[0]).await.read_at.is_none(), "the other knock's row was read");
+	assert_eq!(pending().await, Some(before + 1), "pending did not drop by one");
 }
 
 /// `federation.peers` in `allowlist` mode, inbound (`verify_action_token` on `iss`, before the

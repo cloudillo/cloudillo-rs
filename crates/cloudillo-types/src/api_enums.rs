@@ -268,7 +268,7 @@ char_words!(
 	action_status, none = None, {
 		'A' => "active",
 		'C' => "confirmation",
-		'N' => "notification",
+		'X' => "rejected",
 		'D' => "deleted",
 		'R' => "draft",
 		'S' => "scheduled",

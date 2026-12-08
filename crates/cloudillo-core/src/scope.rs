@@ -126,7 +126,7 @@ pub fn scope_permits(scope: Option<&str>, method: &Method, path: &str) -> bool {
 			&& capability_permits(&set, method, Capability::CalDavRead, Capability::CalDavWrite))
 		|| (set.has(Capability::NotificationsRead)
 			&& method == Method::GET
-			&& path == "/api/notifications")
+			&& matches!(path, "/api/notifications" | "/api/notifications/count"))
 		|| (set.has(Capability::NotificationsPush) && push_route(method, path))
 		|| (method == Method::DELETE && path == "/api/auth/current-api-key")
 }
@@ -254,7 +254,7 @@ mod tests {
 		assert!(scope_permits(s, &Method::GET, "/api/notifications/vapid-key"));
 		assert!(scope_permits(s, &Method::POST, "/api/notifications/subscriptions"));
 		assert!(scope_permits(s, &Method::DELETE, "/api/notifications/subscriptions/7"));
-		// Reading the notification log takes `notifications:read`.
+		// Reading the notification inbox takes `notifications:read`.
 		assert!(!scope_permits(s, &Method::GET, "/api/notifications"));
 		assert!(!scope_permits(s, &Method::POST, "/api/notifications"));
 		assert!(!scope_permits(s, &Method::GET, "/api/notifications/x"));
@@ -279,6 +279,9 @@ mod tests {
 		assert!(scope_permits(s, &Method::GET, "/api/files"));
 		assert!(scope_permits(s, &Method::GET, "/api/files/f2~x"));
 		assert!(scope_permits(s, &Method::GET, "/api/notifications"));
+		assert!(scope_permits(s, &Method::GET, "/api/notifications/count"));
+		assert!(!scope_permits(s, &Method::POST, "/api/notifications/read-all"));
+		assert!(!scope_permits(s, &Method::PUT, "/api/notifications/seen"));
 		assert!(scope_permits(s, &Method::GET, "/api/notifications/vapid-key"));
 		assert!(scope_permits(s, &Method::POST, "/api/notifications/subscriptions"));
 		assert!(scope_permits(s, &Method::DELETE, "/api/notifications/subscriptions/7"));

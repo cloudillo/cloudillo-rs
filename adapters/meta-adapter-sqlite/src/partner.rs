@@ -7,7 +7,7 @@
 use cloudillo_types::{meta_adapter::PartnerEdge, prelude::*};
 use sqlx::{Row, SqlitePool};
 
-use crate::utils::Db;
+use crate::utils::{Db, begin_write};
 
 const INSERT_EDGE: &str = "INSERT INTO partner_edge (tn_id, community, partner) VALUES (?, ?, ?) \
 	ON CONFLICT(tn_id, community, partner) DO NOTHING";
@@ -18,7 +18,7 @@ pub async fn replace_partner_edges(
 	community: &str,
 	partners: &[Box<str>],
 ) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	sqlx::query("DELETE FROM partner_edge WHERE tn_id = ? AND community = ?")
 		.bind(tn_id.0)
 		.bind(community)

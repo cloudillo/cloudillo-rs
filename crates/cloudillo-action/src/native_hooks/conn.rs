@@ -281,7 +281,7 @@ pub async fn on_create(app: App, context: HookContext) -> ClResult<HookResult> {
 /// Logic:
 /// - None: mutual/auto-accept rests at 'A' (default); ignore-mode rests at 'D';
 ///   normal requests rest at 'C' (confirmation)
-/// - DEL: Update profile, rests at 'N' (informational)
+/// - DEL: Update profile, rests at 'A' (default)
 /// - UPD: mirrors a connected (or pending) peer's hat role map; from a stranger, or older
 ///   than one on record, rests at 'D'
 pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> {
@@ -339,7 +339,7 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 
 				// Mutual connection auto-accepted — rests at 'A' (default) so the
 				// status=['A'] fan-out/broadcast/filter queries include it.
-				return Ok(HookResult::default());
+				return Ok(auto_accepted(&context));
 			}
 
 			// No mutual request - check connection_mode setting
@@ -429,7 +429,7 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 
 				// Invitation-backed connection accepted — rests at 'A' (default)
 				// so fan-out/broadcast/filter (status=['A']) include it.
-				return Ok(HookResult::default());
+				return Ok(auto_accepted(&context));
 			}
 
 			match connection_mode.as_deref().and_then(ConnectionMode::parse) {
@@ -496,6 +496,7 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 
 					// Auto-accepted (connection_mode=A) — rests at 'A' (default) so
 					// fan-out/broadcast/filter (status=['A']) include it.
+					return Ok(auto_accepted(&context));
 				}
 				_ => {
 					// The connection itself requires user confirmation (rest at 'C'),
@@ -524,7 +525,11 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 						}
 					}
 
-					return Ok(HookResult { status: Some('C'), ..Default::default() });
+					return Ok(HookResult {
+						status: Some('C'),
+						notify: Some(context.notification("action.CONN", serde_json::json!({}))),
+						..Default::default()
+					});
 				}
 			}
 		}
@@ -596,6 +601,14 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 		Some("DEL") => {
 			info!("CONN:DEL: Received disconnect request from {} to {}", context.issuer, local_tag);
 
+			// Read before the profile is cleared below: not connected means a pending
+			// request was withdrawn, which archives its notification instead of "disconnected".
+			let was_connected = app
+				.meta_adapter
+				.read_profile(tn_id, &context.issuer)
+				.await
+				.is_ok_and(|(_, p)| p.connected.is_connected());
+
 			// Update issuer's profile to not connected
 			let profile_upsert = UpsertProfileFields {
 				connected: Patch::Null,
@@ -616,10 +629,28 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 			connection_ended(&app, tn_id, &context.tenant_type, &context.issuer, context.effects)
 				.await;
 
-			// Disconnect notification — rest at 'N' (informational). The
-			// relationship is severed, so it must NOT be 'A' (which would keep
-			// it in fan-out/broadcast queries).
-			return Ok(HookResult { status: Some('N'), ..Default::default() });
+			// Disconnect — rests at 'A' (default). Status-'A' CONN queries (follower
+			// fan-out in `dsl/operations.rs`) exclude sub_type DEL, so the severed
+			// relationship stays out of fan-out/broadcast. Informational notification,
+			// or — for a withdrawn request — the request's notification is archived.
+			if !was_connected {
+				cloudillo_core::notify::revoke_latest_action(
+					&app,
+					tn_id,
+					"CONN",
+					Some(context.issuer.as_str()),
+					None,
+					Some(local_tag),
+				)
+				.await;
+				return Ok(HookResult::default());
+			}
+			return Ok(HookResult {
+				notify: Some(
+					context.notification("action.CONN", serde_json::json!({ "subType": "DEL" })),
+				),
+				..Default::default()
+			});
 		}
 		Some("UPD") => {
 			// The peer's hat role map for our members. Advisory only (no access decision
@@ -722,6 +753,14 @@ pub async fn on_reject(app: App, context: HookContext) -> ClResult<HookResult> {
 	debug!("CONN: Updated issuer profile (following=false, connected=Disconnected)");
 
 	Ok(HookResult::default())
+}
+
+/// Result of an auto-accepted inbound CONN: rests at 'A' and tells the tenant it is connected.
+fn auto_accepted(context: &HookContext) -> HookResult {
+	HookResult {
+		notify: Some(context.notification("action.CONN", serde_json::json!({ "subType": "ACC" }))),
+		..Default::default()
+	}
 }
 
 #[cfg(test)]

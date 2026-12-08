@@ -133,6 +133,11 @@ async fn move_target(
 		(_, Patch::Null | Patch::Value(_)) => {
 			return Err(Error::ValidationError("channel is only valid with parentId: null".into()));
 		}
+		(Patch::Value(p), Patch::Undefined) if p == meta_adapter::SHARED_PARENT_ID => {
+			return Err(Error::ValidationError(
+				"parentId '__shared__' is reserved for accepted shares".into(),
+			));
+		}
 		(Patch::Value(p), Patch::Undefined) if super::handler::is_terminal_parent(p) => {
 			return Err(Error::ValidationError("use DELETE to trash a file".into()));
 		}
@@ -167,6 +172,37 @@ async fn read_target_parent(
 		Error::PermissionDenied => Error::NotFound,
 		e => e,
 	})
+}
+
+/// FSHR accept placement: `auth` must be able to add a child to `parent_id` as a create would
+/// (a special parent → 400; unreadable → 404; not a local folder → 400; then trashed / no Write /
+/// room not enterable → 403). `__root__` is the main drive. The FSHR hook re-checks the folder
+/// shape as the tenant.
+pub async fn check_share_parent(
+	app: &App,
+	auth: &cloudillo_types::auth_adapter::AuthCtx,
+	tenant_id_tag: &str,
+	parent_id: &str,
+) -> ClResult<()> {
+	if super::handler::is_terminal_parent(parent_id) {
+		return Err(Error::ValidationError("parentId is not a folder".into()));
+	}
+	let parent = (parent_id != meta_adapter::ROOT_PARENT_ID).then_some(parent_id);
+	if parent.is_none() && cloudillo_core::abac::names_tenant_without_being_it(auth, tenant_id_tag)
+	{
+		return Err(Error::PermissionDenied);
+	}
+	if let Some(p) = parent {
+		let view = read_target_parent(app, auth, tenant_id_tag, p).await?;
+		// A reference folder is browsed upstream and takes no local children.
+		if view.file_tp.as_deref() != Some("FLDR") || view.upstream_tag.is_some() {
+			return Err(Error::ValidationError("parentId is not a folder".into()));
+		}
+	}
+	super::handler::reject_trashed_parent(app, auth.tn_id, parent).await?;
+	super::handler::resolve_child_channel(app, auth.tn_id, tenant_id_tag, auth, parent, None)
+		.await?;
+	Ok(())
 }
 
 /// Gate for any move: the target must take a new child from the caller (Write on the folder,
@@ -507,7 +543,8 @@ pub async fn delete_file(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreFileRequest {
-	/// Target folder to restore to. If null/missing, restores to the root of the entry's drive.
+	/// Target folder to restore to. If null/missing, restores to the root of the entry's drive —
+	/// or, for an accepted share (`upstream_tag` set), to the `__shared__` landing place.
 	pub parent_id: Option<String>,
 }
 
@@ -538,11 +575,14 @@ pub async fn restore_file(
 	}
 
 	// Drive root only: trashing keeps no original folder, so without an explicit target the
-	// entry goes back to the root of its drive — the main drive when that room is gone.
+	// entry goes back to the root of its drive — the main drive when that room is gone. An
+	// accepted share goes back to the unplaced-shares landing place instead.
 	let entry_id = file.entry_id.to_string();
 	let (target_parent_id, channel) = if let Some(p) = req.parent_id.as_deref() {
 		let parent = read_target_parent(&app, &auth, &tenant_id_tag, p).await?;
 		(Some(parent.entry_id.to_string()), parent.channel)
+	} else if file.upstream_tag.is_some() {
+		(Some(meta_adapter::SHARED_PARENT_ID.to_string()), None)
 	} else {
 		let room = file
 			.channel

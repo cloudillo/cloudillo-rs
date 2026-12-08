@@ -21,7 +21,7 @@ use cloudillo_types::{
 };
 use sqlx::{Row, SqlitePool};
 
-use crate::utils::{Db, conflict_on_unique, escape_like, push_patch};
+use crate::utils::{Db, begin_write, conflict_on_unique, escape_like, push_patch};
 
 // Address Books //
 //***************//
@@ -159,7 +159,7 @@ pub async fn update_address_book(
 }
 
 pub async fn delete_address_book(db: &SqlitePool, tn_id: TnId, ab_id: u64) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	sqlx::query("DELETE FROM contacts WHERE tn_id = ? AND ab_id = ?")
 		.bind(tn_id.0)
 		.bind(ab_id.cast_signed())
@@ -321,7 +321,7 @@ pub async fn upsert_contact(
 	etag: &str,
 	extracted: &ContactExtracted,
 ) -> ClResult<Box<str>> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	sqlx::query(
 		"INSERT INTO contacts (tn_id, ab_id, uid, etag, vcard, \
@@ -393,7 +393,7 @@ pub async fn upsert_contact(
 }
 
 pub async fn delete_contact(db: &SqlitePool, tn_id: TnId, ab_id: u64, uid: &str) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	let res = sqlx::query(
 		"UPDATE contacts SET deleted_at = unixepoch() \

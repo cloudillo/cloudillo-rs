@@ -8,7 +8,7 @@ use sqlx::{Row, SqlitePool};
 use cloudillo_types::meta_adapter::{ListTaskOptions, Task, TaskPatch};
 use cloudillo_types::prelude::*;
 
-use crate::utils::{Db, collect_res, parse_u64_list, push_in};
+use crate::utils::{Db, begin_write, collect_res, parse_u64_list, push_in};
 
 /// List all pending tasks with their dependencies
 pub(crate) async fn list(db: &SqlitePool, _opts: &ListTaskOptions) -> ClResult<Vec<Task>> {
@@ -68,7 +68,7 @@ pub(crate) async fn create(
 	input: &str,
 	deps: &[u64],
 ) -> ClResult<u64> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	let res = sqlx::query(
 		"INSERT INTO tasks (tn_id, kind, key, status, input)
@@ -206,7 +206,7 @@ pub(crate) async fn find_completed(db: &SqlitePool, deps: &[u64]) -> ClResult<Ve
 
 /// Update task fields with partial updates using a single query
 pub(crate) async fn update(db: &SqlitePool, task_id: u64, patch: &TaskPatch) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	// Build dynamic UPDATE query
 	let mut query = sqlx::QueryBuilder::new("UPDATE tasks SET ");

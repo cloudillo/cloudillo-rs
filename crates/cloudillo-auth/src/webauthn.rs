@@ -444,6 +444,8 @@ pub async fn post_reg(
 		Some(serde_json::json!({ "credentialId": cred_id })),
 	)
 	.await;
+	let data = serde_json::json!({ "summary": description });
+	super::handler::notify_security(&app, auth.tn_id, "security.passkey", data).await;
 
 	info!("WebAuthn credential registered: {}", cred_id);
 
@@ -587,6 +589,8 @@ pub async fn post_login(
 		Some(serde_json::json!({ "method": "passkey" })),
 	)
 	.await;
+	let method = serde_json::json!({ "method": "passkey" });
+	super::handler::notify_security(&app, auth_login.tn_id, "security.login", method).await;
 
 	// Return login response using existing pattern
 	let tn_id = auth_login.tn_id;

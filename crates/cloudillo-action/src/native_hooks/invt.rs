@@ -445,8 +445,24 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 			}
 		}
 		Some("DEL") => {
-			// Invitation revoked - handled by normal action processing
+			// Invitation revoked: the invitee's notification for it goes to "withdrawn".
 			info!("INVT:DEL: Invitation revoked by {}", context.issuer);
+			if context.audience.as_deref() == Some(context.tenant_tag.as_str()) {
+				// Only the membership host (moderators act as it) may withdraw any invitation;
+				// anyone else only their own. The invitee's node cannot verify moderators.
+				let community = context.subject.as_deref().and_then(membership_host_from_subject);
+				let issuer =
+					(community != Some(context.issuer.as_str())).then_some(context.issuer.as_str());
+				cloudillo_core::notify::revoke_latest_action(
+					&app,
+					context.tn_id,
+					"INVT",
+					issuer,
+					context.subject.as_deref(),
+					context.audience.as_deref(),
+				)
+				.await;
+			}
 			None
 		}
 		Some(subtype) => {
@@ -457,7 +473,12 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 		}
 	};
 
-	Ok(HookResult { status, ..Default::default() })
+	// The invitee's actionable copy notifies; `data.subject` (`@<id_tag>` for a community or
+	// channel) picks the push text.
+	let notify = (status == Some('C')).then(|| {
+		context.notification("action.INVT", serde_json::json!({ "subject": context.subject }))
+	});
+	Ok(HookResult { status, notify, ..Default::default() })
 }
 
 /// INVT on_accept hook - Create subscription when invitation accepted

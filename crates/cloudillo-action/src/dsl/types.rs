@@ -519,15 +519,6 @@ pub enum Operation {
 		audience: Expression,
 	},
 
-	// Notification operations
-	CreateNotification {
-		user: Expression,
-		r#type: Expression,
-		action_id: Expression,
-		#[serde(skip_serializing_if = "Option::is_none")]
-		priority: Option<Expression>,
-	},
-
 	// Utility operations
 	Log {
 		#[serde(skip_serializing_if = "Option::is_none")]

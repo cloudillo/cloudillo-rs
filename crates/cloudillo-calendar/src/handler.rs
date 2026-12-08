@@ -62,6 +62,16 @@ fn object_to_output(row: &CalendarObject) -> CalendarObjectOutput {
 		.iter()
 		.map(|ts| ical::ts_to_iso(*ts, row.extracted.all_day))
 		.collect();
+	// The extracted projection has no attendees / categories / alarms: read them from the blob.
+	let (attendees, categories, alarms) = match ical::parse_to_input(&row.ical) {
+		Some((CalendarObjectInput { event: Some(e), .. }, _)) => {
+			(e.attendees, e.categories, e.alarms)
+		}
+		Some((CalendarObjectInput { todo: Some(t), .. }, _)) => {
+			(Vec::new(), t.categories, t.alarms)
+		}
+		_ => (Vec::new(), Vec::new(), Vec::new()),
+	};
 	CalendarObjectOutput {
 		co_id: row.co_id.to_string(),
 		cal_id: row.cal_id.to_string(),
@@ -83,6 +93,9 @@ fn object_to_output(row: &CalendarObject) -> CalendarObjectOutput {
 			.recurrence_id
 			.map(|ts| ical::ts_to_iso(ts, row.extracted.all_day)),
 		exdate: if exdate_iso.is_empty() { None } else { Some(exdate_iso) },
+		attendees: Some(attendees).filter(|v| !v.is_empty()),
+		categories: Some(categories).filter(|v| !v.is_empty()),
+		alarms: Some(alarms).filter(|v| !v.is_empty()),
 		parse_error,
 		created_at: row.created_at.into(),
 		updated_at: row.updated_at.into(),
@@ -322,6 +335,11 @@ async fn write_object(
 	app.meta_adapter
 		.upsert_calendar_object(tn_id, cal_id, &uid, &ical_text, &etag, &extracted)
 		.await?;
+	crate::task::arm(app, tn_id, cal_id, &uid, extracted.recurrence_id).await;
+	if extracted.recurrence_id.is_some() {
+		// A new override changes the master's exclusion set.
+		crate::task::arm(app, tn_id, cal_id, &uid, None).await;
+	}
 
 	let stored = app
 		.meta_adapter
@@ -421,8 +439,10 @@ fn apply_todo_patch(target: &mut TodoInput, patch: TodoPatch) {
 	if let Some(v) = patch.due {
 		target.due = Some(v);
 	}
-	if let Some(v) = patch.completed {
-		target.completed = Some(v);
+	match patch.completed {
+		Patch::Value(v) => target.completed = Some(v),
+		Patch::Null => target.completed = None,
+		Patch::Undefined => {}
 	}
 	if let Some(v) = patch.priority {
 		target.priority = Some(v);
@@ -614,6 +634,8 @@ pub async fn split_series(
 			split_at,
 		)
 		.await?;
+	crate::task::arm(&app, tn_id, cal_id, &uid, None).await;
+	crate::task::arm(&app, tn_id, cal_id, &tail_uid, None).await;
 
 	let master_row = app
 		.meta_adapter
@@ -713,6 +735,8 @@ pub async fn patch_exception(
 		.get_calendar_object_override(tn_id, cal_id, &uid, ts)
 		.await?
 		.ok_or(Error::NotFound)?;
+	// Regenerating drops the TZIDs of a CalDAV-stored override (times re-emit as `Z`); patch the
+	// raw blob instead if TZID overrides get edited through REST.
 	let (mut merged, _warnings) = ical::parse_to_input(&stored.ical)
 		.ok_or_else(|| Error::Internal("stored iCalendar not parseable".into()))?;
 	merged.uid = Some(uid.clone());
@@ -754,6 +778,10 @@ pub async fn delete_exception(
 	app.meta_adapter
 		.delete_calendar_object_override(tn_id, cal_id, &uid, ts)
 		.await?;
+	// The deleted override no longer excludes its occurrence from the master.
+	// A CalDAV-created override stays in the master blob, so CalDAV GET still serves it; rewrite
+	// the blob on delete if clients trip over the mismatch.
+	crate::task::arm(&app, tn_id, cal_id, &uid, None).await;
 	Ok(StatusCode::NO_CONTENT)
 }
 
@@ -961,6 +989,19 @@ mod tests {
 		assert_eq!(td.description.as_deref(), Some("2% fat, 2L."));
 		assert_eq!(td.due.as_deref(), Some("2026-04-25T00:00:00Z"));
 		assert_eq!(td.categories, vec!["errands".to_string()]);
+	}
+
+	/// `completed` is tri-state: omitted keeps it, `null` clears it.
+	#[test]
+	fn todo_patch_completed_tri_state() {
+		let mut td =
+			TodoInput { completed: Some("2026-04-25T10:00:00Z".into()), ..TodoInput::default() };
+		let keep: TodoPatch = serde_json::from_str(r#"{"status":"COMPLETED"}"#).unwrap();
+		apply_todo_patch(&mut td, keep);
+		assert_eq!(td.completed.as_deref(), Some("2026-04-25T10:00:00Z"));
+		let clear: TodoPatch = serde_json::from_str(r#"{"completed":null}"#).unwrap();
+		apply_todo_patch(&mut td, clear);
+		assert_eq!(td.completed, None);
 	}
 }
 

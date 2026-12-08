@@ -4,15 +4,18 @@
 //! FSHR (File Share) action native hooks
 //!
 //! Handles file sharing lifecycle:
-//! - on_receive: Sets status to 'C' (confirmation required) for incoming shares
+//! - on_receive: Auto-accepts per `file.share_accept`, otherwise sets status to 'C' (confirmation required)
 //! - on_accept: Creates file entry when user accepts the share
 
 use crate::hooks::{HookContext, HookResult};
 use crate::prelude::*;
+use cloudillo_core::file_access;
 use cloudillo_core::share_access::{
 	ShareStanding, ensure_grant_within, ensure_standing, share_standing_for_actor,
 };
-use cloudillo_types::meta_adapter::{CreateFile, CreateShareEntry, FileStatus};
+use cloudillo_types::meta_adapter::{
+	CreateFile, CreateShareEntry, FileStatus, ROOT_PARENT_ID, SHARED_PARENT_ID,
+};
 use cloudillo_types::types::AccessLevel;
 
 /// Map an FSHR sub-type to the `share_entries` / `file_user_data` permission char.
@@ -252,7 +255,9 @@ pub async fn on_create(app: App, context: HookContext) -> ClResult<HookResult> {
 /// Logic:
 /// - Refuse a share whose subject we hold mirrored from a different upstream source, or as a
 ///   local non-BLOB
-/// - If we are the audience and subType is not DEL, set status to 'C' (confirmation required)
+/// - If we are the audience and subType is not DEL: auto-accept per `file.share_accept`
+///   (materialize into `__shared__`, rest at 'A', notify with `autoAccepted: true`), otherwise
+///   set status to 'C' (confirmation required)
 /// - DEL subtype doesn't require confirmation
 pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> {
 	tracing::debug!(
@@ -297,6 +302,18 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 		&& context.subtype.as_deref() == Some("DEL")
 		&& let Some(file_id) = &context.subject
 	{
+		// The share is withdrawn: its notification goes to "withdrawn". Only the issuer's own
+		// share: a DEL from anyone else must not archive it.
+		cloudillo_core::notify::revoke_latest_action(
+			&app,
+			context.tn_id,
+			"FSHR",
+			Some(context.issuer.as_str()),
+			Some(file_id.as_str()),
+			Some(context.tenant_tag.as_str()),
+		)
+		.await;
+
 		let entries = cloudillo_core::file_access::access_entries(&app, context.tn_id, file_id)
 			.await
 			.unwrap_or_else(|err| {
@@ -324,62 +341,171 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 		}
 	}
 
-	// Only require confirmation for non-DEL subtypes when we are the audience.
-	// The resting status is declared here and written once by the post-store
-	// pipeline (process.rs); otherwise the action rests at 'A' (default).
-	let status: Option<char> = if is_audience && context.subtype.as_deref() != Some("DEL") {
+	// Non-DEL shares addressed to us: auto-accept per `file.share_accept`, else require
+	// confirmation. The resting status is declared here and written once by the post-store
+	// pipeline (process.rs); `None` rests at 'A' (default).
+	if is_audience && context.subtype.as_deref() != Some("DEL") {
+		let field = |k: &str| context.content.as_ref().and_then(|c| c.get(k)).cloned();
+		let mut data = serde_json::json!({
+			"fileName": field("fileName"),
+			"fileTp": field("fileTp"),
+			"subType": context.subtype,
+		});
+
+		// Replays without state effects must not create files, so they never auto-accept.
+		// A malformed share (materialize error) falls back to manual confirmation.
+		if context.effects.state && auto_accept(&app, &context).await {
+			match materialize_share(&app, &context, None).await {
+				Ok(()) => {
+					tracing::info!("FSHR: Auto-accepted file share from {}", context.issuer);
+					data["autoAccepted"] = serde_json::Value::Bool(true);
+					let notify = context.notification("action.FSHR", data);
+					return Ok(HookResult { notify: Some(notify), ..Default::default() });
+				}
+				Err(err) => tracing::warn!(
+					"FSHR: auto-accept of {} failed, falling back to confirmation: {}",
+					context.action_id,
+					err
+				),
+			}
+		}
+
 		tracing::info!(
 			"FSHR: Received file share from {} - setting status to confirmation required",
 			context.issuer
 		);
-		Some('C')
-	} else {
-		None
-	};
+		let notify = context.notification("action.FSHR", data);
+		return Ok(HookResult { status: Some('C'), notify: Some(notify), ..Default::default() });
+	}
 
-	Ok(HookResult { status, ..Default::default() })
+	Ok(HookResult::default())
+}
+
+/// Whether `file.share_accept` auto-accepts this share: `all` always, `manual` (default) never
+/// (also the fallback when the setting cannot be read), `connections` when the issuer is a
+/// connection of the tenant that is not blocked, suspended or banned. On a community tenant
+/// `connections` additionally needs the issuer to hold moderator+ there: a plain member's share
+/// waits for a moderator.
+async fn auto_accept(app: &App, context: &HookContext) -> bool {
+	let mode = app
+		.settings
+		.get_string(context.tn_id, "file.share_accept")
+		.await
+		.unwrap_or_else(|_| "manual".into());
+	match mode.as_str() {
+		"all" => true,
+		"connections" => {
+			let community = context.tenant_type == "community";
+			app.meta_adapter.read_profile(context.tn_id, &context.issuer).await.is_ok_and(
+				|(_, p)| {
+					p.connected.is_connected()
+						&& !p
+							.status
+							.is_some_and(|s| crate::helpers::INACTIVE_MEMBER_STATUSES.contains(&s))
+						&& (!community
+							|| p.roles.as_deref().is_some_and(cloudillo_core::roles::is_moderator))
+				},
+			)
+		}
+		_ => false,
+	}
 }
 
 /// FSHR on_accept hook - Create file entry when user accepts the share
 ///
-/// Logic:
-/// - Parse content to get fileName and contentType
-/// - Create file entry with status 'M' (mutable/shared) and upstream_tag from issuer
+/// The optional `parentId` hook var (from the accept body) picks where the entry lands; see
+/// [`materialize_share`].
 pub async fn on_accept(app: App, context: HookContext) -> ClResult<HookResult> {
-	let tn_id = context.tn_id;
-
 	tracing::debug!(
 		"Native hook: FSHR on_accept for action {} from {}",
 		context.action_id,
 		context.issuer
 	);
+	// A DEL rests at 'A' like an auto-accepted share, so the accept route lets it through:
+	// it withdraws a share, there is nothing to place.
+	if context.subtype.as_deref() == Some("DEL") {
+		return Err(Error::ValidationError("FSHR: a revocation cannot be accepted".into()));
+	}
+	let parent_id = context.vars.get("parentId").and_then(|v| v.as_str()).map(str::to_owned);
+	materialize_share(&app, &context, parent_id).await?;
+	Ok(HookResult::default())
+}
 
-	// Parse content
-	let Some(content) = &context.content else {
-		tracing::warn!("FSHR on_accept: Missing content");
-		return Ok(HookResult::default());
+/// Where an accepted share lands: `None` → `SHARED_PARENT_ID`, `"__root__"` → the drive root
+/// (NULL), otherwise a live local folder of the tenant (validation error if it is not one).
+/// Returns `(parent_id, channel)` for the new entry.
+async fn resolve_share_parent(
+	app: &App,
+	context: &HookContext,
+	parent_id: Option<String>,
+) -> ClResult<(Option<String>, Option<Box<str>>)> {
+	let Some(parent_id) = parent_id else {
+		return Ok((Some(SHARED_PARENT_ID.to_string()), None));
 	};
-
-	let Some(content_type) = content.get("contentType").and_then(|v| v.as_str()) else {
-		tracing::warn!("FSHR on_accept: Missing contentType in content");
-		return Ok(HookResult::default());
+	if parent_id == ROOT_PARENT_ID {
+		return Ok((None, None));
+	}
+	let invalid = || Error::ValidationError("parentId is not a folder".into());
+	// The caller's own gate (read, Write, trash, room entry) ran in `post_action_accept`
+	// (`cloudillo_file::management::check_share_parent`). Here only the tenant-side shape is
+	// checked, resolving as the tenant: a live local folder, not a reference.
+	let ctx = file_access::FileAccessCtx {
+		user_id_tag: &context.tenant_tag,
+		tenant_id_tag: &context.tenant_tag,
+		user_roles: &[],
+		hatted: false,
+		scope: None,
+		names_holder: true,
 	};
-
-	let Some(file_name) = content.get("fileName").and_then(|v| v.as_str()) else {
-		tracing::warn!("FSHR on_accept: Missing fileName in content");
-		return Ok(HookResult::default());
+	let parent = match file_access::resolve_placement(
+		app,
+		context.tn_id,
+		&parent_id,
+		&ctx,
+		AccessLevel::Read,
+	)
+	.await
+	{
+		Ok(r) => r.file_view,
+		Err(Error::NotFound | Error::PermissionDenied) => return Err(invalid()),
+		Err(e) => return Err(e),
 	};
+	// A reference folder (another share) is browsed upstream, so it takes no local children.
+	if parent.file_tp.as_deref() != Some("FLDR")
+		|| parent.upstream_tag.is_some()
+		|| file_access::in_trash(app, context.tn_id, &parent).await?
+	{
+		return Err(invalid());
+	}
+	Ok((Some(parent.entry_id.to_string()), parent.channel))
+}
 
-	let Some(file_tp) = content.get("fileTp").and_then(|v| v.as_str()) else {
-		tracing::warn!("FSHR on_accept: Missing fileTp in content");
-		return Ok(HookResult::default());
-	};
+/// Create the recipient's reference entry for an FSHR share (status Active, `upstream_tag` =
+/// issuer) under `parent_id` as resolved by [`resolve_share_parent`], and seed its cached
+/// access level from the sub-type.
+pub async fn materialize_share(
+	app: &App,
+	context: &HookContext,
+	parent_id: Option<String>,
+) -> ClResult<()> {
+	let tn_id = context.tn_id;
+	let missing = |what: &str| Error::ValidationError(format!("FSHR: missing {}", what));
 
+	let content = context.content.as_ref().ok_or_else(|| missing("content"))?;
+	let content_type = content
+		.get("contentType")
+		.and_then(|v| v.as_str())
+		.ok_or_else(|| missing("contentType"))?;
+	let file_name = content
+		.get("fileName")
+		.and_then(|v| v.as_str())
+		.ok_or_else(|| missing("fileName"))?;
+	let file_tp = content
+		.get("fileTp")
+		.and_then(|v| v.as_str())
+		.ok_or_else(|| missing("fileTp"))?;
 	// Subject contains the file_id
-	let Some(file_id) = &context.subject else {
-		tracing::warn!("FSHR on_accept: Missing subject (file_id)");
-		return Ok(HookResult::default());
-	};
+	let file_id = context.subject.as_ref().ok_or_else(|| missing("subject"))?;
 
 	tracing::info!(
 		"FSHR: Accepting file share - creating file entry for {} from {} (type: {})",
@@ -391,12 +517,39 @@ pub async fn on_accept(app: App, context: HookContext) -> ClResult<HookResult> {
 	// Another origin's reference or a local non-BLOB already holds this id (e.g. a second
 	// pending FSHR for it from a different upstream): `on_receive` checked before either was
 	// accepted, so check again now.
-	cloudillo_file::management::check_reference_subject(&app, tn_id, file_id, &context.issuer)
+	cloudillo_file::management::check_reference_subject(app, tn_id, file_id, &context.issuer)
 		.await?;
+
+	// A reference from this upstream already exists (a repeat share, or accepting one that was
+	// auto-accepted): refresh it in place instead of adding a second entry.
+	let access_perm = perm_char_for_sub_typ(context.subtype.as_deref());
+	let existing = cloudillo_core::file_access::access_entries(app, tn_id, file_id)
+		.await?
+		.into_iter()
+		.find(|e| e.upstream_tag.as_deref() == Some(context.issuer.as_str()));
+	if let Some(entry) = existing {
+		if parent_id.is_some() {
+			let (parent_id, channel) = resolve_share_parent(app, context, parent_id).await?;
+			app.meta_adapter
+				.move_entry_subtree(
+					tn_id,
+					&entry.entry_id,
+					parent_id.as_deref(),
+					channel.as_deref(),
+				)
+				.await?;
+		}
+		seed_access_level(app, context, &entry.entry_id, access_perm).await;
+		return Ok(());
+	}
+
+	let (parent_id, channel) = resolve_share_parent(app, context, parent_id).await?;
 
 	// Create file entry with status 'A' (active) and visibility direct (most restricted - owner and tenant can see)
 	let create_opts = CreateFile {
 		file_id: Some(file_id.clone().into()),
+		parent_id: parent_id.map(Into::into),
+		channel,
 		upstream_tag: Some(context.issuer.clone().into()), // Shared files: upstream is the sharer
 		content_type: content_type.into(),
 		file_name: file_name.into(),
@@ -408,7 +561,7 @@ pub async fn on_accept(app: App, context: HookContext) -> ClResult<HookResult> {
 	let entry_id = match app.meta_adapter.create_file(tn_id, create_opts).await {
 		Ok(file_result) => {
 			tracing::info!("FSHR: Created shared file entry: {:?}", file_result);
-			cloudillo_core::search_index_file(&app, tn_id, &file_result.entry_id);
+			cloudillo_core::search_index_file(app, tn_id, &file_result.entry_id);
 			file_result.entry_id
 		}
 		Err(e) => {
@@ -417,18 +570,22 @@ pub async fn on_accept(app: App, context: HookContext) -> ClResult<HookResult> {
 		}
 	};
 
-	// Seed the recipient's cached access_level so the badge appears on first list without a refresh
-	// round-trip; matches what `refresh_file` writes on subsequent reconciliations.
-	let access_perm = perm_char_for_sub_typ(context.subtype.as_deref());
+	seed_access_level(app, context, &entry_id, access_perm).await;
+	Ok(())
+}
+
+/// Seed the recipient's cached access_level so the badge appears on first list without a refresh
+/// round-trip; matches what `refresh_file` writes on subsequent reconciliations.
+async fn seed_access_level(app: &App, context: &HookContext, entry_id: &str, perm: char) {
 	if let Err(e) = app
 		.meta_adapter
 		.update_file_user_data(
-			tn_id,
+			context.tn_id,
 			&context.tenant_tag,
-			&entry_id,
+			entry_id,
 			Patch::Undefined,
 			Patch::Undefined,
-			Patch::Value(access_perm),
+			Patch::Value(perm),
 		)
 		.await
 	{
@@ -437,8 +594,6 @@ pub async fn on_accept(app: App, context: HookContext) -> ClResult<HookResult> {
 			e
 		);
 	}
-
-	Ok(HookResult::default())
 }
 
 /// Only the pure decisions — everything else here needs a whole `App`. The resource-level half is

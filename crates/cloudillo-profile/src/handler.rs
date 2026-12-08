@@ -234,7 +234,7 @@ async fn active_badges(
 	}
 	let opts = meta_adapter::ListActionOptions {
 		typ: Some(vec!["BDG".into()]),
-		status: Some(vec!["N".into(), "A".into()]),
+		status: Some(vec!["A".into()]),
 		audience: Some(id_tag.into()),
 		include_tokens: Some(true),
 		// one active row per (community, slot), so 200 covers 100 communities;
@@ -396,7 +396,17 @@ fn lists_partner(p: &meta_adapter::Profile<Box<str>>) -> bool {
 /// The profile settings in `/api/me/full`. Public to every caller by design: the profile UI
 /// picks the connect / follow action from them. A wrongly typed stored value drops the field;
 /// a storage error fails the request.
-async fn public_profile_settings(app: &App, tn_id: TnId) -> ClResult<PublicProfileSettings> {
+/// The connection mode as published: a community's invite-only ('I') is public policy, so it
+/// stays 'I'; a person's 'I' (ignore) reads as manual, see [`ConnectionMode::public`].
+fn published_connection_mode(mode: ConnectionMode, typ: ProfileType) -> ConnectionMode {
+	if typ == ProfileType::Community { mode } else { mode.public() }
+}
+
+async fn public_profile_settings(
+	app: &App,
+	tn_id: TnId,
+	typ: ProfileType,
+) -> ClResult<PublicProfileSettings> {
 	/// A wrongly typed setting reads as unset; every other error stands.
 	fn lenient<T>(key: &str, r: ClResult<Option<T>>) -> ClResult<Option<T>> {
 		match r {
@@ -414,7 +424,7 @@ async fn public_profile_settings(app: &App, tn_id: TnId) -> ClResult<PublicProfi
 			app.settings.get_string_opt(tn_id, CONNECTION_MODE_SETTING).await,
 		)?
 		.and_then(|s| ConnectionMode::parse(&s))
-		.map(ConnectionMode::public),
+		.map(|m| published_connection_mode(m, typ)),
 		allow_followers: lenient(
 			ALLOW_FOLLOWERS_SETTING,
 			app.settings.get_bool_opt(tn_id, ALLOW_FOLLOWERS_SETTING).await,
@@ -473,7 +483,7 @@ pub async fn get_tenant_profile(
 		partners,
 		badges,
 		protocol_version: Some(PROTOCOL_VERSION),
-		settings: Some(public_profile_settings(&app, tn_id).await?),
+		settings: Some(public_profile_settings(&app, tn_id, tenant_meta.typ).await?),
 	};
 
 	let etag = compute_etag(&serde_json::to_vec(&profile)?);
@@ -524,6 +534,14 @@ mod tests {
 
 	fn owner() -> RequesterTier {
 		RequesterTier { is_owner: true, ..RequesterTier::anonymous() }
+	}
+
+	#[test]
+	fn invite_only_published_for_communities_only() {
+		use ConnectionMode::{Ignore, Manual};
+		assert_eq!(published_connection_mode(Ignore, ProfileType::Community), Ignore);
+		assert_eq!(published_connection_mode(Ignore, ProfileType::Person), Manual);
+		assert_eq!(published_connection_mode(Manual, ProfileType::Community), Manual);
 	}
 
 	#[test]

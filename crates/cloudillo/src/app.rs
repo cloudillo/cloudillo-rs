@@ -472,6 +472,11 @@ impl AppBuilder {
 		});
 		extensions.insert(schedule_email_fn);
 
+		// The notification service behind `cloudillo_core::notify::notify`
+		extensions.insert::<Arc<dyn cloudillo_core::notify::Notifier>>(Arc::new(
+			cloudillo_push::notify::PushNotifier,
+		));
+
 		// Register on_first_cert_issued so deferred welcome emails fire once ACME
 		// produces the tenant's first certificate.
 		let on_first_cert_issued_fn: cloudillo_core::OnFirstCertIssuedFn =
@@ -556,6 +561,7 @@ impl AppBuilder {
 		crate::email::init(&app)?;
 		cloudillo_search::init(&app)?;
 		cloudillo_core::maintenance::init(&app)?;
+		cloudillo_calendar::task::init(&app)?;
 		cloudillo_core::audit::init(&app)?;
 		cloudillo_core::backup::init(&app)?;
 		// Bans go to the audit trail. Weak ref: the limiter lives inside `app`.
@@ -607,6 +613,7 @@ impl AppBuilder {
 
 		// Nightly FTS merge + WAL checkpoint + conditional VACUUM of meta.db.
 		cloudillo_core::maintenance::schedule(&app).await?;
+		cloudillo_calendar::task::schedule(&app).await?;
 
 		// Nightly purge of audit events older than `audit.retention_days`.
 		cloudillo_core::audit::schedule(&app).await?;

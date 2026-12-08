@@ -10,6 +10,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod calendar_alarms;
 mod curated;
 mod fixture;
 mod inbound_flows;
@@ -515,6 +516,59 @@ async fn file_id_generated_reaches_only_the_uploader() {
 		bc.unregister_user(club, tag, "zqm-fid").await;
 	}
 	assert_eq!(got, [(1, CLUB)], "fileIdGenerated");
+}
+
+/// The alarm sweep fires a due VALARM once, as a `calendar.alarm` row with `ref = cal:<uid>`.
+#[tokio::test]
+async fn calendar_alarm_sweep_fires_once() {
+	use cloudillo::calendar::task::CalendarAlarmSweep;
+	use cloudillo::meta_adapter::{
+		CalendarObjectExtracted, CreateCalendarData, ListNotificationOptions,
+	};
+	use cloudillo::types::Timestamp;
+	use cloudillo_core::scheduler::Task;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let tn = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let cal = CreateCalendarData { name: "zqm-alarm".into(), ..Default::default() };
+	let cal_id = meta.create_calendar(tn, &cal).await.unwrap().cal_id;
+
+	// Starts in 4 minutes; its -PT5M alarm fell due a minute ago.
+	let start = Timestamp::now().add_seconds(240);
+	let ical_dt = |t: Timestamp| t.to_iso_string().replace(['-', ':'], "");
+	let uid = "zqm-alarm-1";
+	let ical = format!(
+		"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:Standup\r\nDTSTART:{}\r\n\
+		 BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\n\
+		 END:VCALENDAR\r\n",
+		ical_dt(start)
+	);
+	let extracted = CalendarObjectExtracted {
+		component: "VEVENT".into(),
+		summary: Some("Standup".into()),
+		dtstart: Some(start),
+		..Default::default()
+	};
+	meta.upsert_calendar_object(tn, cal_id, uid, &ical, "e1", &extracted)
+		.await
+		.unwrap();
+	meta.set_calendar_next_alarm(tn, cal_id, uid, None, Some(start.add_seconds(-300)))
+		.await
+		.unwrap();
+
+	let alarms = async || {
+		let opts = ListNotificationOptions {
+			kind_prefix: Some("calendar.alarm".into()),
+			ref_: Some(format!("cal:{uid}")),
+			..Default::default()
+		};
+		meta.list_notifications(tn, &opts).await.unwrap().len()
+	};
+	CalendarAlarmSweep.run(&fx.app).await.unwrap();
+	assert_eq!(alarms().await, 1, "the due alarm fired");
+	CalendarAlarmSweep.run(&fx.app).await.unwrap();
+	assert_eq!(alarms().await, 1, "a second sweep fires nothing new");
 }
 
 /// Connected community profile `id_tag` on `tn`.
@@ -2645,6 +2699,18 @@ async fn duplicating_a_tree_part_is_refused_and_writes_nothing() {
 
 /// A fresh remote with its key cached and a Connected profile on alice.
 async fn connected_remote(fx: &Fixture, name: &str) -> fixture::RemoteId {
+	connected_remote_on(fx, fx.tenants.alice.tn_id, name, None, None).await
+}
+
+/// A fresh remote with its key cached and a Connected profile on `tn`, holding `roles` and
+/// `status` there.
+async fn connected_remote_on(
+	fx: &Fixture,
+	tn: cloudillo::types::TnId,
+	name: &str,
+	roles: Option<&[&str]>,
+	status: Option<ProfileStatus>,
+) -> fixture::RemoteId {
 	let id = remote(name);
 	let meta = &fx.app.meta_adapter;
 	meta.add_profile_public_key(&id.id_tag, &id.key_id, &id.spki_b64, None)
@@ -2654,7 +2720,13 @@ async fn connected_remote(fx: &Fixture, name: &str) -> fixture::RemoteId {
 	f.follower = Patch::Value(true);
 	f.following = Patch::Value(true);
 	f.connected = Patch::Value(ProfileConnectionStatus::Connected);
-	meta.upsert_profile(fx.tenants.alice.tn_id, &id.id_tag, &f).await.unwrap();
+	if let Some(r) = roles {
+		f.roles = Patch::Value(Some(r.iter().map(|r| (*r).into()).collect()));
+	}
+	if let Some(st) = status {
+		f.status = Patch::Value(st);
+	}
+	meta.upsert_profile(tn, &id.id_tag, &f).await.unwrap();
 	id
 }
 
@@ -2682,6 +2754,16 @@ fn fshr_token(
 	sub_typ: &str,
 	subject: &str,
 ) -> cloudillo::auth_adapter::ActionToken {
+	fshr_token_to(issuer, sub_typ, subject, ALICE)
+}
+
+/// An `FSHR` action token from `issuer` to `aud` naming `subject`.
+fn fshr_token_to(
+	issuer: &fixture::RemoteId,
+	sub_typ: &str,
+	subject: &str,
+	aud: &str,
+) -> cloudillo::auth_adapter::ActionToken {
 	cloudillo::auth_adapter::ActionToken {
 		iss: issuer.id_tag.as_str().into(),
 		k: issuer.key_id.as_str().into(),
@@ -2689,7 +2771,7 @@ fn fshr_token(
 		c: Some(serde_json::json!({
 			"contentType": "text/plain", "fileName": "zqm-fshr-in", "fileTp": "BLOB"
 		})),
-		aud: Some(ALICE.into()),
+		aud: Some(aud.into()),
 		sub: Some(subject.into()),
 		iat: cloudillo::types::Timestamp::now(),
 		..Default::default()
@@ -2740,6 +2822,69 @@ async fn fshr_receive_mirrors_the_content_id() {
 	)
 	.await;
 	assert!(r.is_err(), "the forged FSHR grants Admin: {:?}", r.map(|a| a.access_level));
+}
+
+/// A rejected ('X') FSHR is final: accept is refused, nothing lands under `__shared__`, and a
+/// replay of the same token neither revives the row nor notifies again.
+#[tokio::test]
+async fn rejected_fshr_is_final() {
+	use cloudillo::meta_adapter::{ListActionOptions, ListNotificationOptions};
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let up = connected_remote(fx, "zqm-fshr-rej").await;
+	// Manual acceptance (the default, set explicitly), so the share rests at 'C'.
+	let mode = |m: &str| cloudillo::settings::SettingValue::String(m.into());
+	fx.app
+		.settings
+		.set(alice, "file.share_accept", mode("manual"), &["SADM"])
+		.await
+		.unwrap();
+	let shared = "f1~zqm-fshr-rejected";
+	let token = fixture::sign(&up, &fshr_token(&up, "WRITE", shared));
+	let action_id = cloudillo::hasher::hash("a", token.as_bytes());
+	let (st, _) = inbox_post(fx, ALICE, &token).await;
+	assert!(st.is_success(), "FSHR delivery: {st}");
+	let act = async |verb: &str| {
+		let uri = format!("/api/actions/{action_id}/{verb}");
+		let owner = fx.subject("owner@alice");
+		call(&fx.api, req(ALICE, Method::POST, &uri, bearer(owner), Body::empty())).await
+	};
+	let notifs = async || {
+		let mut n = 0;
+		for archived in [false, true] {
+			let opts = ListNotificationOptions {
+				kind_prefix: Some("action.FSHR".into()),
+				archived: Some(archived),
+				limit: Some(100),
+				..Default::default()
+			};
+			let rows = meta.list_notifications(alice, &opts).await.unwrap();
+			n += rows.iter().filter(|r| r.ref_.as_deref() == Some(&*action_id)).count();
+		}
+		n
+	};
+
+	let (st, body) = act("reject").await;
+	assert_eq!(st, StatusCode::NO_CONTENT, "reject: {body}");
+	let (st, body) = act("accept").await;
+	assert_eq!(st, StatusCode::NOT_FOUND, "accept after reject: {body}");
+	let row = meta.read_file(alice, shared).await.unwrap();
+	assert!(row.is_none(), "a rejected share landed: {row:?}");
+
+	let before = notifs().await;
+	let (st, _) = inbox_post(fx, ALICE, &token).await;
+	assert!(!st.is_server_error(), "replay: {st}");
+	let rejected = ListActionOptions {
+		action_id: Some(action_id.to_string()),
+		status: Some(vec!["X".into()]),
+		..Default::default()
+	};
+	let rows = meta.list_actions(alice, &rejected).await.unwrap();
+	assert_eq!(rows.len(), 1, "the replay moved the rejected row: {rows:?}");
+	assert_eq!(notifs().await, before, "the replay notified again");
+	fx.app.settings.delete(alice, "file.share_accept").await.unwrap();
 }
 
 /// An unlisted FSHR sub-type is refused (422) and never touches an accepted grant: before strict
@@ -4141,6 +4286,50 @@ async fn fshr_on_create_single_entry() {
 	assert!(matches!(r, Err(Error::Conflict(_))), "two unsettled entries: {r:?}");
 }
 
+/// FSHR `on_accept` with no `parentId` lands the reference under `__shared__`; `__root__` pins
+/// it to the drive root (NULL). Called directly, as above.
+#[tokio::test]
+async fn fshr_accept_lands_in_shared() {
+	use cloudillo_action::hooks::HookContext;
+	use cloudillo_action::native_hooks::fshr;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let issuer = fx.subject("stranger@alice.test").facts.id_tag.clone().expect("id_tag");
+	let accept = |file_id: &'static str, parent: Option<&'static str>| {
+		let vars = parent
+			.map(|p| [("parentId".to_owned(), serde_json::json!(p))].into_iter().collect())
+			.unwrap_or_default();
+		let ctx = HookContext::builder()
+			.action_id(format!("a1~zqm-{file_id}"))
+			.action_type("FSHR")
+			.subtype(Some("READ".into()))
+			.issuer(issuer.clone())
+			.audience(Some(ALICE.into()))
+			.subject(Some(file_id.into()))
+			.content(Some(serde_json::json!({
+				"contentType": "text/plain",
+				"fileName": "shared.txt",
+				"fileTp": "BLOB"
+			})))
+			.vars(vars)
+			.tenant(alice, ALICE, "person")
+			.build();
+		fshr::on_accept(fx.app.clone(), ctx)
+	};
+	let parent_of = async |file_id: &str| {
+		let row = fx.app.meta_adapter.read_file(alice, file_id).await.unwrap();
+		row.expect("reference row").parent_id
+	};
+
+	accept("f1~zqm-fshr-acc-shared", None).await.expect("accept");
+	let p = parent_of("f1~zqm-fshr-acc-shared").await;
+	assert_eq!(p.as_deref(), Some("__shared__"), "unplaced share parent");
+
+	accept("f1~zqm-fshr-acc-root", Some("__root__")).await.expect("accept to root");
+	assert_eq!(parent_of("f1~zqm-fshr-acc-root").await, None, "pinned share parent");
+}
+
 /// A random entry id may start with `b`; the file guard must not take it for a variant id
 /// (`b…~hash`). Seeds Direct entries until one starts with `b` (1 in 62 per draw).
 #[tokio::test]
@@ -5255,7 +5444,15 @@ async fn a_pending_fshr_accepts_only_while_its_origin_is_unclaimed() {
 	let pending = connected_remote(fx, "zqm-dual-pending").await;
 	let held = connected_remote(fx, "zqm-dual-held").await;
 	let shared = "f1~zqm-dual";
+	// A connection's share auto-accepts on receive; keep this one pending.
+	let manual = SettingValue::String("manual".into());
+	fx.app
+		.settings
+		.set(alice, "file.share_accept", manual, &["SADM"])
+		.await
+		.unwrap();
 	let (st, action_id) = inbox_sync(fx, &pending, &fshr_token(&pending, "WRITE", shared)).await;
+	fx.app.settings.delete(alice, "file.share_accept").await.unwrap();
 	assert!(st.is_success(), "FSHR delivery: {st}");
 	seed_blob(fx, alice, "dual", "zqm-dual", None, None, Some(&held.id_tag)).await;
 
@@ -5264,6 +5461,476 @@ async fn a_pending_fshr_accepts_only_while_its_origin_is_unclaimed() {
 	let entries = meta.list_content_entries(alice, shared).await.unwrap();
 	assert_eq!(entries.len(), 1, "a second origin's reference landed: {entries:?}");
 	assert_eq!(entries[0].upstream_tag.as_deref(), Some(held.id_tag.as_str()));
+}
+
+/// The stored status of alice's action `action_id`, whatever it is.
+async fn action_status(fx: &Fixture, action_id: &str) -> Option<String> {
+	action_status_on(fx, fx.tenants.alice.tn_id, action_id).await
+}
+
+/// Every stored status, for listing rows whatever their state.
+const ALL_STATUSES: [&str; 9] = ["A", "C", "D", "X", "P", "V", "F", "R", "S"];
+
+/// The stored status of `tn`'s action `action_id`, whatever it is.
+async fn action_status_on(
+	fx: &Fixture,
+	tn: cloudillo::types::TnId,
+	action_id: &str,
+) -> Option<String> {
+	use cloudillo::meta_adapter::ListActionOptions;
+	let opts = ListActionOptions {
+		action_id: Some(action_id.into()),
+		status: Some(ALL_STATUSES.map(Into::into).to_vec()),
+		..Default::default()
+	};
+	let rows = fx.app.meta_adapter.list_actions(tn, &opts).await.unwrap();
+	rows.into_iter().next().and_then(|r| r.status.map(|s| s.to_string()))
+}
+
+/// Deliver an FSHR from `up` naming `shared` to club: its action id.
+async fn fshr_to_club(fx: &Fixture, up: &fixture::RemoteId, shared: &str) -> String {
+	let token = fixture::sign(up, &fshr_token_to(up, "WRITE", shared, CLUB));
+	let (st, b) = inbox_post(fx, CLUB, &token).await;
+	assert!(st.is_success(), "FSHR to club: {st} {b}");
+	cloudillo::hasher::hash("a", token.as_bytes()).to_string()
+}
+
+/// Set club's `file.share_accept` (`None` restores the default).
+async fn club_share_accept(fx: &Fixture, mode: Option<&str>) {
+	share_accept(fx, fx.tenants.club.tn_id, mode).await;
+}
+
+/// Set `tn`'s `file.share_accept` (`None` restores the default, `manual`).
+async fn share_accept(fx: &Fixture, tn: cloudillo::types::TnId, mode: Option<&str>) {
+	match mode {
+		Some(m) => {
+			let v = SettingValue::String(m.into());
+			fx.app.settings.set(tn, "file.share_accept", v, &["SADM"]).await.unwrap();
+		}
+		None => {
+			fx.app.settings.delete(tn, "file.share_accept").await.unwrap();
+		}
+	}
+}
+
+/// `(label, caller, accept body, allowed statuses, channel of the landed entry on success)`.
+type ParentRow<'a> = (&'a str, &'a str, String, &'a [u16], Option<&'a str>);
+
+/// The FSHR accept `parentId` is the caller's own create: checked as the caller (read, trash,
+/// Write, room entry), not as the tenant. A refused accept leaves the action at `C` and lands
+/// nothing; on the move path (an auto-accepted share at `A`) it leaves the reference in place.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn fshr_accept_parent_is_checked_as_caller() {
+	use cloudillo::meta_adapter::{CreateFile, FileStatus, SHARED_PARENT_ID, TRASH_PARENT_ID};
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let up = connected_remote_on(fx, club, "zqm-fp-up", None, None).await;
+	let send = async |who: &str, m: Method, uri: &str, body: String| {
+		let b = if body.is_empty() { Body::empty() } else { Body::from(body) };
+		call(&fx.api, req(CLUB, m, uri, bearer(fx.subject(who)), b)).await
+	};
+	let folder = async |name: &str, channel: Option<&str>, parent: Option<&str>| {
+		let mut v = serde_json::json!({ "fileType": "FLDR", "fileName": name });
+		if let Some(c) = channel {
+			v["channel"] = c.into();
+		}
+		if let Some(p) = parent {
+			v["parentId"] = p.into();
+		}
+		let (st, b) = send("owner@club", Method::POST, "/api/files", v.to_string()).await;
+		assert!(st.is_success(), "folder {name}: {st} {b}");
+		find_str(&b, "id").expect("folder id")
+	};
+	let closed = "@club.test~closed-w";
+	let trashed = folder("zqm-fp-trashed", None, None).await;
+	let under_trashed = folder("zqm-fp-under-trashed", None, Some(&trashed)).await;
+	let (st, b) =
+		send("owner@club", Method::DELETE, &format!("/api/files/{trashed}"), String::new()).await;
+	assert!(st.is_success(), "trash folder: {st} {b}");
+	let reference = meta
+		.create_file(
+			club,
+			CreateFile {
+				file_id: Some("f1~zqm-fp-ref-dir".into()),
+				upstream_tag: Some(up.id_tag.as_str().into()),
+				content_type: "cloudillo/folder".into(),
+				file_name: "zqm-fp-ref-dir".into(),
+				file_tp: Some("FLDR".into()),
+				status: Some(FileStatus::Active),
+				..Default::default()
+			},
+		)
+		.await
+		.unwrap()
+		.entry_id
+		.to_string();
+	let blob = seed_blob(fx, club, "fp-blob", "zqm-fp-blob", None, None, None)
+		.await
+		.to_string();
+	let v = serde_json::json!({ "fileType": "FLDR", "fileName": "zqm-fp-alice-dir" });
+	let r = req(
+		ALICE,
+		Method::POST,
+		"/api/files",
+		bearer(fx.subject("owner@alice")),
+		v.to_string().into(),
+	);
+	let (st, b) = call(&fx.api, r).await;
+	assert!(st.is_success(), "alice folder: {st} {b}");
+	let alice_dir = find_str(&b, "id").expect("alice folder id");
+	let closed_dir = folder("zqm-fp-closed", Some(closed), None).await;
+	let mods_dir = folder("zqm-fp-mods", Some("@club.test~mods"), None).await;
+	let oc_dir = folder("zqm-fp-oc", Some("@club.test~open-contrib"), None).await;
+
+	club_share_accept(fx, Some("manual")).await;
+	let body = |p: &str| serde_json::json!({ "parentId": p }).to_string();
+	// (label, caller, accept body, allowed statuses, channel of the landed entry on success).
+	// A caller who cannot see a folder gets 404 where one who can gets 403.
+	let rows: Vec<ParentRow> = vec![
+		("trashed", "owner@club", body(&trashed), &[403], None),
+		("under trashed", "owner@club", body(&under_trashed), &[403, 404], None),
+		("reference folder", "owner@club", body(&reference), &[400], None),
+		("non-folder", "owner@club", body(&blob), &[400], None),
+		("unknown", "owner@club", body("f1~zqm-fp-nope"), &[404], None),
+		("alice's folder", "owner@club", body(&alice_dir), &[404], None),
+		("__shared__", "owner@club", body(SHARED_PARENT_ID), &[400], None),
+		("__trash__", "owner@club", body(TRASH_PARENT_ID), &[400], None),
+		("moderator, closed room", "m-moderator@club.test", body(&closed_dir), &[403, 404], None),
+		("leader, closed room", "m-leader@club.test", body(&closed_dir), &[403, 404], None),
+		("contributor", "m-contributor@club.test", body(&closed_dir), &[403], None),
+		("share link", "sharelink-w@club", body(&closed_dir), &[401, 403, 404], None),
+		("idp key", "idp-mgmt@club", body(&closed_dir), &[401, 403, 404], None),
+		("malformed body", "owner@club", "{".into(), &[400], None),
+		("owner, closed room", "owner@club", body(&closed_dir), &[204], Some(closed)),
+		(
+			"moderator, mods",
+			"m-moderator@club.test",
+			body(&mods_dir),
+			&[204],
+			Some("@club.test~mods"),
+		),
+		(
+			"moderator, open room",
+			"m-moderator@club.test",
+			body(&oc_dir),
+			&[204],
+			Some("@club.test~open-contrib"),
+		),
+		("moderator, root", "m-moderator@club.test", body("__root__"), &[204], None),
+	];
+	for (i, (label, who, b, allowed, channel)) in rows.into_iter().enumerate() {
+		let shared = format!("f1~zqm-fp-{i}");
+		let action_id = fshr_to_club(fx, &up, &shared).await;
+		assert_eq!(action_status_on(fx, club, &action_id).await.as_deref(), Some("C"), "{label}");
+		let uri = format!("/api/actions/{action_id}/accept");
+		let (st, resp) = send(who, Method::POST, &uri, b).await;
+		assert!(allowed.contains(&st.as_u16()), "{label}: {st} {resp}");
+		let entries = meta.list_content_entries(club, &shared).await.unwrap();
+		if st.is_success() {
+			assert_eq!(
+				action_status_on(fx, club, &action_id).await.as_deref(),
+				Some("A"),
+				"{label}"
+			);
+			assert_eq!(entries.len(), 1, "{label}: {entries:?}");
+			assert_eq!(entries[0].channel.as_deref(), channel, "{label}: channel");
+		} else {
+			assert_eq!(
+				action_status_on(fx, club, &action_id).await.as_deref(),
+				Some("C"),
+				"{label}"
+			);
+			assert!(entries.is_empty(), "{label} landed an entry: {entries:?}");
+		}
+	}
+
+	// The move path: an auto-accepted share's reference rests in `__shared__`; a moderator who
+	// cannot enter the closed room does not move it there.
+	club_share_accept(fx, Some("all")).await;
+	let shared = "f1~zqm-fp-move";
+	let action_id = fshr_to_club(fx, &up, shared).await;
+	club_share_accept(fx, Some("manual")).await;
+	assert_eq!(action_status_on(fx, club, &action_id).await.as_deref(), Some("A"), "auto");
+	let uri = format!("/api/actions/{action_id}/accept");
+	let (st, resp) = send("m-moderator@club.test", Method::POST, &uri, body(&closed_dir)).await;
+	assert!(matches!(st.as_u16(), 403 | 404), "moderator moves into a closed room: {st} {resp}");
+	let entries = meta.list_content_entries(club, shared).await.unwrap();
+	assert_eq!(entries.len(), 1, "{entries:?}");
+	assert_eq!(entries[0].parent_id.as_deref(), Some(SHARED_PARENT_ID), "reference moved");
+	assert_eq!(entries[0].channel, None, "reference re-stamped");
+	club_share_accept(fx, None).await;
+}
+
+/// `file.share_accept = connections` on a community auto-accepts only a connected member holding
+/// moderator+; `all` accepts anyone. On a person tenant a blocked connection never auto-accepts.
+#[tokio::test]
+async fn fshr_share_accept_connections_rule() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let (alice, club) = (fx.tenants.alice.tn_id, fx.tenants.club.tn_id);
+	let meta = &fx.app.meta_adapter;
+	club_share_accept(fx, Some("connections")).await;
+
+	let contrib =
+		connected_remote_on(fx, club, "zqm-sa-contrib", Some(&["contributor"]), None).await;
+	let shared = "f1~zqm-sa-contrib";
+	let id = fshr_to_club(fx, &contrib, shared).await;
+	assert_eq!(action_status_on(fx, club, &id).await.as_deref(), Some("C"), "contributor");
+	assert!(meta.list_content_entries(club, shared).await.unwrap().is_empty(), "contributor");
+
+	let moder = connected_remote_on(fx, club, "zqm-sa-mod", Some(&["moderator"]), None).await;
+	let shared = "f1~zqm-sa-mod";
+	let id = fshr_to_club(fx, &moder, shared).await;
+	assert_eq!(action_status_on(fx, club, &id).await.as_deref(), Some("A"), "moderator");
+	let entries = meta.list_content_entries(club, shared).await.unwrap();
+	assert_eq!(entries.len(), 1, "moderator: {entries:?}");
+	assert_eq!(
+		entries[0].parent_id.as_deref(),
+		Some(cloudillo::meta_adapter::SHARED_PARENT_ID),
+		"moderator's share not in __shared__"
+	);
+
+	club_share_accept(fx, Some("all")).await;
+	let any = connected_remote_on(fx, club, "zqm-sa-all", Some(&["contributor"]), None).await;
+	let id = fshr_to_club(fx, &any, "f1~zqm-sa-all").await;
+	club_share_accept(fx, None).await;
+	assert_eq!(action_status_on(fx, club, &id).await.as_deref(), Some("A"), "all");
+
+	// The default (`manual`) holds even a moderator's share.
+	let moder2 = connected_remote_on(fx, club, "zqm-sa-mod2", Some(&["moderator"]), None).await;
+	let id = fshr_to_club(fx, &moder2, "f1~zqm-sa-mod2").await;
+	assert_eq!(action_status_on(fx, club, &id).await.as_deref(), Some("C"), "default manual");
+
+	// A blocked connection's share may be refused at the inbox already; either way it must not
+	// rest at `A` or land a file.
+	let blocked =
+		connected_remote_on(fx, alice, "zqm-sa-blocked", None, Some(ProfileStatus::Blocked)).await;
+	let shared = "f1~zqm-sa-blocked";
+	let (st, id) = inbox_sync(fx, &blocked, &fshr_token(&blocked, "WRITE", shared)).await;
+	if st.is_success() {
+		assert_eq!(action_status(fx, &id).await.as_deref(), Some("C"), "blocked: {st}");
+	}
+	assert!(meta.read_file(alice, shared).await.unwrap().is_none(), "a blocked share landed");
+}
+
+/// Re-accepting an already active action of a type without an on_accept hook is a 400 and
+/// creates no second APRV; the first accept creates exactly one.
+#[tokio::test]
+async fn reaccepting_an_active_action_is_refused() {
+	use cloudillo::meta_adapter::ListActionOptions;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let up = connected_remote_on(fx, club, "zqm-reacc", Some(&["contributor"]), None).await;
+	let id = "a1~zqm-reaccept-post";
+	let mut a = row(id, "POST", &up.id_tag);
+	a.audience_tag = Some(CLUB);
+	meta.create_action(club, &a, None).await.unwrap();
+	let c = cloudillo::meta_adapter::UpdateActionDataOptions {
+		status: Patch::Value('C'),
+		..Default::default()
+	};
+	meta.update_action_data(club, id, &c).await.unwrap();
+
+	let owner = fx.subject("owner@club");
+	let uri = format!("/api/actions/{id}/accept");
+	let (st, b) = call(&fx.api, req(CLUB, Method::POST, &uri, bearer(owner), Body::empty())).await;
+	assert_eq!(st, StatusCode::NO_CONTENT, "first accept: {b}");
+	let (st, b) = call(&fx.api, req(CLUB, Method::POST, &uri, bearer(owner), Body::empty())).await;
+	assert_eq!(st, StatusCode::BAD_REQUEST, "re-accept: {b}");
+
+	let opts = ListActionOptions {
+		typ: Some(vec!["APRV".into()]),
+		subject: Some(vec![id.into()]),
+		status: Some(ALL_STATUSES.map(Into::into).to_vec()),
+		..Default::default()
+	};
+	let aprvs = meta.list_actions(club, &opts).await.unwrap();
+	assert_eq!(aprvs.len(), 1, "APRVs for the accepted post: {aprvs:?}");
+}
+
+/// An accepted CONN, and a CONN:DEL (which rests at `A`), are not re-acceptable: the re-accept
+/// is a 400 and its on_accept hook does not run again (no new action issued by alice). Only an
+/// auto-accepted FSHR grant may be accepted at `A`.
+#[tokio::test]
+async fn reaccepting_an_active_conn_is_refused() {
+	use cloudillo::meta_adapter::ListActionOptions;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let owner = fx.subject("owner@alice");
+	let issued_by_alice = async || {
+		let opts = ListActionOptions {
+			issuer: Some(ALICE.into()),
+			status: Some(ALL_STATUSES.map(Into::into).to_vec()),
+			limit: Some(10_000),
+			..Default::default()
+		};
+		meta.list_actions(alice, &opts).await.unwrap().len()
+	};
+	let accept = async |id: &str| {
+		let uri = format!("/api/actions/{id}/accept");
+		call(&fx.api, req(ALICE, Method::POST, &uri, bearer(owner), Body::empty())).await
+	};
+
+	let peer = accept_conn(fx, "zqm-reacc-conn", ALICE, ProfileType::Person).await;
+	let key = format!("CONN:{peer}:{ALICE}");
+	let conn = meta.get_action_by_key(alice, &key).await.unwrap().expect("CONN stored");
+	let before = issued_by_alice().await;
+	let (st, b) = accept(&conn.action_id).await;
+	assert_eq!(st, StatusCode::BAD_REQUEST, "CONN re-accept: {b}");
+	assert_eq!(issued_by_alice().await, before, "the CONN re-accept issued actions");
+
+	let peer = connected_remote(fx, "zqm-reacc-conn-del").await;
+	let t = cloudillo::auth_adapter::ActionToken {
+		iss: peer.id_tag.as_str().into(),
+		k: peer.key_id.as_str().into(),
+		t: "CONN:DEL".into(),
+		aud: Some(ALICE.into()),
+		iat: cloudillo::types::Timestamp::now(),
+		..Default::default()
+	};
+	let (st, id) = inbox_sync(fx, &peer, &t).await;
+	assert!(st.is_success(), "CONN:DEL delivery: {st}");
+	assert_eq!(action_status(fx, &id).await.as_deref(), Some("A"), "CONN:DEL rests at A");
+	let before = issued_by_alice().await;
+	let (st, b) = accept(&id).await;
+	assert_eq!(st, StatusCode::BAD_REQUEST, "CONN:DEL accept: {b}");
+	assert_eq!(issued_by_alice().await, before, "the CONN:DEL accept issued actions");
+}
+
+/// Under `file.share_accept = connections`, a share from a known non-connection
+/// waits for confirmation and lands no file.
+#[tokio::test]
+async fn fshr_from_non_connection_stays_pending() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let id = remote("zqm-fshr-stranger");
+	meta.add_profile_public_key(&id.id_tag, &id.key_id, &id.spki_b64, None)
+		.await
+		.unwrap();
+	let mut f = prof(ProfileType::Person);
+	f.following = Patch::Value(true);
+	meta.upsert_profile(alice, &id.id_tag, &f).await.unwrap();
+
+	let shared = "f1~zqm-fshr-stranger";
+	share_accept(fx, alice, Some("connections")).await;
+	let (st, action_id) = inbox_sync(fx, &id, &fshr_token(&id, "WRITE", shared)).await;
+	share_accept(fx, alice, None).await;
+	assert!(st.is_success(), "FSHR delivery: {st}");
+	assert_eq!(action_status(fx, &action_id).await.as_deref(), Some("C"));
+	assert!(meta.read_file(alice, shared).await.unwrap().is_none(), "a stranger's share landed");
+}
+
+/// A connection's share auto-accepts once: a repeat share of the same content (an upgraded
+/// grant) refreshes the reference instead of adding a second one; so does re-delivering the
+/// identical token. The fixture cannot drive a replay (`effects.state = false`) directly, so
+/// the re-delivery stands in for it.
+#[tokio::test]
+async fn fshr_from_connection_auto_accepts_once() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let up = connected_remote(fx, "zqm-fshr-auto").await;
+	let shared = "f1~zqm-fshr-auto";
+	share_accept(fx, alice, Some("connections")).await;
+
+	let (st, first) = inbox_sync(fx, &up, &fshr_token(&up, "COMMENT", shared)).await;
+	assert!(st.is_success(), "FSHR delivery: {st}");
+	assert_eq!(action_status(fx, &first).await.as_deref(), Some("A"));
+	assert!(meta.read_file(alice, shared).await.unwrap().is_some(), "no auto-accepted row");
+
+	let write = fixture::sign(&up, &fshr_token(&up, "WRITE", shared));
+	let (st, _) = inbox_post(fx, ALICE, &write).await;
+	assert!(st.is_success(), "repeat FSHR delivery: {st}");
+	let entries = meta.list_content_entries(alice, shared).await.unwrap();
+	assert_eq!(entries.len(), 1, "a repeat share duplicated the reference: {entries:?}");
+
+	let _ = inbox_post(fx, ALICE, &write).await;
+	share_accept(fx, alice, None).await;
+	let entries = meta.list_content_entries(alice, shared).await.unwrap();
+	assert_eq!(entries.len(), 1, "a re-delivered share duplicated the reference: {entries:?}");
+}
+
+/// Accepting an auto-accepted share places the existing reference; it adds no second one.
+#[tokio::test]
+async fn accepting_auto_accepted_fshr_moves_not_duplicates() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let up = connected_remote(fx, "zqm-fshr-place").await;
+	let shared = "f1~zqm-fshr-place";
+	share_accept(fx, alice, Some("connections")).await;
+	let (st, action_id) = inbox_sync(fx, &up, &fshr_token(&up, "WRITE", shared)).await;
+	share_accept(fx, alice, None).await;
+	assert!(st.is_success(), "FSHR delivery: {st}");
+	assert_eq!(action_status(fx, &action_id).await.as_deref(), Some("A"));
+
+	let owner = fx.subject("owner@alice");
+	let v = serde_json::json!({ "fileType": "FLDR", "fileName": "zqm-fshr-place-dir" });
+	let r = req(ALICE, Method::POST, "/api/files", bearer(owner), Body::from(v.to_string()));
+	let (st, body) = call(&fx.api, r).await;
+	assert!(st.is_success(), "folder: {st} {body}");
+	let dir = find_str(&body, "id").expect("folder id");
+
+	let uri = format!("/api/actions/{action_id}/accept");
+	let v = serde_json::json!({ "parentId": dir });
+	let r = req(ALICE, Method::POST, &uri, bearer(owner), Body::from(v.to_string()));
+	let (st, body) = call(&fx.api, r).await;
+	assert!(st.is_success(), "accept: {st} {body}");
+	let entries = meta.list_content_entries(alice, shared).await.unwrap();
+	assert_eq!(entries.len(), 1, "accept duplicated the reference: {entries:?}");
+	assert_eq!(entries[0].parent_id.as_deref(), Some(dir.as_str()), "not placed in the folder");
+}
+
+/// A connection's `FSHR:DEL` for content never shared is no share: nothing lands, on receive
+/// nor on an accept of the DEL row.
+#[tokio::test]
+async fn fshr_del_never_auto_accepts() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let up = connected_remote(fx, "zqm-fshr-del").await;
+	let shared = "f1~zqm-fshr-del";
+	share_accept(fx, alice, Some("connections")).await;
+	let (_, action_id) = inbox_sync(fx, &up, &fshr_token(&up, "DEL", shared)).await;
+	share_accept(fx, alice, None).await;
+	assert!(meta.read_file(alice, shared).await.unwrap().is_none(), "a DEL landed a file");
+
+	let owner = fx.subject("owner@alice");
+	let uri = format!("/api/actions/{action_id}/accept");
+	let _ = call(&fx.api, req(ALICE, Method::POST, &uri, bearer(owner), Body::empty())).await;
+	assert!(
+		meta.read_file(alice, shared).await.unwrap().is_none(),
+		"accepting a DEL landed a file"
+	);
+}
+
+/// A forger signing an FSHR that claims a connection as its issuer is refused: the connection's
+/// auto-accept never applies, and no file lands.
+#[tokio::test]
+async fn forged_fshr_claiming_a_connection_is_refused() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let friend = connected_remote(fx, "zqm-fshr-friend").await;
+	let forger = remote("zqm-fshr-impostor");
+	let shared = "f1~zqm-fshr-forged";
+	let token = fixture::sign(&forger, &fshr_token(&friend, "WRITE", shared));
+	let (st, _) = inbox_post(fx, ALICE, &token).await;
+	assert!(!st.is_success(), "a forged FSHR was accepted: {st}");
+	assert!(meta.read_file(alice, shared).await.unwrap().is_none(), "a forged share landed");
 }
 
 /// Run the `ActionCreatorTask` a local `POST /api/actions` queued for `@{a_id}` (the fixture
@@ -5423,6 +6090,67 @@ async fn outbound_flag_gates() {
 			assert_eq!(st, StatusCode::BAD_REQUEST, "{id} {body}: {b}");
 		}
 	}
+}
+
+/// On the invitee's node, an INVT:DEL clears the invitation's notification only when issued by
+/// the invitation's issuer or by the community itself: a third party's signed DEL leaves it.
+#[tokio::test]
+async fn forged_invt_del_keeps_the_invitation_notification() {
+	use cloudillo::meta_adapter::{ListNotificationOptions, NewNotification};
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let community = connected_remote(fx, "zqm-invt-del-comm").await;
+	let forger = connected_remote(fx, "zqm-invt-del-forger").await;
+	let subject = format!("@{}", community.id_tag);
+	let id = "a1~zqm-invt-del-notif";
+	let mut i = row(id, "INVT", &community.id_tag);
+	i.subject = Some(&subject);
+	i.audience_tag = Some(ALICE);
+	meta.create_action(alice, &i, Some(&format!("INVT:{subject}:{ALICE}")))
+		.await
+		.unwrap();
+	let c = cloudillo::meta_adapter::UpdateActionDataOptions {
+		status: Patch::Value('C'),
+		..Default::default()
+	};
+	meta.update_action_data(alice, id, &c).await.unwrap();
+	let n = NewNotification {
+		kind: "action.INVT".into(),
+		ref_: Some(id.into()),
+		actor: Some(community.id_tag.as_str().into()),
+		for_role: None,
+		data: serde_json::json!({ "subject": subject }),
+		group_key: None,
+	};
+	meta.upsert_notification(alice, &n).await.unwrap();
+	let revoked = async || {
+		let opts = ListNotificationOptions {
+			kind_prefix: Some("action.INVT".into()),
+			archived: Some(true),
+			limit: Some(1000),
+			..Default::default()
+		};
+		let rows = meta.list_notifications(alice, &opts).await.unwrap();
+		rows.iter().any(|n| n.ref_.as_deref() == Some(id) && n.data["revoked"] == true)
+	};
+	let del = |by: &fixture::RemoteId| cloudillo::auth_adapter::ActionToken {
+		iss: by.id_tag.as_str().into(),
+		k: by.key_id.as_str().into(),
+		t: "INVT:DEL".into(),
+		sub: Some(subject.as_str().into()),
+		aud: Some(ALICE.into()),
+		iat: cloudillo::types::Timestamp::now(),
+		..Default::default()
+	};
+
+	// Accepted or refused at the inbox, the forged DEL must not reach the notification.
+	inbox_sync(fx, &forger, &del(&forger)).await;
+	assert!(!revoked().await, "a third party's INVT:DEL revoked the notification");
+	let (st, _) = inbox_sync(fx, &community, &del(&community)).await;
+	assert!(st.is_success(), "the community's INVT:DEL: {st}");
+	assert!(revoked().await, "the community's INVT:DEL left the notification");
 }
 
 /// A community invitation is revoked by a moderator or by its original inviter, even one

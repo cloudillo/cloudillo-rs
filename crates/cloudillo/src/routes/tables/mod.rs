@@ -111,6 +111,7 @@ fn all_api_tables() -> axum::Router<crate::prelude::App> {
 		.merge(idp::api_keys())
 		.merge(idp::public_discovery())
 		.merge(misc::push_subscriptions())
+		.merge(misc::notification_inbox())
 		.merge(misc::settings())
 		.merge(misc::refs())
 		.merge(misc::ref_resend_activation())

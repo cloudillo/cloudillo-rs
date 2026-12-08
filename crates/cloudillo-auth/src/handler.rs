@@ -157,6 +157,14 @@ pub enum LoginRes {
 	Mfa(totp::MfaChallenge),
 }
 
+/// `security.*` notification to the tenant (and a community's leaders); logins group under
+/// `security.login`. Best effort: `notify` logs its own errors.
+pub(crate) async fn notify_security(app: &App, tn_id: TnId, kind: &str, data: serde_json::Value) {
+	let group_key = (kind == "security.login").then(|| kind.into());
+	let n = cloudillo_core::notify::NewNotification::system(kind, data, group_key);
+	cloudillo_core::notify::notify(app, tn_id, n).await;
+}
+
 pub async fn post_login(
 	State(app): State<App>,
 	ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -183,6 +191,7 @@ pub async fn post_login(
 			Some(json!({ "method": "password" })),
 		)
 		.await;
+		notify_security(&app, tn_id, "security.login", json!({ "method": "password" })).await;
 		if login.remember == Some(true) {
 			let name = login.device_name.as_deref();
 			login_data.api_key =
@@ -274,6 +283,7 @@ pub async fn post_login_mfa(
 		Some(json!({ "method": "mfa" })),
 	)
 	.await;
+	notify_security(&app, tn_id, "security.login", json!({ "method": "mfa" })).await;
 	if req.remember == Some(true) {
 		let name = req.device_name.as_deref();
 		login_data.api_key =

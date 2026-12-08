@@ -38,86 +38,6 @@ pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 			.build()?,
 	)?;
 
-	// Direct messages (MSG)
-	registry.register(
-		SettingDefinition::builder("notify.push.message")
-			.description("Notify on direct messages")
-			.default(SettingValue::Bool(true))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	// Connection requests (CONN)
-	registry.register(
-		SettingDefinition::builder("notify.push.connection")
-			.description("Notify on connection requests")
-			.default(SettingValue::Bool(true))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	// File shares (FSHR)
-	registry.register(
-		SettingDefinition::builder("notify.push.file_share")
-			.description("Notify when files are shared with you")
-			.default(SettingValue::Bool(true))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	// Follows (FLLW)
-	registry.register(
-		SettingDefinition::builder("notify.push.follow")
-			.description("Notify when someone follows you")
-			.default(SettingValue::Bool(false))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	// Comments on your posts (CMNT)
-	registry.register(
-		SettingDefinition::builder("notify.push.comment")
-			.description("Notify on comments to your posts")
-			.default(SettingValue::Bool(true))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	// Reactions to your posts (REACT)
-	registry.register(
-		SettingDefinition::builder("notify.push.reaction")
-			.description("Notify on reactions to your posts")
-			.default(SettingValue::Bool(false))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	// Mentions in posts (@username)
-	registry.register(
-		SettingDefinition::builder("notify.push.mention")
-			.description("Notify when you are mentioned in a post")
-			.default(SettingValue::Bool(true))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	// Posts from followed users (POST) - disabled by default as it can be spammy
-	registry.register(
-		SettingDefinition::builder("notify.push.post")
-			.description("Notify on new posts from people you follow")
-			.default(SettingValue::Bool(false))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
 	// Master switch for email notifications (opt-in)
 	registry.register(
 		SettingDefinition::builder("notify.email")
@@ -128,86 +48,73 @@ pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 			.build()?,
 	)?;
 
-	// Per-type email toggles (boolean on/off). When the user is offline, the
-	// grouped offline-throttle decides whether an enabled type actually emails —
-	// see `email_throttle_group` / `deliver_notification_email`.
-	registry.register(
-		SettingDefinition::builder("notify.email.message")
-			.description("Email on direct messages")
-			.default(SettingValue::Bool(true))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	registry.register(
-		SettingDefinition::builder("notify.email.connection")
-			.description("Email on connection requests")
-			.default(SettingValue::Bool(true))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	registry.register(
-		SettingDefinition::builder("notify.email.file_share")
-			.description("Email when files are shared with you")
-			.default(SettingValue::Bool(true))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	registry.register(
-		SettingDefinition::builder("notify.email.follow")
-			.description("Email when someone follows you")
-			.default(SettingValue::Bool(false))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	registry.register(
-		SettingDefinition::builder("notify.email.comment")
-			.description("Email on comments to your posts")
-			.default(SettingValue::Bool(true))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	registry.register(
-		SettingDefinition::builder("notify.email.reaction")
-			.description("Email on reactions to your posts")
-			.default(SettingValue::Bool(false))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	registry.register(
-		SettingDefinition::builder("notify.email.mention")
-			.description("Email when you are mentioned in a post")
-			// NOTE: `mention` is not yet wired into the offline-email path —
-			// `deliver_notification_email` only handles the types in `notify_type` /
-			// `is_email_notifiable` (crates/cloudillo-action/src/forward.rs), so this
-			// toggle is currently inert.
-			.default(SettingValue::Bool(true))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
-
-	registry.register(
-		SettingDefinition::builder("notify.email.post")
-			.description("Email on new posts from people you follow")
-			.default(SettingValue::Bool(false))
-			.scope(SettingScope::Tenant)
-			.permission(PermissionLevel::User)
-			.build()?,
-	)?;
+	// Category toggles of the notification inbox (`notify::category_of`).
+	for (category, label, push_default) in [
+		// Direct messages (MSG). By email, when the user is offline, the grouped offline
+		// throttle decides whether an enabled message actually emails (`notify::notify_message`).
+		("messages", "direct messages", true),
+		("connections", "connection requests", true),
+		("files", "shared files", true),
+		("invites", "invitations and join requests", true),
+		("mentions", "mentions", true),
+		("social", "comments, reactions, follows and badges", false),
+		("calendar", "calendar reminders", true),
+		("system", "system and background task events", false),
+	] {
+		registry.register(
+			SettingDefinition::builder(format!("notify.push.{category}"))
+				.description(format!("Push notifications for {label}"))
+				.default(SettingValue::Bool(push_default))
+				.scope(SettingScope::Tenant)
+				.permission(PermissionLevel::User)
+				.build()?,
+		)?;
+		registry.register(
+			SettingDefinition::builder(format!("notify.email.{category}"))
+				.description(format!("Email notifications for {label}"))
+				.default(SettingValue::Bool(push_default))
+				.scope(SettingScope::Tenant)
+				.permission(PermissionLevel::User)
+				.build()?,
+		)?;
+	}
 
 	Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+	use super::*;
+	use crate::notify::category_of;
+	use cloudillo_core::settings::DefinitionMatch;
+
+	#[test]
+	fn every_category_has_push_and_email_keys() {
+		let mut reg = SettingsRegistry::new();
+		register_settings(&mut reg).unwrap();
+		let reg = reg.freeze();
+		let exact = |key: &str| matches!(reg.get_match(key), Some(DefinitionMatch::Exact(_)));
+		// One kind per `category_of` arm, except `security`.
+		for kind in [
+			"action.CONN",
+			"action.FSHR",
+			"action.INVT",
+			"msg.mention",
+			"msg",
+			"action.REACT",
+			"calendar.alarm",
+			"system.quota",
+		] {
+			let cat = category_of(kind);
+			assert!(exact(&format!("notify.push.{cat}")), "notify.push.{cat}");
+			assert!(exact(&format!("notify.email.{cat}")), "notify.email.{cat}");
+		}
+		// Security notifications always go out: no toggle.
+		assert_eq!(category_of("security.login"), "security");
+		assert!(!exact("notify.push.security"));
+		assert!(!exact("notify.email.security"));
+	}
 }
 
 // vim: ts=4

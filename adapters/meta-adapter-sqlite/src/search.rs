@@ -46,7 +46,7 @@ use cloudillo_types::{
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 
 use crate::file::{LIVE_ENTRY, NOT_MANAGED};
-use crate::utils::{Db, escape_fts_query, push_channel_in};
+use crate::utils::{Db, begin_write, escape_fts_query, push_channel_in};
 
 /// Rows per multi-row INSERT. Each row binds 18 variables — the 19th column,
 /// `updated_at`, is a `unixepoch()` literal — so 500 rows is 9000, comfortably
@@ -256,7 +256,7 @@ pub async fn replace_object(
 	obj: &SearchObject<'_>,
 	parts: &[SearchPart<'_>],
 ) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	let existing = existing_rows(&mut tx, tn_id, obj.obj_tp, obj.obj_id, RowScope::All).await?;
 	let hash = object_hash(obj, parts);
@@ -388,7 +388,7 @@ pub async fn delete_object(
 	obj_tp: char,
 	obj_id: &str,
 ) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	purge_contentless_where(
 		&mut tx,
 		"tn_id=? AND obj_tp=? AND obj_id=?",
@@ -419,7 +419,7 @@ pub async fn delete_deep_by_content_type(
 	tn_id: TnId,
 	content_type: &str,
 ) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	purge_contentless_where(
 		&mut tx,
 		"tn_id=? AND content_type=? AND obj_tp='D'",
@@ -557,7 +557,7 @@ pub async fn replace_row(
 		));
 	}
 
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	let existing = existing_rows(&mut tx, tn_id, obj_tp, obj_id, RowScope::Whole).await?;
 
@@ -1048,7 +1048,7 @@ pub async fn reap_orphans(db: &SqlitePool, tn_id: TnId) -> ClResult<()> {
 		 AND NOT EXISTS (SELECT 1 FROM entries e \
 		   WHERE e.tn_id = search_docs.tn_id AND e.entry_id = search_docs.part_id)",
 	];
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	for pred in preds {
 		purge_contentless_where(&mut tx, pred, &[], tn_id).await?;
 		sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM search_docs WHERE {pred}")))

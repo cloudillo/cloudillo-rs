@@ -2467,7 +2467,7 @@ async fn drive_scoped_keys_and_tokens() {
 }
 
 /// Blob-check and notification-list edges: the id cap, hit/miss for the unscoped owner, the
-/// `limit` clamp, and a corrupt log row that is skipped while `lastSeq` moves past it.
+/// `limit` clamp, and a catch-up that returns a fresh row with `lastSeq` at its `seq`.
 #[tokio::test]
 async fn blob_check_and_notification_edges() {
 	let _g = FIXTURE_LOCK.write().await;
@@ -2510,12 +2510,216 @@ async fn blob_check_and_notification_edges() {
 		assert_eq!(b["data"]["lastSeq"].as_u64(), Some(999_999), "limit {limit}: {b}");
 	}
 
-	let seq = fx.app.meta_adapter.append_notification(alice, "not json").await.unwrap();
-	let uri = format!("/api/notifications?since={}", seq - 1);
+	let new = cloudillo_types::meta_adapter::NewNotification {
+		kind: "system.test".into(),
+		ref_: None,
+		actor: None,
+		for_role: None,
+		data: serde_json::json!({}),
+		group_key: None,
+	};
+	let (row, _) = fx.app.meta_adapter.upsert_notification(alice, &new).await.unwrap();
+	let uri = format!("/api/notifications?since={}", row.seq - 1);
 	let (st, b) = send(fx, owner, Method::GET, &uri, "").await;
-	assert!(st.is_success(), "corrupt row: {st} {b}");
-	assert_eq!(b["data"]["items"].as_array().map(Vec::len), Some(0), "row skipped: {b}");
-	assert_eq!(b["data"]["lastSeq"].as_u64(), Some(seq), "lastSeq moves past it: {b}");
+	assert!(st.is_success(), "catch-up: {st} {b}");
+	assert_eq!(b["data"]["items"][0]["id"].as_str(), Some(&*row.notif_id), "row returned: {b}");
+	assert_eq!(b["data"]["lastSeq"].as_u64(), Some(row.seq), "lastSeq is the row's seq: {b}");
+}
+
+/// `for_role` decides what a community moderator or leader sees and touches, in one place (the
+/// adapter's role filter): a set role is the minimum role, NULL means leaders only. NULL (a
+/// msg.mention / CMNT-style row), `moderator` and `leader` rows reach a leader, only the
+/// `moderator` row a moderator, an unknown role only the unfiltered owner — not in the list,
+/// not in `/count`, not by PATCH, not by read-all. A contributor or stranger never reaches the
+/// inbox: the route tier (`require_moderator`) stops it first, which the last loop pins.
+#[tokio::test]
+async fn notification_for_role_filter() {
+	use cloudillo_types::meta_adapter::NewNotification;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	let leader = fx.subject("m-leader@club.test");
+	let moderator = fx.subject("m-moderator@club.test");
+	let owner = fx.subject("owner@club");
+	let kind = "system.zqm-role";
+	let unread = async |s: &Subject| {
+		let (st, b) = send(fx, s, Method::GET, "/api/notifications/count", "").await;
+		assert!(st.is_success(), "count: {st} {b}");
+		b["data"]["unread"].as_u64().unwrap_or_default()
+	};
+	let (leader_before, owner_before) = (unread(leader).await, unread(owner).await);
+	let moderator_before = unread(moderator).await;
+	let mut ids = Vec::new();
+	for role in [None, Some("moderator"), Some("leader"), Some("bogus")] {
+		let n = NewNotification {
+			kind: kind.into(),
+			ref_: None,
+			actor: None,
+			for_role: role.map(Into::into),
+			data: serde_json::json!({}),
+			group_key: None,
+		};
+		let (row, _) = fx.app.meta_adapter.upsert_notification(club, &n).await.unwrap();
+		ids.push(row.notif_id);
+	}
+	let bogus = &ids[3];
+	let list = async |s: &Subject, unread_only: bool| {
+		let mut uri = format!("/api/notifications?kind={kind}&limit=100");
+		if unread_only {
+			uri.push_str("&unread=true");
+		}
+		let (st, b) = send(fx, s, Method::GET, &uri, "").await;
+		assert!(st.is_success(), "list: {st} {b}");
+		let items = b["data"].as_array().cloned().unwrap_or_default();
+		items
+			.iter()
+			.filter_map(|i| i["id"].as_str().map(str::to_owned))
+			.collect::<Vec<_>>()
+	};
+	let seen = list(leader, false).await;
+	for id in &ids[..3] {
+		assert!(seen.contains(&id.to_string()), "leader misses {id}: {seen:?}");
+	}
+	assert!(!seen.contains(&bogus.to_string()), "leader sees the unknown role: {seen:?}");
+	assert_eq!(unread(leader).await, leader_before + 3, "leader count");
+	assert_eq!(unread(owner).await, owner_before + 4, "owner count");
+
+	let seen = list(moderator, false).await;
+	assert!(seen.contains(&ids[1].to_string()), "moderator misses its row: {seen:?}");
+	for id in [&ids[0], &ids[2], &ids[3]] {
+		assert!(!seen.contains(&id.to_string()), "moderator sees {id}: {seen:?}");
+	}
+	assert_eq!(unread(moderator).await, moderator_before + 1, "moderator count");
+	for (label, id) in [("NULL", &ids[0]), ("leader", &ids[2])] {
+		let uri = format!("/api/notifications/{id}");
+		let (st, b) = send(fx, moderator, Method::PATCH, &uri, r#"{"read":true}"#).await;
+		assert_eq!(st, StatusCode::NOT_FOUND, "moderator PATCHes a {label} row: {b}");
+	}
+	// Read state is tenant-wide: the moderator's read-all leaves the NULL and leader rows.
+	let body = format!(r#"{{"kind":"{kind}"}}"#);
+	let (st, b) = send(fx, moderator, Method::POST, "/api/notifications/read-all", &body).await;
+	assert!(st.is_success(), "moderator read-all: {st} {b}");
+	assert_eq!(b["data"]["updated"].as_u64(), Some(1), "moderator read-all reach: {b}");
+
+	let uri = format!("/api/notifications/{bogus}");
+	let (st, b) = send(fx, leader, Method::PATCH, &uri, r#"{"read":true}"#).await;
+	assert_eq!(st, StatusCode::NOT_FOUND, "leader PATCHes the unknown role: {b}");
+	let (st, b) = send(fx, leader, Method::POST, "/api/notifications/read-all", &body).await;
+	assert!(st.is_success(), "read-all: {st} {b}");
+	assert_eq!(b["data"]["updated"].as_u64(), Some(2), "read-all reach: {b}");
+	assert_eq!(list(owner, true).await, vec![bogus.to_string()], "only the unknown role unread");
+
+	for n in ["m-contributor@club.test", "stranger@club.test"] {
+		let s = fx.subject(n);
+		for (m, uri, body) in [
+			(Method::GET, "/api/notifications", ""),
+			(Method::GET, "/api/notifications/count", ""),
+			(Method::PATCH, uri.as_str(), r#"{"read":true}"#),
+			(Method::POST, "/api/notifications/read-all", "{}"),
+			(Method::PUT, "/api/notifications/seen", "{}"),
+		] {
+			let (st, _) = send(fx, s, m.clone(), uri, body).await;
+			assert!(
+				matches!(st, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED),
+				"{n} {m} {uri}: {st}"
+			);
+		}
+	}
+}
+
+/// System and security rows (`for_role` NULL) go to the tenant and the community's leaders: a
+/// leader sees `security.login` and `system.quota`, a moderator neither (list, `/count`, PATCH).
+#[tokio::test]
+async fn system_and_security_notifications_are_role_gated() {
+	use cloudillo_types::meta_adapter::NewNotification;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	let leader = fx.subject("m-leader@club.test");
+	let moderator = fx.subject("m-moderator@club.test");
+	let owner = fx.subject("owner@club");
+	let unread = async |s: &Subject| {
+		let (st, b) = send(fx, s, Method::GET, "/api/notifications/count", "").await;
+		assert!(st.is_success(), "count: {st} {b}");
+		b["data"]["unread"].as_u64().unwrap_or_default()
+	};
+	let before = [unread(owner).await, unread(leader).await, unread(moderator).await];
+	let security = NewNotification::system("security.login", serde_json::json!({}), None);
+	let (security, _) = fx.app.meta_adapter.upsert_notification(club, &security).await.unwrap();
+	let quota = NewNotification::system("system.quota", serde_json::json!({}), None);
+	let (quota, _) = fx.app.meta_adapter.upsert_notification(club, &quota).await.unwrap();
+	let list = async |s: &Subject| {
+		let mut ids = Vec::new();
+		for kind in ["security.login", "system.quota"] {
+			let uri = format!("/api/notifications?kind={kind}&limit=100");
+			let (st, b) = send(fx, s, Method::GET, &uri, "").await;
+			assert!(st.is_success(), "list: {st} {b}");
+			let items = b["data"].as_array().cloned().unwrap_or_default();
+			ids.extend(items.iter().filter_map(|i| i["id"].as_str().map(str::to_owned)));
+		}
+		ids
+	};
+	let (sec, quo) = (security.notif_id.to_string(), quota.notif_id.to_string());
+
+	let seen = list(owner).await;
+	assert!(seen.contains(&sec) && seen.contains(&quo), "owner misses a row: {seen:?}");
+	let seen = list(leader).await;
+	assert!(seen.contains(&sec), "leader misses security.login");
+	assert!(seen.contains(&quo), "leader misses system.quota");
+	let seen = list(moderator).await;
+	assert!(!seen.contains(&sec), "moderator sees security.login");
+	assert!(!seen.contains(&quo), "moderator sees system.quota");
+	let after = [unread(owner).await, unread(leader).await, unread(moderator).await];
+	assert_eq!(after, [before[0] + 2, before[1] + 2, before[2]], "unread counts");
+
+	for id in [&quo, &sec] {
+		let uri = format!("/api/notifications/{id}");
+		let (st, b) = send(fx, moderator, Method::PATCH, &uri, r#"{"read":true}"#).await;
+		assert_eq!(st, StatusCode::NOT_FOUND, "moderator PATCHes {id}: {b}");
+	}
+	let uri = format!("/api/notifications/{sec}");
+	let (st, b) = send(fx, leader, Method::PATCH, &uri, r#"{"read":true}"#).await;
+	assert!(st.is_success(), "leader PATCHes security.login: {st} {b}");
+}
+
+/// `PUT /api/notifications/seen` clamps `until` to the previous second (now − 1 s): a far-future
+/// watermark would hide every later row from `unseen` forever.
+#[tokio::test]
+async fn notification_seen_is_clamped() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let owner = fx.subject("owner@alice");
+	let body = r#"{"until":"2999-01-01T00:00:00Z"}"#;
+	let (st, b) = send(fx, owner, Method::PUT, "/api/notifications/seen", body).await;
+	assert_eq!(st, StatusCode::NO_CONTENT, "seen: {b}");
+	// `unseen` compares whole seconds strictly: the row must land a second after the watermark.
+	tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+	let new = cloudillo_types::meta_adapter::NewNotification {
+		kind: "system.zqm-seen".into(),
+		ref_: None,
+		actor: None,
+		for_role: None,
+		data: serde_json::json!({}),
+		group_key: None,
+	};
+	fx.app
+		.meta_adapter
+		.upsert_notification(fx.tenants.alice.tn_id, &new)
+		.await
+		.unwrap();
+	let (st, b) = send(fx, owner, Method::GET, "/api/notifications/count", "").await;
+	assert!(st.is_success(), "count: {st} {b}");
+	assert!(b["data"]["unseen"].as_u64().unwrap_or_default() >= 1, "row hidden: {b}");
+}
+
+/// A garbled or foreign inbox cursor is a 400, not a silently restarted listing.
+#[tokio::test]
+async fn notification_cursor_garbage_is_400() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let owner = fx.subject("owner@club");
+	let (st, b) = send(fx, owner, Method::GET, "/api/notifications?cursor=zzz", "").await;
+	assert_eq!(st, StatusCode::BAD_REQUEST, "garbage cursor: {b}");
 }
 
 /// `limits.max_storage_gb = 0`: a blob upload with a body is refused with 413 before anything

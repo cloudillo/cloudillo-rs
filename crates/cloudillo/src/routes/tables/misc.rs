@@ -16,12 +16,16 @@
 //! | `/api/refs/{id}`                      | `ref_public()` ᴾ | | | `refs()` ᴱ | `refs()` ᴱ |
 //! | `/api/refs/{refId}/idp-status`        | `ref_idp_status()` ᴳ | | | | |
 //! | `/api/refs/{refId}/idp/resend`        | | `ref_resend_activation()` ᴿ | | | |
-//! | `/api/notifications`                  | `push_subscriptions()` ᴸ | | | | |
+//! | `/api/notifications`                  | `notification_inbox()` ᴹ | | | | |
+//! | `/api/notifications/count`            | `notification_inbox()` ᴹ | | | | |
+//! | `/api/notifications/{id}`             | | | | `notification_inbox()` ᴹ | |
+//! | `/api/notifications/read-all`         | | `notification_inbox()` ᴹ | | | |
+//! | `/api/notifications/seen`             | | | `notification_inbox()` ᴹ | | |
 //! | `/api/notifications/subscriptions`    | | `push_subscriptions()` ᴸ | | | |
 //! | `/api/notifications/subscriptions/{id}` | | | | | `push_subscriptions()` ᴸ |
 //!
 //! ᴳ public + `"general"` bucket, ᴾ public + `"general"` bucket with the ban
-//! bypassed, ᴿ public + strict `"auth"` bucket, ᴸ `require_leader`,
+//! bypassed, ᴿ public + strict `"auth"` bucket, ᴸ `require_leader`, ᴹ `require_moderator`,
 //! ᴱ auth only — handler self-enforces. The guard on each fn is in
 //! `routes/protected.rs` / `routes/public.rs`.
 //!
@@ -31,7 +35,7 @@
 
 use axum::{
 	Router,
-	routing::{delete, get, patch, post},
+	routing::{delete, get, patch, post, put},
 };
 
 use crate::prelude::*;
@@ -39,6 +43,20 @@ use crate::push;
 use crate::r#ref;
 use crate::settings;
 use cloudillo_profile::idp_status;
+
+/// Notification inbox — gated by `require_moderator`: community moderators work the knock and
+/// request rows from it. The handlers filter rows by `for_role` for community members and refuse
+/// non-owners on a personal tenant. Read and seen state is tenant-wide, shared by every reader.
+///
+/// Handlers live in `cloudillo-push`; kept here to match their URL prefix.
+pub(crate) fn notification_inbox() -> Router<App> {
+	Router::new()
+		.route("/api/notifications", get(push::handler::list_notifications))
+		.route("/api/notifications/count", get(push::handler::count_notifications))
+		.route("/api/notifications/read-all", post(push::handler::read_all_notifications))
+		.route("/api/notifications/seen", put(push::handler::put_notifications_seen))
+		.route("/api/notifications/{id}", patch(push::handler::patch_notification))
+}
 
 /// Web-push subscription management — gated by `require_leader`.
 ///
@@ -51,7 +69,6 @@ use cloudillo_profile::idp_status;
 /// [`super::auth::session`].
 pub(crate) fn push_subscriptions() -> Router<App> {
 	Router::new()
-		.route("/api/notifications", get(push::handler::list_notifications))
 		.route("/api/notifications/subscriptions", post(push::handler::post_subscription))
 		.route("/api/notifications/subscriptions/{id}", delete(push::handler::delete_subscription))
 }

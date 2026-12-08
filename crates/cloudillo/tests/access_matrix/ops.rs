@@ -62,7 +62,6 @@ pub enum ActionOp {
 	Delete,
 	Publish,
 	Cancel,
-	Dismiss,
 	Accept,
 	Reject,
 	Create,
@@ -209,7 +208,6 @@ pub fn all_ops() -> Vec<Op> {
 			A::Delete,
 			A::Publish,
 			A::Cancel,
-			A::Dismiss,
 			A::Accept,
 			A::Reject,
 			A::Create,
@@ -416,7 +414,6 @@ fn action_req(op: ActionOp, a: &ActionObj) -> (Method, String, Body) {
 		A::Delete => (Method::DELETE, base, Body::empty()),
 		A::Publish => post("publish"),
 		A::Cancel => post("cancel"),
-		A::Dismiss => post("dismiss"),
 		A::Accept => post("accept"),
 		A::Reject => post("reject"),
 		A::Create => {

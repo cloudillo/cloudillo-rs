@@ -10,7 +10,7 @@ use sqlx::{Row, SqlitePool};
 use cloudillo_types::meta_adapter::{CreateRefOptions, ListRefsOptions, RefData, UpdateRefOptions};
 use cloudillo_types::{prelude::*, types::ApiTime};
 
-use crate::utils::{Db, push_patch};
+use crate::utils::{Db, begin_write, push_patch};
 
 fn row_to_ref_data(row: &sqlx::sqlite::SqliteRow) -> RefData {
 	let created_at: i64 = row.get("created_at");
@@ -319,7 +319,7 @@ pub(crate) async fn use_ref(
 	expected_types: &[&str],
 ) -> ClResult<(TnId, Box<str>, RefData)> {
 	// Start a transaction to ensure atomicity
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	// Look up the ref globally (across all tenants) and get tenant info
 	let row = sqlx::query(

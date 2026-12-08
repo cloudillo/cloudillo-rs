@@ -136,12 +136,17 @@ pub struct PostStoreResult {
 	/// activated row, not the transient 'V'. `false` for outbound (forwarded
 	/// inline here) and for aborted hooks (never forwarded).
 	pub ws_forward_deferred: bool,
+
+	/// Notification declared by the hook; the inbound pipeline delivers it after the
+	/// resting-status write.
+	pub notify: Option<cloudillo_core::notify::NewNotification>,
 }
 
 struct HookExecutionResult {
 	return_value: Option<serde_json::Value>,
 	continue_processing: bool,
 	status: Option<char>,
+	notify: Option<cloudillo_core::notify::NewNotification>,
 }
 
 /// Unified post-storage action processing
@@ -164,8 +169,12 @@ pub async fn process_after_store(
 	attachment_views: Option<&[AttachmentView]>,
 	ctx: ProcessingContext,
 ) -> ClResult<PostStoreResult> {
-	let mut result =
-		PostStoreResult { hook_result: None, status: None, ws_forward_deferred: false };
+	let mut result = PostStoreResult {
+		hook_result: None,
+		status: None,
+		ws_forward_deferred: false,
+		notify: None,
+	};
 	let effects = ctx.effects();
 
 	// 1. Execute hook (on_create for outbound, on_receive for inbound)
@@ -175,6 +184,7 @@ pub async fn process_after_store(
 	// caller still sees it when a hook aborts further processing
 	// (continue_processing == false, e.g. the CONN ignore arm).
 	result.status = hook_exec.status;
+	result.notify = hook_exec.notify;
 	if !hook_exec.continue_processing {
 		return Ok(result);
 	}
@@ -311,6 +321,7 @@ async fn execute_hook(
 			return_value: None,
 			continue_processing: true,
 			status: None,
+			notify: None,
 		});
 	};
 
@@ -364,6 +375,7 @@ async fn execute_hook(
 			return_value: result.return_value,
 			continue_processing: result.continue_processing,
 			status: result.status,
+			notify: result.notify,
 		}),
 		Err(e) => {
 			warn!(
@@ -380,6 +392,7 @@ async fn execute_hook(
 					return_value: None,
 					continue_processing: true,
 					status: None,
+					notify: None,
 				})
 			}
 		}
@@ -436,6 +449,8 @@ pub(crate) async fn forward_to_websocket(
 		view.status = Some(status.to_string().into());
 	}
 
+	// The MSG gate, also deciding the offline push / email below.
+	let mut gate: Option<crate::process::MsgNotify> = None;
 	let result = if let Some(ref view) = action_view {
 		if ctx.is_outbound() {
 			forward::forward_action_view(app, tn_id, view, ctx.temp_id()).await
@@ -443,21 +458,38 @@ pub(crate) async fn forward_to_websocket(
 			let notify = if action.typ.as_ref() == "MSG"
 				&& !matches!(action.sub_typ.as_deref(), Some("DEL" | "UPD"))
 			{
-				Some(
-					match crate::process::msg_notify_gate(
-						app,
-						tn_id,
-						&action.issuer_tag,
-						action.parent_id.as_deref(),
-						view.content.as_ref(),
-					)
-					.await
-					{
-						crate::process::MsgNotify::Suppress => "none",
-						crate::process::MsgNotify::Mention => "mention",
-						crate::process::MsgNotify::Message => "message",
-					},
+				let g = crate::process::msg_notify_gate(
+					app,
+					tn_id,
+					&action.issuer_tag,
+					action.parent_id.as_deref(),
+					view.content.as_ref(),
 				)
+				.await;
+				gate = Some(g);
+				// A group/room mention is an inbox notification (DMs keep the MSG push below).
+				if g == crate::process::MsgNotify::Mention
+					&& effects.notify
+					&& let Some(conv) = action.parent_id.as_deref()
+				{
+					let n = cloudillo_core::notify::NewNotification {
+						kind: "msg.mention".into(),
+						ref_: Some(action.action_id.clone()),
+						actor: Some(action.issuer_tag.clone()),
+						for_role: None,
+						data: serde_json::json!({
+							"conv": conv,
+							"snippet": crate::helpers::content_snippet(view.content.as_ref()),
+						}),
+						group_key: Some(format!("msg:{conv}").into()),
+					};
+					cloudillo_core::notify::notify(app, tn_id, n).await;
+				}
+				Some(match g {
+					crate::process::MsgNotify::Suppress => "none",
+					crate::process::MsgNotify::Mention => "mention",
+					crate::process::MsgNotify::Message => "message",
+				})
 			} else {
 				None
 			};
@@ -473,74 +505,41 @@ pub(crate) async fn forward_to_websocket(
 
 	debug!(
 		action_id = %action.action_id,
-		delivered = %result.delivered,
-		connections = %result.connection_count,
-		user_offline = %result.user_offline,
+		connections = result,
 		"WS forward result"
 	);
 
-	if result.delivered {
-		debug!(
-			action_id = %action.action_id,
-			action_type = %action.typ,
-			connections = %result.connection_count,
-			"Action forwarded to WebSocket clients"
-		);
-	} else if result.user_offline && ctx.is_inbound() {
-		debug!(
-			action_id = %action.action_id,
-			action_type = %action.typ,
-			audience = ?action.audience_tag,
-			"User offline - may need push notification"
-		);
+	if !ctx.is_inbound() {
+		return;
+	}
+	// Offline push and email for a stored inbound MSG: a plain message or a DM mention, past the
+	// conversation mute (`process::msg_notify_gate`). `notify_message` checks presence itself
+	// (the `result` connection count includes slot sockets, which are not the owner). Every other kind
+	// notifies through the hook's `HookResult.notify` (`cloudillo_core::notify::notify`), and a
+	// group/room mention is the `msg.mention` notification above.
+	//
+	// The recipient is always this node's own tenant: notifying a *different* tenant is a
+	// forbidden cross-tenant operation, handled by that tenant's own node when the action
+	// arrives there. Each inbound action reaches exactly one forward path (ephemeral inbound
+	// actions are forwarded by `process::forward_inbound_action_to_websocket` and return before
+	// persistence); the `email:notify:` custom_key and the group throttle watermark rely on that.
+	let mention = match gate {
+		Some(crate::process::MsgNotify::Message) => Some(false),
+		Some(crate::process::MsgNotify::Mention) if action.parent_id.is_none() => Some(true),
+		_ => None,
+	};
+	if let Some(mention) = mention
+		&& effects.notify
+	{
 		let content = action_view.as_ref().and_then(|v| v.content.as_ref());
-
-		// Push for stored inbound MSG, behind the conversation mute/mention gate
-		// (`process::msg_notify_gate`, applied inside the helper).
-		// TODO: push for the other stored inbound types `should_push_notify` admits
-		if action.typ.as_ref() == "MSG" {
-			crate::process::send_push_notification(
-				app,
-				tn_id,
-				&action.action_id,
-				&action.typ,
-				action.sub_typ.as_deref(),
-				&action.issuer_tag,
-				action.parent_id.as_deref(),
-				content,
-				effects,
-			)
-			.await;
-		}
-
-		// Offline email only fires for *persisted inbound* actions (the
-		// `ctx.is_inbound()` guard). The recipient is always this node's own
-		// tenant: notifying a *different* tenant is a forbidden cross-tenant
-		// operation, and is handled by that tenant's own node when the action
-		// arrives there via federated inbound delivery. We therefore never email
-		// the action's audience from this node.
-		//
-		// Each inbound action reaches exactly one forward path: ephemeral inbound
-		// actions are forwarded by process::forward_inbound_action_to_websocket
-		// and return before persistence (process.rs ~330); everything persisted
-		// lands here. This single-path invariant is load-bearing twice over: the
-		// `email:notify:` custom_key dedups the email, and the group
-		// throttle-watermark stamp inside the helper is NOT custom-key-deduped and
-		// relies on this same invariant (a double stamp would only re-advance the
-		// watermark within the window — idempotent). The grouped offline throttle
-		// rate-limits repeats. Best-effort: errors are logged inside the helper.
-		// The helper reads this node's tenant to derive the recipient and skips
-		// self-authored actions (recipient == issuer).
-		crate::process::deliver_notification_email(
+		cloudillo_push::notify::notify_message(
 			app,
 			tn_id,
 			&action.action_id,
-			&action.typ,
-			action.sub_typ.as_deref(),
 			&action.issuer_tag,
 			action.parent_id.as_deref(),
-			content,
-			effects,
+			&crate::helpers::content_snippet(content),
+			mention,
 		)
 		.await;
 	}

@@ -22,7 +22,7 @@ use cloudillo_types::{
 };
 use sqlx::{Row, SqlitePool};
 
-use crate::utils::{Db, conflict_on_unique, escape_like, push_patch};
+use crate::utils::{Db, begin_write, conflict_on_unique, escape_like, push_patch};
 
 // Calendars //
 //***********//
@@ -135,7 +135,7 @@ pub async fn update_calendar(
 }
 
 pub async fn delete_calendar(db: &SqlitePool, tn_id: TnId, cal_id: u64) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	sqlx::query("DELETE FROM calendar_objects WHERE tn_id = ? AND cal_id = ?")
 		.bind(tn_id.0)
 		.bind(cal_id.cast_signed())
@@ -374,7 +374,7 @@ pub async fn delete_calendar_object_override(
 	uid: &str,
 	recurrence_id: Timestamp,
 ) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	let res = sqlx::query(
 		"UPDATE calendar_objects SET deleted_at = unixepoch() \
@@ -433,7 +433,7 @@ pub async fn upsert_calendar_object(
 	etag: &str,
 	extracted: &CalendarObjectExtracted,
 ) -> ClResult<Box<str>> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	let stored_etag = upsert_calendar_object_tx(
 		&mut tx,
 		tn_id,
@@ -470,7 +470,7 @@ pub async fn delete_calendar_object(
 	cal_id: u64,
 	uid: &str,
 ) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	let res = sqlx::query(
 		"UPDATE calendar_objects SET deleted_at = unixepoch() \
@@ -558,7 +558,7 @@ pub async fn split_calendar_object_series(
 	tail: CalendarObjectWrite<'_>,
 	split_at: Timestamp,
 ) -> ClResult<(Box<str>, Box<str>)> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	// 1. Update the master in place.
 	let new_master_etag = upsert_calendar_object_tx(&mut tx, tn_id, cal_id, master).await?;
@@ -692,6 +692,128 @@ pub async fn query_calendar_objects_in_range(
 	let rows = query.build().fetch_all(db).await.db()?;
 
 	Ok(rows.iter().map(row_to_object).collect())
+}
+
+// Alarms //
+//********//
+
+pub async fn set_calendar_next_alarm(
+	db: &SqlitePool,
+	tn_id: TnId,
+	cal_id: u64,
+	uid: &str,
+	recurrence_id: Option<Timestamp>,
+	next_alarm_at: Option<Timestamp>,
+) -> ClResult<()> {
+	sqlx::query(
+		"UPDATE calendar_objects SET next_alarm_at = ? \
+		 WHERE tn_id = ? AND cal_id = ? AND uid = ? AND recurrence_id IS ? AND deleted_at IS NULL",
+	)
+	.bind(next_alarm_at.map_or(0, |t| t.0))
+	.bind(tn_id.0)
+	.bind(cal_id.cast_signed())
+	.bind(uid)
+	.bind(recurrence_id.map(|t| t.0))
+	.execute(db)
+	.await
+	.db()?;
+	Ok(())
+}
+
+/// Like `set_calendar_next_alarm`, but only while the stored value is still `expected`.
+pub async fn replace_calendar_next_alarm(
+	db: &SqlitePool,
+	tn_id: TnId,
+	cal_id: u64,
+	uid: &str,
+	recurrence_id: Option<Timestamp>,
+	expected: Option<Timestamp>,
+	next_alarm_at: Option<Timestamp>,
+) -> ClResult<bool> {
+	let res = sqlx::query(
+		"UPDATE calendar_objects SET next_alarm_at = ? \
+		 WHERE tn_id = ? AND cal_id = ? AND uid = ? AND recurrence_id IS ? AND deleted_at IS NULL \
+		 AND next_alarm_at = ?",
+	)
+	.bind(next_alarm_at.map_or(0, |t| t.0))
+	.bind(tn_id.0)
+	.bind(cal_id.cast_signed())
+	.bind(uid)
+	.bind(recurrence_id.map(|t| t.0))
+	.bind(expected.map_or(0, |t| t.0))
+	.execute(db)
+	.await
+	.db()?;
+	Ok(res.rows_affected() > 0)
+}
+
+/// `(tn_id, cal_id, uid, recurrence_id)` rows of the cross-tenant alarm queries.
+type AlarmKey = (TnId, u64, Box<str>, Option<Timestamp>);
+
+fn alarm_key(row: &sqlx::sqlite::SqliteRow) -> ClResult<AlarmKey> {
+	let tn_id: i64 = row.try_get("tn_id").db()?;
+	let cal_id: i64 = row.try_get("cal_id").db()?;
+	let uid: Box<str> = row.try_get("uid").db()?;
+	let recurrence_id: Option<i64> = row.try_get("recurrence_id").db()?;
+	Ok((
+		TnId(u32::try_from(tn_id).map_err(|_| Error::DbError)?),
+		cal_id.cast_unsigned(),
+		uid,
+		recurrence_id.map(Timestamp),
+	))
+}
+
+async fn list_alarm_keys(
+	db: &SqlitePool,
+	sql: &'static str,
+	binds: &[i64],
+) -> ClResult<Vec<AlarmKey>> {
+	let mut query = sqlx::query(sql);
+	for b in binds {
+		query = query.bind(b);
+	}
+	let rows = query.fetch_all(db).await.db()?;
+	rows.iter().map(alarm_key).collect()
+}
+
+pub async fn list_due_calendar_alarms(
+	db: &SqlitePool,
+	before: Timestamp,
+	limit: u32,
+) -> ClResult<Vec<(TnId, u64, Box<str>, Option<Timestamp>, Timestamp)>> {
+	let rows = sqlx::query(
+		"SELECT tn_id, cal_id, uid, recurrence_id, next_alarm_at FROM calendar_objects \
+		 WHERE next_alarm_at > 0 AND next_alarm_at <= ? AND deleted_at IS NULL \
+		 ORDER BY next_alarm_at LIMIT ?",
+	)
+	.bind(before.0)
+	.bind(i64::from(limit))
+	.fetch_all(db)
+	.await
+	.db()?;
+	rows.iter()
+		.map(|row| {
+			let (tn_id, cal_id, uid, rid) = alarm_key(row)?;
+			let at: i64 = row.try_get("next_alarm_at").db()?;
+			Ok((tn_id, cal_id, uid, rid, Timestamp(at)))
+		})
+		.collect()
+}
+
+// Scans calendar_objects (LIKE on the blob) every sweep while NULL rows remain; arming on write
+// stores 0 for alarm-less rows too, so the NULL set only shrinks. Index it if it shows.
+pub async fn list_calendar_objects_needing_alarm_backfill(
+	db: &SqlitePool,
+	limit: u32,
+) -> ClResult<Vec<AlarmKey>> {
+	list_alarm_keys(
+		db,
+		"SELECT tn_id, cal_id, uid, recurrence_id FROM calendar_objects \
+		 WHERE next_alarm_at IS NULL AND deleted_at IS NULL AND component = 'VEVENT' \
+		 AND ical LIKE '%BEGIN:VALARM%' LIMIT ?",
+		&[i64::from(limit)],
+	)
+	.await
 }
 
 // vim: ts=4

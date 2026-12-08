@@ -867,8 +867,8 @@ async fn identity_level(
 	// entry id. The grant reaches only placements the context admits — the room gates it like the
 	// role rung — and `fshr_grant_level` only honours the content's own upstream.
 	//
-	// `get_action_by_key` does not filter on action status, so a pending ('C') or rejected FSHR
-	// resolves here too. Moot in practice: the local file row only exists once `on_accept` ran.
+	// `get_action_by_key` skips only deleted or rejected rows, so a pending ('C') FSHR resolves
+	// here too. Moot in practice: the local file row only exists once `on_accept` ran.
 	let found = app
 		.meta_adapter
 		.get_action_by_key(tn_id, &format!("FSHR:{}:{}", file_id, ctx.user_id_tag))

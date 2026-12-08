@@ -13,7 +13,7 @@ use cloudillo_types::{
 };
 use sqlx::{Row, SqlitePool};
 
-use crate::utils::{Db, push_patch};
+use crate::utils::{Db, begin_write, push_patch};
 
 const CHANNEL_COLS: &str =
 	"name, title, descr, visibility, min_role, closed, created_at, updated_at";
@@ -120,7 +120,7 @@ pub async fn update_channel(
 
 /// Deletes the channel and its roster. Entity `channel` columns stay stamped.
 pub async fn delete_channel(db: &SqlitePool, tn_id: TnId, name: &str) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	sqlx::query("DELETE FROM channel_members WHERE tn_id = ? AND channel = ?")
 		.bind(tn_id.0)
 		.bind(name)

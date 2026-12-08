@@ -14,6 +14,11 @@ pub const MAX_PARENT_DEPTH: usize = 64;
 /// reaped by the file GC when no canonical column still references them.
 pub const MANAGED_PARENT_ID: &str = "__managed__";
 
+/// Special parent_id value for accepted file shares nobody has placed yet (the "Shared with
+/// me" view). Only FSHR reference rows (`upstream_tag` set) live here; the generic file API
+/// never creates or moves anything into it. A stored value, unlike `ROOT_PARENT_ID`.
+pub const SHARED_PARENT_ID: &str = "__shared__";
+
 /// Sentinel parent_id value representing the root (files with no parent folder).
 /// API input/filter only — never appears in DB rows; root rows have
 /// `parent_id = NULL` in the `files` table. Use this constant only on the API
@@ -727,11 +732,11 @@ pub enum ActionCountGroupBy {
 	SubType,
 }
 
-/// Action statuses a listing may return: active, confirmation-pending, notification, draft,
-/// scheduled, pending. An allowlist, so an unknown or future status ('D' deleted, 'V'
+/// Action statuses a listing may return: active, confirmation-pending, draft, scheduled,
+/// pending. An allowlist, so an unknown or future status ('D' deleted, 'X' rejected, 'V'
 /// inbound-verifying, 'F' failed, or anything newer) stays hidden. The default when `status`
 /// is unset, and the filter applied to an explicit one.
-pub const VISIBLE_ACTION_STATUSES: &[&str] = &["A", "C", "N", "R", "S", "P"];
+pub const VISIBLE_ACTION_STATUSES: &[&str] = &["A", "C", "R", "S", "P"];
 
 /// Options for listing actions
 #[derive(Debug, Default, Deserialize)]
@@ -1698,14 +1703,135 @@ pub struct PushSubscription {
 	pub created_at: ApiTime,
 }
 
-/// One row of the per-tenant notification log (what `send_to_tenant` was asked to push)
-#[derive(Debug, Clone)]
-pub struct NotificationLogEntry {
-	/// Per-tenant sequence number, strictly increasing
+// Notifications
+//***************
+
+/// One inbox notification (`notifications` table). The recipient is the tenant. In a community,
+/// `for_role` is the minimum role that sees the row; NULL means leaders only. Read state is
+/// shared per tenant.
+#[skip_serializing_none]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Notification {
+	#[serde(rename = "id")]
+	pub notif_id: Box<str>,
+	/// Per-tenant, monotonic. Assigned on insert, bumped on a group upsert, never on a
+	/// read / archive / seen change.
 	pub seq: u64,
-	/// The notification payload as JSON, without `seq`
-	pub payload: Box<str>,
+	/// Dotted kind, e.g. `action.FSHR`, `msg.mention`, `system.quota`.
+	pub kind: Box<str>,
+	/// Action id / file id / event uid.
+	#[serde(rename = "ref")]
+	pub ref_: Option<Box<str>>,
+	/// idTag of who caused it.
+	pub actor: Option<Box<str>>,
+	pub for_role: Option<Box<str>>,
+	/// Render snapshot.
+	pub data: serde_json::Value,
+	pub group_key: Option<Box<str>>,
+	/// `{title, body, path, image?}` snapshot, written when a push was sent.
+	pub push: Option<serde_json::Value>,
 	pub created_at: ApiTime,
+	pub updated_at: ApiTime,
+	pub read_at: Option<ApiTime>,
+	pub archived_at: Option<ApiTime>,
+}
+
+/// Input of [`MetaAdapter::upsert_notification`]. The push snapshot is set afterwards with
+/// [`MetaAdapter::set_notification_push`].
+#[derive(Debug, Clone)]
+pub struct NewNotification {
+	pub kind: Box<str>,
+	pub ref_: Option<Box<str>>,
+	pub actor: Option<Box<str>>,
+	pub for_role: Option<Box<str>>,
+	/// With `group_key` set, the adapter stores [`NewNotification::group_data`] instead.
+	pub data: serde_json::Value,
+	/// Folds unread rows with the same key into one. Never set on a row whose `ref` awaits a
+	/// decision (status C): the group keeps only the first `ref`.
+	pub group_key: Option<Box<str>>,
+}
+
+impl NewNotification {
+	/// A system notification: no `ref`, no actor, `for_role` NULL: visible to the tenant and
+	/// (in a community) its leaders.
+	pub fn system(
+		kind: impl Into<Box<str>>,
+		data: serde_json::Value,
+		group_key: Option<Box<str>>,
+	) -> Self {
+		Self { kind: kind.into(), ref_: None, actor: None, for_role: None, data, group_key }
+	}
+
+	/// `data` stored for a grouped row, given the unread group row's current `data` (`None`
+	/// on insert): `self.data` plus `count` (old `count`, 1 if unset, + 1; or 1 on insert)
+	/// and `actors` (this actor first, then the old ones, deduped, at most 3). Adapters call
+	/// it inside the upsert transaction so concurrent group updates cannot lose a count.
+	pub fn group_data(&self, old: Option<&serde_json::Value>) -> serde_json::Value {
+		use serde_json::Value;
+		let mut data = self.data.clone();
+		let Some(obj) = data.as_object_mut() else {
+			return data;
+		};
+		let count = old.map_or(1, |o| o.get("count").and_then(Value::as_u64).unwrap_or(1) + 1);
+		let mut actors: Vec<Value> = self.actor.iter().map(|a| Value::from(a.as_ref())).collect();
+		if let Some(old_actors) = old.and_then(|o| o.get("actors")).and_then(Value::as_array) {
+			for a in old_actors {
+				if actors.len() >= 3 {
+					break;
+				}
+				if !actors.contains(a) {
+					actors.push(a.clone());
+				}
+			}
+		}
+		obj.insert("count".into(), count.into());
+		obj.insert("actors".into(), Value::Array(actors));
+		data
+	}
+}
+
+/// Options for [`MetaAdapter::list_notifications`] (query of `GET /api/notifications`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListNotificationOptions {
+	/// `true`: only unread rows; `false`: only read rows; unset: both.
+	pub unread: Option<bool>,
+	/// `true`: only archived rows; `false` / unset: only unarchived rows.
+	pub archived: Option<bool>,
+	/// `kind` prefix, e.g. `action.` (wire `kind`).
+	#[serde(rename = "kind")]
+	pub kind_prefix: Option<String>,
+	/// Opaque page cursor (`types::CursorData`, the previous page's `next`). The inbox is
+	/// ordered `seq DESC`; the cursor carries the last row's `seq`.
+	pub cursor: Option<String>,
+	/// Page size (default 20). The adapter returns up to `limit + 1` rows so the handler can
+	/// tell whether more exist.
+	pub limit: Option<u32>,
+	/// Android catch-up (wire `since`): rows with `seq > since`, ordered `seq ASC`, at most
+	/// `limit`. Ignores `unread`, `archived` and `cursor`.
+	#[serde(rename = "since")]
+	pub since_seq: Option<u64>,
+	/// Caller's roles (set by the handler). `None` = no role filter (personal-tenant owner);
+	/// `Some(roles)` = rows whose `for_role` (NULL counts as `leader`) is at or below the
+	/// caller's highest role level (`roles::role_level`); none for a caller without a role.
+	#[serde(skip)]
+	pub caller_roles: Option<Vec<Box<str>>>,
+	/// Only rows with this `ref` (internal use: revoke).
+	#[serde(skip)]
+	pub ref_: Option<String>,
+}
+
+/// Result of [`MetaAdapter::count_notifications`] (`GET /api/notifications/count`).
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct NotificationCounts {
+	/// Unread, unarchived rows.
+	pub unread: u32,
+	/// Unarchived rows with `updated_at` past the seen watermark (`reader_state`
+	/// `kind = 'N:inbox'`, `ref = ''`, `read_at`).
+	pub unseen: u32,
+	/// Unarchived rows whose `ref` action is at status `C` (read rows included).
+	pub pending: u32,
 }
 
 // Tasks
@@ -3325,24 +3451,90 @@ pub trait MetaAdapter: Debug + Send + Sync {
 	/// (e.g., 410 Gone response from push service) or when user unsubscribes.
 	async fn delete_push_subscription(&self, tn_id: TnId, subscription_id: u64) -> ClResult<()>;
 
-	// Notification Log
-	//*****************
+	// Notifications
+	//***************
+	// `roles`: `None` = no `for_role` filter, `Some` = as `ListNotificationOptions::caller_roles`.
 
-	/// Append a notification payload (JSON) to the tenant's log; returns its new `seq`
-	async fn append_notification(&self, tn_id: TnId, payload_json: &str) -> ClResult<u64>;
-
-	/// Log entries with `seq > since`, ascending, at most `limit`
-	async fn list_notifications_since(
+	/// Insert a notification, or — when `n.group_key` is set and an unread, unarchived row
+	/// with the same `(tn_id, group_key)` exists — update that row: `updated_at = now`, bump
+	/// `seq`, replace `actor`, and merge `data` per [`NewNotification::group_data`] in the same
+	/// transaction (grouped inserts also store `group_data(None)`). Returns the row and `true`
+	/// if it was inserted.
+	async fn upsert_notification(
 		&self,
 		tn_id: TnId,
-		since: u64,
-		limit: u32,
-	) -> ClResult<Vec<NotificationLogEntry>>;
+		n: &NewNotification,
+	) -> ClResult<(Notification, bool)>;
 
-	/// Delete log entries created before `older_than`, keeping each tenant's newest entry
-	/// so its `seq` never restarts. Cross-tenant like `cleanup_orphaned_action_tokens`;
-	/// run only by the nightly maintenance task. Returns the number of rows deleted.
-	async fn prune_notifications(&self, older_than: Timestamp) -> ClResult<u64>;
+	/// Inbox page or Android catch-up, per `opts`.
+	async fn list_notifications(
+		&self,
+		tn_id: TnId,
+		opts: &ListNotificationOptions,
+	) -> ClResult<Vec<Notification>>;
+
+	/// `Some(true)` sets `read_at` / `archived_at` to now (if unset), `Some(false)` clears it.
+	/// Never bumps `seq`. Returns the updated row; `Error::NotFound` if absent or hidden from
+	/// `roles`.
+	async fn update_notification(
+		&self,
+		tn_id: TnId,
+		notif_id: &str,
+		read: Option<bool>,
+		archived: Option<bool>,
+		roles: Option<&[Box<str>]>,
+	) -> ClResult<Notification>;
+
+	/// Set `read_at` on every unread row visible to `roles` (optionally under a `kind`
+	/// prefix). Returns the number of rows changed.
+	async fn read_all_notifications(
+		&self,
+		tn_id: TnId,
+		kind_prefix: Option<&str>,
+		roles: Option<&[Box<str>]>,
+	) -> ClResult<u64>;
+
+	/// Store the push snapshot `{title, body, path, image?}` on a row.
+	async fn set_notification_push(
+		&self,
+		tn_id: TnId,
+		notif_id: &str,
+		push: &serde_json::Value,
+	) -> ClResult<()>;
+
+	/// Badge counts for the rows visible to `roles`.
+	async fn count_notifications(
+		&self,
+		tn_id: TnId,
+		roles: Option<&[Box<str>]>,
+	) -> ClResult<NotificationCounts>;
+
+	/// Archive every row with this `ref` and merge `data_patch` (JSON merge-patch) into its
+	/// `data` (revocation). Returns the number of rows changed.
+	async fn archive_notifications_by_ref(
+		&self,
+		tn_id: TnId,
+		ref_: &str,
+		data_patch: Option<&serde_json::Value>,
+	) -> ClResult<u64>;
+
+	/// Set `read_at` on unread rows with this `ref` (action accepted / rejected). Returns
+	/// the number of rows changed.
+	async fn read_notifications_by_ref(&self, tn_id: TnId, ref_: &str) -> ClResult<u64>;
+
+	/// Upsert the seen watermark: `reader_state` row `kind = 'N:inbox'`, `ref = ''`,
+	/// `read_at = until`.
+	async fn set_notification_seen(&self, tn_id: TnId, until: Timestamp) -> ClResult<()>;
+
+	/// Delete read-or-archived rows last updated before `read_before` and unread rows last
+	/// updated before `unread_before`, never a row whose `ref` action is at status `C`.
+	/// Cross-tenant like `cleanup_orphaned_action_tokens`; run only by the nightly
+	/// maintenance task. Returns the number of rows deleted.
+	async fn prune_notifications(
+		&self,
+		read_before: Timestamp,
+		unread_before: Timestamp,
+	) -> ClResult<u64>;
 
 	// Share Entry Management
 	//***********************
@@ -3905,6 +4097,46 @@ pub trait MetaAdapter: Debug + Send + Sync {
 		end: Option<Timestamp>,
 	) -> ClResult<Vec<CalendarObject>>;
 
+	/// Store the next VALARM fire time of one calendar object row — the master when
+	/// `recurrence_id` is `None`, else that override. `None` is stored as `0`: evaluated, nothing
+	/// pending (NULL means never evaluated, which is what the backfill picks up).
+	async fn set_calendar_next_alarm(
+		&self,
+		tn_id: TnId,
+		cal_id: u64,
+		uid: &str,
+		recurrence_id: Option<Timestamp>,
+		next_alarm_at: Option<Timestamp>,
+	) -> ClResult<()>;
+
+	/// `set_calendar_next_alarm`, but only while the stored value is still `expected`
+	/// (`None` = stored 0). Returns whether the row was updated.
+	async fn replace_calendar_next_alarm(
+		&self,
+		tn_id: TnId,
+		cal_id: u64,
+		uid: &str,
+		recurrence_id: Option<Timestamp>,
+		expected: Option<Timestamp>,
+		next_alarm_at: Option<Timestamp>,
+	) -> ClResult<bool>;
+
+	/// Cross-tenant: up to `limit` live rows with a pending alarm at or before `before`, earliest
+	/// first. Returns `Vec<(tn_id, cal_id, uid, recurrence_id, next_alarm_at)>`, the last being
+	/// the stored value (for `replace_calendar_next_alarm`).
+	async fn list_due_calendar_alarms(
+		&self,
+		before: Timestamp,
+		limit: u32,
+	) -> ClResult<Vec<(TnId, u64, Box<str>, Option<Timestamp>, Timestamp)>>;
+
+	/// Cross-tenant: up to `limit` live VEVENT rows whose blob has a VALARM but whose
+	/// `next_alarm_at` was never evaluated (NULL). Returns `Vec<(tn_id, cal_id, uid, recurrence_id)>`.
+	async fn list_calendar_objects_needing_alarm_backfill(
+		&self,
+		limit: u32,
+	) -> ClResult<Vec<(TnId, u64, Box<str>, Option<Timestamp>)>>;
+
 	// Channel management
 	//*******************
 
@@ -4054,7 +4286,7 @@ mod tests {
 
 	#[test]
 	fn test_deserialize_list_action_options_with_multiple_statuses() {
-		let query = "status=confirmation,notification&type=POST,REPLY";
+		let query = "status=confirmation,rejected&type=POST,REPLY";
 		let opts: ListActionOptions =
 			serde_urlencoded::from_str(query).expect("should deserialize");
 
@@ -4062,7 +4294,7 @@ mod tests {
 		let statuses = opts.status.expect("status should be Some");
 		assert_eq!(statuses.len(), 2);
 		assert_eq!(statuses[0].as_str(), "C");
-		assert_eq!(statuses[1].as_str(), "N");
+		assert_eq!(statuses[1].as_str(), "X");
 
 		assert!(opts.typ.is_some());
 		let types = opts.typ.expect("type should be Some");

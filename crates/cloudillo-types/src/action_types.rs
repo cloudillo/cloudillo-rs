@@ -53,13 +53,13 @@ pub mod status {
 	/// Used for: CONN requests without mutual, FSHR file shares
 	pub const CONFIRMATION: char = 'C';
 
-	/// Notification - Auto-processed, informational only
-	/// Used for: mutual CONN auto-accepted, REACT notifications
-	pub const NOTIFICATION: char = 'N';
-
-	/// Deleted/Rejected - Action was rejected or deleted
-	/// Used for: rejected requests, deleted content
+	/// Deleted - Action was deleted
+	/// Used for: deleted content
 	pub const DELETED: char = 'D';
+
+	/// Rejected - A confirmation action the recipient declined
+	/// Used for: rejected CONN requests, FSHR shares, invitations
+	pub const REJECTED: char = 'X';
 
 	/// Draft - Action is a draft, not yet published
 	/// Used for: drafts that can be edited before publishing

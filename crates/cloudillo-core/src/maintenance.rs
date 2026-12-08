@@ -88,9 +88,14 @@ impl Task<App> for DbMaintenanceTask {
 			warn!(error = %e, "db_maintenance: FTS merge failed");
 		}
 
-		match app.meta_adapter.prune_notifications(Timestamp::from_now(-7 * 86400)).await {
-			Ok(n) => debug!(pruned = n, "db_maintenance: notification log pruned"),
-			Err(e) => warn!(error = %e, "db_maintenance: notification log prune failed"),
+		// Read/archived rows after 30 days, unread after 90; rows awaiting a response (`C`) stay.
+		match app
+			.meta_adapter
+			.prune_notifications(Timestamp::from_now(-30 * 86400), Timestamp::from_now(-90 * 86400))
+			.await
+		{
+			Ok(n) => debug!(pruned = n, "db_maintenance: notifications pruned"),
+			Err(e) => warn!(error = %e, "db_maintenance: notification prune failed"),
 		}
 
 		let report = match app.meta_adapter.reclaim_space(min_free_pct).await {
@@ -134,7 +139,7 @@ impl Task<App> for DbMaintenanceTask {
 		// minutes usually has nobody connected any more, and a dropped message
 		// must not fail the task.
 		if let Some(tn_id) = self.notify_tn {
-			let data = match report {
+			let data = match &report {
 				Some(r) => serde_json::json!({
 					"ok": true,
 					"vacuumed": r.vacuumed,
@@ -144,7 +149,12 @@ impl Task<App> for DbMaintenanceTask {
 				}),
 				None => serde_json::json!({ "ok": false }),
 			};
+			let summary = report.as_ref().map(|r| {
+				if r.vacuumed { "Database compacted" } else { "Database optimized" }.to_owned()
+			});
 			crate::ws_broadcast::notify_tenant(app, tn_id, "dbMaintenanceDone", data).await;
+			crate::notify::notify_system_task(app, tn_id, "maintenance", report.is_some(), summary)
+				.await;
 		}
 		Ok(())
 	}

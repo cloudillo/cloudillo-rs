@@ -245,6 +245,30 @@ pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 			.build()?,
 	)?;
 
+	// Auto-accept of incoming file shares (FSHR `on_receive`): connections | manual | all
+	registry.register(
+		SettingDefinition::builder("file.share_accept")
+			.description(
+				"Auto-accept incoming file shares: connections, manual or all. \
+				 'connections' accepts shares from active connections; on a community only \
+				 from connected members holding moderator or higher",
+			)
+			.default(SettingValue::String("manual".into()))
+			.scope(SettingScope::Tenant)
+			.permission(PermissionLevel::User)
+			.validator(|v| match v {
+				SettingValue::String(s)
+					if matches!(s.as_str(), "connections" | "manual" | "all") =>
+				{
+					Ok(())
+				}
+				_ => Err(Error::ValidationError(
+					"file.share_accept must be one of: connections, manual, all".into(),
+				)),
+			})
+			.build()?,
+	)?;
+
 	Ok(())
 }
 

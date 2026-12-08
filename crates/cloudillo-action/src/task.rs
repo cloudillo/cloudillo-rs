@@ -671,7 +671,7 @@ async fn create_ephemeral_action(
 		flags: action.flags.as_deref(),
 		x: action.x.as_ref(),
 	};
-	let _result = forward::forward_outbound_action(app, tn_id, &params).await;
+	forward::forward_action(app, tn_id, &params).await;
 
 	// Never stored, so `ActionDeliveryTask` (loads the token from the DB) can't carry it.
 	// Fire-and-forget: a presence hint is worthless by the time a retry would land.
@@ -731,6 +731,9 @@ pub struct ActionCreatorTask {
 	actor_id_tag: Option<Box<str>>,
 	a_id: u64,
 	action: CreateAction,
+	/// Set by [`DraftPublishTask`]: a scheduled/draft publish, reported as `action.published`.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	scheduled: bool,
 }
 
 impl ActionCreatorTask {
@@ -741,7 +744,14 @@ impl ActionCreatorTask {
 		a_id: u64,
 		action: CreateAction,
 	) -> Arc<Self> {
-		Arc::new(Self { tn_id, id_tag, actor_id_tag: Some(actor_id_tag), a_id, action })
+		Arc::new(Self {
+			tn_id,
+			id_tag,
+			actor_id_tag: Some(actor_id_tag),
+			a_id,
+			action,
+			scheduled: false,
+		})
 	}
 
 	/// The profile whose publication authority governs this action's attachments.
@@ -967,6 +977,15 @@ impl Task<App> for ActionCreatorTask {
 			ProcessingContext::Outbound { temp_id: Some(temp_id.into()) },
 		)
 		.await?;
+
+		if self.scheduled {
+			let data = serde_json::json!({ "type": self.action.typ });
+			let n = cloudillo_core::notify::NewNotification {
+				ref_: Some(action_id.clone()),
+				..cloudillo_core::notify::NewNotification::system("action.published", data, None)
+			};
+			cloudillo_core::notify::notify(app, self.tn_id, n).await;
+		}
 
 		info!("← ACTION.CREATED: {} type={}", action_id, self.action.typ);
 		Ok(())
@@ -1238,13 +1257,14 @@ impl Task<App> for DraftPublishTask {
 		let file_deps =
 			collect_file_deps(app, self.tn_id, current_action.attachments.as_ref()).await?;
 		let actor = self.actor_id_tag.clone().unwrap_or_else(|| self.id_tag.clone());
-		let task = ActionCreatorTask::new(
-			self.tn_id,
-			self.id_tag.clone(),
-			actor,
-			self.a_id,
-			current_action,
-		);
+		let task = Arc::new(ActionCreatorTask {
+			tn_id: self.tn_id,
+			id_tag: self.id_tag.clone(),
+			actor_id_tag: Some(actor),
+			a_id: self.a_id,
+			action: current_action,
+			scheduled: true,
+		});
 		app.scheduler
 			.task(task)
 			.key(format!("{},{}", self.tn_id, self.a_id))

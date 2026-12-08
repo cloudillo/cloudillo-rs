@@ -5,6 +5,7 @@
 
 use crate::prelude::*;
 use cloudillo_core::app::AppState;
+use cloudillo_core::notify::NewNotification;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -129,13 +130,39 @@ pub struct HookResult {
 	/// action to `'A'` (active) so untouched actions go live and remain
 	/// queryable by fan-out/broadcast/filter (`status=['A']`). A hook sets
 	/// this to declare a different resting status (e.g. `'C'` confirmation,
-	/// `'D'` rejected) which the pipeline writes once after processing.
+	/// `'X'` rejected) which the pipeline writes once after processing.
 	pub status: Option<char>,
+
+	/// Inbox notification to create for the tenant. The inbound pipeline passes it to
+	/// `cloudillo_core::notify::notify` after the resting-status write; ignored outbound.
+	#[serde(skip)]
+	pub notify: Option<NewNotification>,
 }
 
 impl Default for HookResult {
 	fn default() -> Self {
-		Self { vars: HashMap::new(), continue_processing: true, return_value: None, status: None }
+		Self {
+			vars: HashMap::new(),
+			continue_processing: true,
+			return_value: None,
+			status: None,
+			notify: None,
+		}
+	}
+}
+
+impl HookContext {
+	/// An inbox notification about this action: `ref` = the action id, `actor` = its issuer
+	/// (`render_push` titles read it), no role filter, no group key.
+	pub fn notification(&self, kind: &str, data: serde_json::Value) -> NewNotification {
+		NewNotification {
+			kind: kind.into(),
+			ref_: Some(self.action_id.as_str().into()),
+			actor: Some(self.issuer.as_str().into()),
+			for_role: None,
+			data,
+			group_key: None,
+		}
 	}
 }
 
@@ -565,6 +592,7 @@ mod tests {
 		assert!(result.continue_processing);
 		assert!(result.return_value.is_none());
 		assert!(result.status.is_none());
+		assert!(result.notify.is_none());
 	}
 
 	#[test]

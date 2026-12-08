@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use sqlx::{Row, SqlitePool};
 
-use crate::utils::{Db, collect_res, inspect, map_res, push_patch};
+use crate::utils::{Db, begin_write, collect_res, inspect, map_res, push_patch};
 use cloudillo_types::meta_adapter::{
 	ListProfileOptions, Profile, ProfileBadgeRow, ProfileConnectionStatus, ProfileData,
 	ProfileRelation, ProfileStatus, ProfileTrust, ProfileType, PublicProfileRow,
@@ -472,7 +472,7 @@ pub(crate) async fn replace_badges(
 	rows: &[ProfileBadgeRow],
 ) -> ClResult<()> {
 	let id_tag = normalize_id_tag(id_tag);
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	sqlx::query("DELETE FROM profile_badges WHERE tn_id = ? AND id_tag = ?")
 		.bind(tn_id.0)
 		.bind(id_tag.as_ref())
@@ -651,7 +651,7 @@ pub(crate) async fn upsert(
 	fields: &UpsertProfileFields,
 ) -> ClResult<UpsertResult> {
 	let id_tag = normalize_id_tag(id_tag);
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	// Resolve INSERT values from Patch. Note: `Patch::Null` and
 	// `Patch::Undefined` collapse to the same column default here — the
@@ -977,7 +977,7 @@ pub(crate) async fn delete_expired_unknown_profiles(
 	idle_secs: i64,
 	limit: u32,
 ) -> ClResult<u64> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	// The reference exclusion is uncorrelated, so SQLite builds it once per call. Its
 	// `IS NOT NULL` filters matter: a NULL inside `NOT IN` makes the test NULL for every row.
 	let id_tags: Vec<Box<str>> = sqlx::query_scalar(concat!(

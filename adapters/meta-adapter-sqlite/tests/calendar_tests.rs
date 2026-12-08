@@ -164,3 +164,43 @@ async fn split_calendar_object_series_forks_atomically() {
 	assert_eq!(overrides.len(), 1);
 	assert_eq!(overrides[0].extracted.recurrence_id, Some(early_rid));
 }
+
+/// `replace_calendar_next_alarm` writes only while the stored value matches; the due query
+/// returns the stored value.
+#[tokio::test]
+async fn replace_calendar_next_alarm_compares_and_sets() {
+	let (adapter, _temp) = create_test_adapter().await;
+	let tn_id = TnId(1);
+	adapter.create_tenant(tn_id, "alice").await.expect("create tenant");
+	let cal = adapter
+		.create_calendar(tn_id, &CreateCalendarData { name: "Work".into(), ..Default::default() })
+		.await
+		.expect("create calendar");
+	let ext = CalendarObjectExtracted { component: "VEVENT".into(), ..Default::default() };
+	let (c, uid) = (cal.cal_id, "alarm-uid");
+	adapter
+		.upsert_calendar_object(tn_id, c, uid, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", "e", &ext)
+		.await
+		.expect("insert");
+	let (t1, t2, t3) = (Timestamp(1_000), Timestamp(2_000), Timestamp(3_000));
+	adapter.set_calendar_next_alarm(tn_id, c, uid, None, Some(t1)).await.unwrap();
+
+	let due = adapter.list_due_calendar_alarms(Timestamp(1_500), 10).await.unwrap();
+	assert_eq!(due.len(), 1);
+	assert_eq!(due[0].4, t1, "the due query did not return the stored time");
+
+	let ok = adapter
+		.replace_calendar_next_alarm(tn_id, c, uid, None, Some(t2), Some(t3))
+		.await;
+	assert!(!ok.unwrap(), "a wrong expected value updated the row");
+	let due = adapter.list_due_calendar_alarms(Timestamp(1_500), 10).await.unwrap();
+	assert_eq!(due[0].4, t1, "a wrong expected value changed the row");
+
+	let ok = adapter
+		.replace_calendar_next_alarm(tn_id, c, uid, None, Some(t1), Some(t2))
+		.await;
+	assert!(ok.unwrap(), "the right expected value did not update the row");
+	assert!(adapter.list_due_calendar_alarms(Timestamp(1_500), 10).await.unwrap().is_empty());
+	let due = adapter.list_due_calendar_alarms(Timestamp(2_500), 10).await.unwrap();
+	assert_eq!(due[0].4, t2);
+}

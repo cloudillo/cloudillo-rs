@@ -94,10 +94,19 @@ pub struct GcTask {
 }
 
 /// Fire-and-forget `gcDone` broadcast to a [`GC_WAITERS`] snapshot; a dropped message must
-/// not fail the task.
+/// not fail the task. A finished (not skipped) run also leaves a `system.task` notification.
 async fn notify_gc_done(app: &App, waiters: Vec<TnId>, data: serde_json::Value) {
+	let skipped = data.get("skipped").is_some();
+	let ok = data["ok"].as_bool().unwrap_or(false);
+	let summary = data["filesDeleted"].as_u64().map(|files| {
+		let blobs = data["blobsDeleted"].as_u64().unwrap_or(0);
+		format!("{files} files, {blobs} blobs deleted")
+	});
 	for tn_id in waiters {
 		cloudillo_core::ws_broadcast::notify_tenant(app, tn_id, "gcDone", data.clone()).await;
+		if !skipped {
+			cloudillo_core::notify::notify_system_task(app, tn_id, "gc", ok, summary.clone()).await;
+		}
 	}
 }
 

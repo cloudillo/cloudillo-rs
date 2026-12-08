@@ -9,7 +9,7 @@
 //! stored — and its key has already retired the older badge — so it cannot reject one.
 //! - [`check_issue`]: `handler::post_action` on the issuing community
 //! - [`check_inbound`]: `process.rs` step 5c on the receiving person
-//! - on_receive: rests at 'N' (notification); `process.rs` drops the cached `/me` once that
+//! - on_receive: rests at 'A' (default); `process.rs` drops the cached `/me` once that
 //!   status is written
 //!
 //! No downgrade. A viewer accepts any validly signed badge until its `exp` (at most
@@ -102,11 +102,14 @@ pub(crate) async fn check_inbound(app: &App, tn_id: TnId, action: &ActionToken) 
 	Ok(())
 }
 
-/// BDG on_receive: rest at 'N' so it shows as a notification (dismiss moves it to 'A').
+/// BDG on_receive: rest at 'A' (default); its inbox entry is a notification row, not a status.
 /// The cached `/me` is dropped by `process.rs` after this status is written, not here: an
 /// invalidation before the write would let a `/me` rebuild miss the new badge.
-pub async fn on_receive(_app: App, _context: HookContext) -> ClResult<HookResult> {
-	Ok(HookResult { status: Some('N'), ..Default::default() })
+pub async fn on_receive(_app: App, context: HookContext) -> ClResult<HookResult> {
+	Ok(HookResult {
+		notify: Some(context.notification("action.BDG", serde_json::json!({}))),
+		..Default::default()
+	})
 }
 
 /// BDG `before_create`: a stored badge retires the older one by key, so issuing is judged

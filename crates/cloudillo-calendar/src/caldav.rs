@@ -34,7 +34,7 @@ use cloudillo_dav::{
 };
 use cloudillo_types::meta_adapter::ListCalendarObjectOptions;
 
-use crate::{ical, types::CalendarObjectInput};
+use crate::ical;
 
 const PRINCIPAL_PATH: &str = "/dav/principal/";
 const CALENDARS_PATH: &str = "/dav/calendars/";
@@ -587,7 +587,7 @@ async fn put_resource(
 	// Store the client-supplied iCalendar blob verbatim on the master row — round-trip
 	// fidelity matters for VALARM / VTIMEZONE / X-* properties we don't model. Recurrence
 	// overrides (additional VEVENTs with RECURRENCE-ID under the same UID) get their own
-	// rows with generated per-override blobs so REST endpoints can list and edit them.
+	// rows with per-override blobs so REST endpoints can list and edit them.
 	let Some((extracted, parsed_uid, _warnings)) = ical::parse(&ical_text) else {
 		return plain_error(StatusCode::BAD_REQUEST, "malformed iCalendar");
 	};
@@ -612,24 +612,20 @@ async fn put_resource(
 		return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "db error");
 	}
 
-	// Second pass: write one row per override VEVENT. Each override gets a standalone
-	// single-VEVENT VCALENDAR blob (loses external VTIMEZONE references, but the override's
-	// DTSTART is stored as unix-seconds, so that's only a cosmetic loss for GETs of the
-	// override in isolation — the master's blob still carries the full context).
-	let (all_inputs, _) = ical::parse_all_to_inputs(&ical_text);
-	for input in all_inputs {
-		if input.recurrence_id.is_none() {
-			continue;
-		}
-		if input.uid.as_deref() != Some(uid) && input.uid.is_some() {
-			continue;
-		}
-		let override_blob =
-			ical::generate(&CalendarObjectInput { uid: Some(uid.to_string()), ..input });
-		let override_etag = ical::etag_of(&override_blob);
-		let Some((override_extracted, _, _)) = ical::parse(&override_blob) else {
+	// Second pass: write one row per override VEVENT. Each override's raw lines go into a
+	// standalone VCALENDAR together with the calendar's VTIMEZONEs, so TZIDs (and with them
+	// the alarm scan's local times) survive and GETs of the override resolve on their own.
+	let mut override_rids = Vec::new();
+	let mut new_rids = std::collections::HashSet::new();
+	for override_blob in ical::split_overrides(&ical_text) {
+		let Some((override_extracted, override_uid, _)) = ical::parse(&override_blob) else {
 			continue;
 		};
+		new_rids.extend(override_extracted.recurrence_id.map(|t| t.0));
+		if override_uid.as_deref().is_some_and(|u| u != uid) {
+			continue;
+		}
+		let override_etag = ical::etag_of(&override_blob);
 		if let Err(e) = app
 			.meta_adapter
 			.upsert_calendar_object(
@@ -643,7 +639,26 @@ async fn put_resource(
 			.await
 		{
 			warn!("CalDAV put: override upsert failed: {:?}", e);
+		} else {
+			override_rids.extend(override_extracted.recurrence_id);
 		}
+	}
+	// Overrides the old blob carried and the new one drops are gone. Only those: rows added
+	// through the REST exception endpoints are not in the blob.
+	let old_rids = existing
+		.iter()
+		.flat_map(|e| ical::split_overrides(&e.ical))
+		.filter_map(|b| ical::parse(&b).and_then(|(x, _, _)| x.recurrence_id));
+	for rid in old_rids.filter(|r| !new_rids.contains(&r.0)).collect::<Vec<_>>() {
+		match app.meta_adapter.delete_calendar_object_override(tn_id, cal_id, uid, rid).await {
+			Ok(()) | Err(Error::NotFound) => {}
+			Err(e) => warn!("CalDAV put: stale override delete failed: {:?}", e),
+		}
+	}
+	// Arm after all overrides are stored, so the master sees its full exclusion set.
+	crate::task::arm(app, tn_id, cal_id, uid, None).await;
+	for rid in override_rids {
+		crate::task::arm(app, tn_id, cal_id, uid, Some(rid)).await;
 	}
 
 	let status = if existing.is_some() { StatusCode::NO_CONTENT } else { StatusCode::CREATED };

@@ -227,6 +227,18 @@ impl<T> Db<T> for Result<T, sqlx::Error> {
 	}
 }
 
+/// Begin a write transaction with `BEGIN IMMEDIATE`, taking the write lock up front.
+///
+/// A deferred `BEGIN` that reads and then writes gets an instant `SQLITE_BUSY` when another
+/// connection holds the write lock: SQLite skips the busy handler on a read→write upgrade.
+/// Taking the lock at `BEGIN` waits out `busy_timeout` instead, e.g. for a write connection
+/// still rolling back after its task was dropped mid-transaction.
+pub(crate) async fn begin_write(
+	db: &sqlx::SqlitePool,
+) -> ClResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
+	db.begin_with("BEGIN IMMEDIATE").await.db()
+}
+
 /// Map a single-row query result, translating SQL errors to ClResult
 pub(crate) fn map_res<T, F>(row: Result<SqliteRow, sqlx::Error>, f: F) -> ClResult<T>
 where

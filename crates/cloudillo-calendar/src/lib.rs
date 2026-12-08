@@ -8,9 +8,11 @@
 //! the stored VCALENDAR blob verbatim, preserving any custom properties (VALARM, VTIMEZONE,
 //! custom X-* fields) across sync.
 
+pub mod alarm;
 pub mod caldav;
 pub mod handler;
 pub mod ical;
+pub mod task;
 pub mod types;
 
 // vim: ts=4

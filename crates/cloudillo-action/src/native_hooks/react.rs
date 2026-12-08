@@ -147,13 +147,28 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 		return Ok(HookResult::default());
 	};
 
+	// `action.REACT` (group `react:<subject>`, data `{root}`) when someone else reacts to
+	// content the tenant authored, on any host. Not for DEL, nor in a muted thread.
+	let root_id = subject_action.root_id.as_deref().unwrap_or(subject_id.as_str());
+	let notify = if context.subtype.as_deref() != Some("DEL")
+		&& context.issuer != context.tenant_tag
+		&& *subject_action.issuer.id_tag == *context.tenant_tag
+		&& !super::cmnt::thread_muted(&app, tn_id, root_id).await
+	{
+		let mut n = context.notification("action.REACT", serde_json::json!({ "root": root_id }));
+		n.group_key = Some(format!("react:{subject_id}").into());
+		Some(n)
+	} else {
+		None
+	};
+
 	if !owns_subject(&subject_action, &context.tenant_tag) {
 		tracing::debug!(
 			"REACT on_receive: Subject {} not owned by us ({}) — skipping count update (non-authoritative for subject — STAT mirror path will handle counters)",
 			subject_id,
 			context.tenant_tag
 		);
-		return Ok(HookResult::default());
+		return Ok(HookResult { notify, ..Default::default() });
 	}
 
 	// Count active reactions per type for the subject
@@ -188,18 +203,17 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 			subject_id,
 			e
 		);
-		return Ok(HookResult::default());
+		return Ok(HookResult { notify, ..Default::default() });
 	}
 
 	emit_stat_for_subject(&app, tn_id, &context.tenant_tag, subject_id, context.effects).await;
 
 	// The post author (we host the subject) auto-tracks their own thread (coalesce).
 	if context.subtype.as_deref() != Some("DEL") {
-		let root_id = subject_action.root_id.as_deref().unwrap_or(subject_id.as_str());
 		super::auto_track_root(&app, tn_id, root_id, "REACT on_receive").await;
 	}
 
-	Ok(HookResult::default())
+	Ok(HookResult { notify, ..Default::default() })
 }
 
 // vim: ts=4

@@ -687,11 +687,8 @@ async fn process_inbound_action_token_inner(
 	//
 	// The status is whatever the `on_receive` hook declared via
 	// `HookResult.status`, defaulting to 'A' (active) when the hook had no
-	// opinion. This is the single authoritative write: the hooks no longer
-	// set the current action's status directly, so this no longer clobbers a
-	// confirmation ('C') / rejected ('D') status the hook intended (the bug
-	// where INVT invitee copies ended at 'A' instead of 'C'). The write is
-	// idempotent on repeated verifier runs.
+	// opinion. The single authoritative write: hooks never set the current action's status,
+	// so a 'C' / 'X' the hook declared survives. Idempotent on repeated verifier runs.
 	// Endorse before the final status write: a failure leaves the row at 'V', so the
 	// verifier retries. Only an accepted action is endorsed, never an aborted or rejected one.
 	if let Some((us, role)) = &relay
@@ -713,6 +710,13 @@ async fn process_inbound_action_token_inner(
 	// A badge is served by `/me` once at its resting status: drop a body rebuilt meanwhile.
 	if is_badge_type(&action.t) {
 		app.profile_me.invalidate(tn_id);
+	}
+	// The hook's inbox notification, now that the row rests at its final status. Logged
+	// inside `notify`; never fails the pipeline. Backfill replays notify nothing.
+	if let Some(n) = result.notify
+		&& ctx.effects().notify
+	{
+		cloudillo_core::notify::notify(app, tn_id, n).await;
 	}
 	// The 'V' → 'A' transition is where a federated action becomes searchable;
 	// the earlier 'P'/'V' writes never were. A relayed hatted action is not: it is addressed
@@ -1553,21 +1557,20 @@ async fn store_inbound_action(app: &App, ctx: &InboundActionContext<'_>) -> ClRe
 				// verifying (typical for a verifier-task retry whose previous run
 				// failed during attachment sync), fall through and rerun the rest
 				// of the pipeline so it can finally activate.
-				let existing = app.meta_adapter.get_action(ctx.tn_id, ctx.action_id).await?;
-				match existing.as_ref().and_then(|a| a.status.as_deref()) {
+				// `get_action` hides deleted ('D') and rejected ('X') rows: a replayed token for
+				// either must not resume the pipeline.
+				let Some(existing) = app.meta_adapter.get_action(ctx.tn_id, ctx.action_id).await?
+				else {
+					debug!("  inbound action {} already deleted/rejected, skipping", ctx.action_id);
+					return Ok(false);
+				};
+				match existing.status.as_deref() {
 					Some("A") => {
 						debug!("  duplicate inbound action {} already active", ctx.action_id);
 						return Ok(false);
 					}
 					Some("V" | "P") | None => {
 						debug!("  resuming pending inbound action {}", ctx.action_id);
-					}
-					Some("D") => {
-						debug!(
-							"  inbound action {} already superseded/deleted, skipping",
-							ctx.action_id
-						);
-						return Ok(false);
 					}
 					Some(other) => {
 						debug!(
@@ -1716,7 +1719,7 @@ async fn forward_inbound_action_to_websocket(
 ) {
 	use crate::forward::{self, ForwardActionParams};
 
-	// Push and email fire only as the offline fallback of the live send.
+	// Ephemeral actions are live-only.
 	if !effects.live {
 		return;
 	}
@@ -1754,241 +1757,15 @@ async fn forward_inbound_action_to_websocket(
 
 	let result = forward::forward_inbound_action(app, tn_id, &params).await;
 
-	if result.delivered {
+	if result > 0 {
 		debug!(
 			action_id = %action_id,
 			action_type = %action.t,
-			connections = %result.connection_count,
+			connections = result,
 			"Inbound action forwarded to WebSocket clients"
 		);
-	} else if result.user_offline {
-		debug!(
-			action_id = %action_id,
-			action_type = %action.t,
-			audience = ?action.aud,
-			"User offline - sending push notification"
-		);
-		// Send push notification for offline user
-		send_push_notification(
-			app,
-			tn_id,
-			action_id,
-			&action_type,
-			subtype.as_deref(),
-			&action.iss,
-			action.p.as_deref(),
-			action.c.as_ref(),
-			effects,
-		)
-		.await;
-		// Offline email notification (presence-suppressed + throttled in the
-		// helper). The recipient is always this node's own tenant, derived inside
-		// the helper.
-		deliver_notification_email(
-			app,
-			tn_id,
-			action_id,
-			&action_type,
-			subtype.as_deref(),
-			&action.iss,
-			action.p.as_deref(),
-			action.c.as_ref(),
-			effects,
-		)
-		.await;
 	}
-}
-
-/// Schedule a deferred offline email notification for an action. Types whose
-/// per-type `notify.email.<type>` toggle is off are skipped. Rather than deciding
-/// at arrival whether the recipient "saw" the message, the email is *deferred* by
-/// a short grace window (`email.presence_suppress_minutes`) and the presence
-/// check is re-run at fire time inside `EmailSenderTask::run`: if the recipient
-/// has been present at/after the action's arrival instant by then, they had the
-/// live in-app notification and the email is suppressed; otherwise it sends.
-/// `NotifyGuard.present_since` is set to *now* here (the synchronous inbound
-/// forward path runs at node arrival time), so a federated action created long
-/// before it arrived is not wrongly suppressed for a user who was online before
-/// arrival but offline at fire time. Notifications are never silently dropped —
-/// either the recipient demonstrably caught up, or the email fires.
-///
-/// For offline recipients a grouped throttle then applies: the notifiable types
-/// bucket into three urgency groups (`direct` / `engagement` / `social`), each
-/// throttled independently via its own `tenants.notify_email_<group>_at`
-/// watermark. An event sends iff the group has never emailed, or the user has
-/// been active since the last email (a fresh absence), or the
-/// `email.throttle_hours` cooldown has elapsed. Both the throttle *check* and the
-/// watermark *stamp* happen at fire time in `EmailSenderTask::run` (not here at
-/// schedule time), so a grace-window burst of same-group actions yields one email
-/// per group rather than one per action, and a deferred-then-suppressed email
-/// never blocks a later genuine one. This yields one email per group at the start
-/// of each absence, plus at most one more per window if the user stays away.
-///
-/// This is a primitive-parameter helper shared by the two *inbound* forward
-/// paths (`forward_inbound_action_to_websocket` and the guarded
-/// `post_store::forward_to_websocket` branch). The recipient is always this
-/// node's own tenant — the helper derives it from the tenant row it loads for
-/// presence/throttle, so callers pass only `tn_id`. Notifying a *different*
-/// tenant is forbidden; that tenant is emailed by its own node's inbound path.
-/// `issuer` is the token issuer (the action author), `parent_id` its parent (a MSG's CONV).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn deliver_notification_email(
-	app: &App,
-	tn_id: TnId,
-	action_id: &str,
-	action_type: &str,
-	subtype: Option<&str>,
-	issuer: &str,
-	parent_id: Option<&str>,
-	content: Option<&serde_json::Value>,
-	effects: Effects,
-) {
-	use crate::forward::{get_email_setting_key, is_email_notifiable};
-
-	if !effects.notify {
-		return;
-	}
-
-	// Admit every type with a per-type setting key; skip DEL/unknown.
-	if !is_email_notifiable(action_type, subtype) {
-		return;
-	}
-
-	// Master switch + per-type toggle. Both are keyed on `tn_id` only, so they run
-	// before the meta `read_tenant` and the email-address resolution: on the common
-	// disabled path (email notifications default off) this avoids both a meta DB
-	// read and an auth-adapter round-trip on every offline inbound action.
-	if !app.settings.get_bool(tn_id, "notify.email").await.unwrap_or(false) {
-		return;
-	}
-	if !app
-		.settings
-		.get_bool(tn_id, get_email_setting_key(action_type))
-		.await
-		.unwrap_or(false)
-	{
-		return; // type disabled
-	}
-
-	// Thread mute: if the recipient has muted this thread (`notify = 'M'` on the
-	// cached root action's reader-state row; an expired `notifyUntil` reads as
-	// unset), suppress engagement emails. Best-effort — on a missing row or read
-	// error, fall through and notify.
-	if matches!(action_type, "CMNT" | "REACT")
-		&& let Ok(Some(av)) = app.meta_adapter.get_action(tn_id, action_id).await
-	{
-		let root_id = av.root_id.as_deref().unwrap_or(action_id);
-		if let Ok(Some(root)) = app.meta_adapter.get_action(tn_id, root_id).await
-			&& root.reader_state.as_ref().and_then(|r| r.notify) == Some('M')
-		{
-			return;
-		}
-	}
-
-	// Conversation mute (DM: peer profile row, group: local CONV row).
-	if action_type == "MSG"
-		&& msg_notify_gate(app, tn_id, issuer, parent_id, content).await == MsgNotify::Suppress
-	{
-		return;
-	}
-
-	// The recipient is always this node's own tenant. The tenant row also carries
-	// the presence (`last_seen_at`) and throttle watermarks used below, so we load
-	// it once here and derive the recipient id_tag from it.
-	let tenant = match app.meta_adapter.read_tenant(tn_id).await {
-		Ok(t) => t,
-		Err(e) => {
-			warn!(tn_id = tn_id.0, error = %e, "notification email: failed to read tenant");
-			return;
-		}
-	};
-	let recipient_id_tag: &str = tenant.id_tag.as_ref();
-
-	// Never notify someone about their own action (e.g. a self-audience POST
-	// published while offline).
-	if recipient_id_tag == issuer {
-		return;
-	}
-
-	// Recipient email address (from the auth adapter).
-	let profile = match app.auth_adapter.read_tenant(recipient_id_tag).await {
-		Ok(profile) => profile,
-		Err(e) => {
-			warn!(recipient = recipient_id_tag, error = %e, "notification email: failed to read auth tenant");
-			return;
-		}
-	};
-	let Some(to) = profile.email else {
-		debug!(recipient = recipient_id_tag, "notification email: recipient has no email address");
-		return;
-	};
-	let to = to.to_string();
-
-	// Defer-and-recheck instead of drop. We no longer decide at arrival whether
-	// the recipient "saw" the message. We always defer the email by the full grace
-	// window from now and let the email task re-check presence at fire time (see
-	// EmailSenderTask::run): if the recipient comes online and catches up on the
-	// in-app notification within the window, the email is suppressed; if they stay
-	// absent for the whole window, it sends.
-	let suppress_minutes = app
-		.settings
-		.get_int(tn_id, "email.presence_suppress_minutes")
-		.await
-		.unwrap_or(1);
-	let delay_seconds = suppress_minutes * 60;
-
-	// Resolve the throttle group only to carry it into `NotifyGuard`. The throttle
-	// decision itself is evaluated at fire time in `EmailSenderTask::run`, where
-	// the watermark is also stamped, so a grace-window burst of same-group actions
-	// yields one email rather than one per action.
-	let group = crate::forward::email_throttle_group(action_type);
-
-	let snippet = helpers::content_snippet(content);
-	// A notification is about activity in the recipient's own space, so it is
-	// branded with the recipient's id_tag (subject prefix + sender name), not the
-	// node's base tenant.
-	//
-	// The `link` (CTA) var is intentionally NOT set here: it requires an
-	// auth-adapter TLS-cert read and is injected at fire time by
-	// `EmailSenderTask::run`, so emails suppressed by the presence/throttle gates
-	// never pay for that read.
-	let vars = serde_json::json!({
-		"idTag": recipient_id_tag,
-		"actionType": action_type,
-		"actionLabel": crate::forward::notify_action_label(action_type),
-		"byIdTag": issuer,
-		"snippet": snippet,
-	});
-
-	// Build the fire-time guard. The throttle watermark is stamped on actual send
-	// (inside EmailSenderTask::run), not here at schedule time — a deferred email
-	// that gets suppressed at fire time must not block a later genuine
-	// notification.
-	let params = cloudillo_email::EmailTaskParams {
-		to,
-		subject: None, // from template frontmatter
-		template_name: "notification".to_string(),
-		template_vars: vars,
-		lang: None,
-		custom_key: Some(format!("email:notify:{}:{}", tn_id.0, action_id)),
-		from_name_override: Some(format!("Cloudillo | {}", recipient_id_tag.to_uppercase())),
-		delay_seconds: Some(delay_seconds),
-		notify_guard: Some(cloudillo_email::NotifyGuard {
-			recipient_id_tag: recipient_id_tag.to_string(),
-			present_since: cloudillo_types::types::Timestamp::now(),
-			throttle_group: group.map(str::to_string),
-		}),
-	};
-	if let Err(e) = cloudillo_email::EmailModule::schedule_email_task_with_key(
-		&app.scheduler,
-		&app.settings,
-		tn_id,
-		params,
-	)
-	.await
-	{
-		warn!(action_id = %action_id, error = %e, "Failed to schedule notification email");
-	}
+	// No offline push or email: ephemeral types (TYPING/ONLINE/AWAY) never notify.
 }
 
 /// How an inbound MSG may notify this node's tenant, per its conversation prefs.
@@ -1996,9 +1773,9 @@ pub(crate) async fn deliver_notification_email(
 pub(crate) enum MsgNotify {
 	/// Muted: no push, no email (WS live delivery still happens, tagged `notify: "none"`).
 	Suppress,
-	/// Notify as a plain message (`notify.push.message`).
+	/// Notify as a plain message (`notify.push.messages`).
 	Message,
-	/// Notify as a mention (`notify.push.mention`).
+	/// Notify as a mention (`notify.push.mentions`).
 	Mention,
 }
 
@@ -2040,114 +1817,6 @@ pub(crate) async fn msg_notify_gate(
 		Some('T') if !mention => MsgNotify::Suppress,
 		_ if mention => MsgNotify::Mention,
 		_ => MsgNotify::Message,
-	}
-}
-
-/// Send push notification for an action. Shared by the ephemeral inbound path and the
-/// stored inbound path (`post_store::forward_to_websocket`); `issuer`, `parent_id` and
-/// `content` are the action's own. MSG goes through [`msg_notify_gate`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn send_push_notification(
-	app: &App,
-	tn_id: TnId,
-	action_id: &str,
-	action_type: &str,
-	subtype: Option<&str>,
-	issuer: &str,
-	parent_id: Option<&str>,
-	content: Option<&serde_json::Value>,
-	effects: Effects,
-) {
-	use crate::forward::{get_push_setting_key, notification_path, should_push_notify};
-	use cloudillo_push::{NotificationPayload, log_notification, send_to_tenant};
-
-	if !effects.notify {
-		return;
-	}
-
-	// Check if this action type should trigger push notifications
-	if !should_push_notify(action_type, subtype) {
-		debug!(
-			action_id = %action_id,
-			action_type = %action_type,
-			"Action type does not trigger push notifications"
-		);
-		return;
-	}
-
-	// Conversation mute decides MSG (muted events are not even logged), and a mention
-	// switches to the mention toggle
-	let setting_key = if action_type == "MSG" {
-		match msg_notify_gate(app, tn_id, issuer, parent_id, content).await {
-			MsgNotify::Suppress => {
-				debug!(action_id = %action_id, "Notification suppressed by conversation mute");
-				return;
-			}
-			MsgNotify::Mention => "notify.push.mention",
-			MsgNotify::Message => get_push_setting_key(action_type),
-		}
-	} else {
-		get_push_setting_key(action_type)
-	};
-
-	// Build notification payload
-	let title = match action_type {
-		"MSG" => format!("Message from {issuer}"),
-		"CONN" => format!("Connection request from {issuer}"),
-		"FSHR" => format!("{issuer} shared a file"),
-		"CMNT" => format!("{issuer} commented"),
-		_ => format!("Notification from {issuer}"),
-	};
-
-	let body = content
-		.and_then(|c| c.as_str())
-		.map(|s| s.chars().take(100).collect::<String>())
-		.unwrap_or_default();
-
-	let payload = NotificationPayload {
-		title,
-		body,
-		path: Some(notification_path(action_type, action_id, issuer, parent_id)),
-		image: None,
-		tag: Some(action_type.to_string()),
-		seq: None,
-	};
-
-	// The push toggles only stop the outbound push; the event is still logged
-	let master_enabled = app.settings.get_bool(tn_id, "notify.push").await.unwrap_or(true);
-	let push = master_enabled && app.settings.get_bool(tn_id, setting_key).await.unwrap_or(true);
-	if !push {
-		debug!(
-			action_id = %action_id,
-			action_type = %action_type,
-			setting_key = %setting_key,
-			master_enabled,
-			"Push disabled, logging notification only"
-		);
-		log_notification(app, tn_id, &payload).await;
-		return;
-	}
-
-	// Log, then send to all subscriptions for this tenant
-	match send_to_tenant(app, tn_id, &payload).await {
-		Ok(count) => {
-			info!(
-				action_id = %action_id,
-				action_type = %action_type,
-				tn_id = %tn_id.0,
-				sent_count = %count,
-				"Push notification sent"
-			);
-		}
-		Err(e) => {
-			warn!(
-				action_id = %action_id,
-				action_type = %action_type,
-				tn_id = %tn_id.0,
-				error = %e,
-				"Failed to send push notification"
-			);
-		}
 	}
 }
 

@@ -9,12 +9,11 @@
 //! - Control flow (if, switch, foreach, return)
 //! - Data operations (set, get, merge)
 //! - Federation operations (broadcast, send)
-//! - Notification operations
 //! - Utility operations (log, abort)
 
 use super::expression::ExpressionEvaluator;
 use super::types::{Expression, Operation, UpdateValue};
-use cloudillo_core::{scheduler::RetryPolicy, ws_broadcast::BroadcastMessage};
+use cloudillo_core::scheduler::RetryPolicy;
 use cloudillo_types::meta_adapter;
 
 use crate::{delivery::ActionDeliveryTask, hooks::HookContext, prelude::*};
@@ -143,18 +142,6 @@ impl<'a> OperationExecutor<'a> {
 			}
 			Operation::SendToAudience { action_id, token, audience } => {
 				self.execute_send_to_audience(action_id, token, audience, context).await
-			}
-
-			// Notification operations
-			Operation::CreateNotification { user, r#type, action_id, priority } => {
-				self.execute_create_notification(
-					user,
-					r#type,
-					action_id,
-					priority.as_ref(),
-					context,
-				)
-				.await
 			}
 
 			// Utility operations
@@ -502,10 +489,10 @@ impl<'a> OperationExecutor<'a> {
 					} else if let Some(s) = value.as_str() {
 						let status_char = match s {
 							"confirmation" => 'C',
-							"notification" => 'N',
 							"active" => 'A',
 							"pending" => 'P',
 							"deleted" => 'D',
+							"rejected" => 'X',
 							other => {
 								return Err(Error::ValidationError(format!(
 									"unknown status value: {other}"
@@ -965,75 +952,6 @@ impl<'a> OperationExecutor<'a> {
 			action_id = %action_id_str,
 			audience = %audience_tag,
 			"DSL: sent action to audience"
-		);
-
-		Ok(())
-	}
-
-	// Notification Operations
-
-	async fn execute_create_notification(
-		&mut self,
-		user: &Expression,
-		notification_type: &Expression,
-		action_id: &Expression,
-		priority: Option<&Expression>,
-		context: &mut HookContext,
-	) -> ClResult<()> {
-		let user_val = self.evaluator.evaluate(user, context)?;
-		let type_val = self.evaluator.evaluate(notification_type, context)?;
-		let action_id_val = self.evaluator.evaluate(action_id, context)?;
-
-		let priority_val = if let Some(expr) = priority {
-			Some(self.evaluator.evaluate(expr, context)?)
-		} else {
-			None
-		};
-
-		// Extract string values
-		let Value::String(user_id) = user_val else {
-			return Err(Error::ValidationError("user must be a string".to_string()));
-		};
-
-		let Value::String(notification_type) = type_val else {
-			return Err(Error::ValidationError("notification_type must be a string".to_string()));
-		};
-
-		let Value::String(action_id_str) = action_id_val else {
-			return Err(Error::ValidationError("action_id must be a string".to_string()));
-		};
-
-		tracing::debug!(
-			"DSL: create_notification user={} type={} action_id={}",
-			user_id,
-			notification_type,
-			action_id_str
-		);
-
-		// Create notification data
-		let notification_data = serde_json::json!({
-			"type": notification_type,
-			"action_id": action_id_str,
-			"priority": priority_val,
-			"timestamp": std::time::SystemTime::now()
-				.duration_since(std::time::UNIX_EPOCH)
-				.unwrap_or_default()
-				.as_secs(),
-		});
-
-		// Send notification to user via direct messaging
-		let tn_id = context.tn_id;
-		let broadcast_msg =
-			BroadcastMessage::new("notification", notification_data, context.tenant_tag.clone());
-
-		let _ = self.app.broadcast.send_to_user(tn_id, &user_id, broadcast_msg).await;
-
-		tracing::info!(
-			tenant_id = %context.tn_id,
-			user = %user_id,
-			notification_type = %notification_type,
-			action_id = %action_id_str,
-			"DSL: sent notification"
 		);
 
 		Ok(())

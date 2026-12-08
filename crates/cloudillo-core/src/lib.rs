@@ -28,6 +28,7 @@ pub mod file_access;
 pub mod log;
 pub mod maintenance;
 pub mod middleware;
+pub mod notify;
 pub mod prelude;
 pub mod profile_keys;
 pub mod profile_me_cache;

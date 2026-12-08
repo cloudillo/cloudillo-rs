@@ -19,7 +19,11 @@ pub async fn on_receive(_app: App, context: HookContext) -> ClResult<HookResult>
 
 	// Rest at 'C' (confirmation) so it shows in the user's notification UI.
 	// The post-store pipeline (process.rs) writes this status once.
-	Ok(HookResult { status: Some('C'), ..Default::default() })
+	Ok(HookResult {
+		status: Some('C'),
+		notify: Some(context.notification("action.PRINVT", serde_json::json!({}))),
+		..Default::default()
+	})
 }
 
 // vim: ts=4

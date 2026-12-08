@@ -168,12 +168,12 @@ pub enum ActionLife {
 	Deleted,
 	/// Status `C` (pending confirmation).
 	Pending,
-	/// Status `N` — dismissable notification; dismissing turns it `A`.
-	Dismissed,
 	/// `@` draft, status `R`: no `action_id`, no token.
 	Draft,
 	/// `@` draft, status `S`, `created_at` = publish time (+1 day).
 	Scheduled,
+	/// Status `X` (rejected): curated only, not in the generated `lives`.
+	Rejected,
 }
 
 impl ActionLife {
@@ -182,9 +182,9 @@ impl ActionLife {
 			Self::Active => 'A',
 			Self::Deleted => 'D',
 			Self::Pending => 'C',
-			Self::Dismissed => 'N',
 			Self::Draft => 'R',
 			Self::Scheduled => 'S',
+			Self::Rejected => 'X',
 		}
 	}
 
@@ -944,7 +944,7 @@ fn action_specs(t: &Tenants) -> Vec<(ActionSpec, TnId)> {
 	use ActionShape::*;
 	// Container first: every Child points at an active tenant-issued container.
 	let shapes = [Container, Post, Child, HatRelayed, DirectAudience, OnContainer];
-	let lives = [Active, Deleted, Pending, Dismissed, Draft, Scheduled];
+	let lives = [Active, Deleted, Pending, Draft, Scheduled];
 	let mut out = Vec::new();
 	for (tn, is_club) in [(&t.alice, false), (&t.club, true)] {
 		for typ in shapes {
@@ -987,8 +987,6 @@ fn action_specs(t: &Tenants) -> Vec<(ActionSpec, TnId)> {
 	};
 	let (a, c) = (&t.alice, &t.club);
 	out.extend([
-		cur("cur-dismiss-owner", a, Issuer::Tenant, Dismissed, false),
-		cur("cur-dismiss-leader", c, Issuer::Tenant, Dismissed, false),
 		cur("cur-draft-patch", a, Issuer::Tenant, Draft, false),
 		cur("cur-draft-publish", a, Issuer::Tenant, Draft, false),
 		cur("cur-draft-publish-at", a, Issuer::Tenant, Draft, false),
@@ -1002,6 +1000,7 @@ fn action_specs(t: &Tenants) -> Vec<(ActionSpec, TnId)> {
 		cur("cur-aprv-target", c, Issuer::Remote, Pending, true),
 		cur("cur-accept-alice", a, Issuer::Remote, Pending, true),
 		cur("cur-reject-alice", a, Issuer::Remote, Pending, true),
+		cur("cur-rejected-alice", a, Issuer::Remote, Rejected, true),
 	]);
 	let (mut s, tn_id) = cur("cur-hatrelay-own", c, Issuer::Remote, Active, false);
 	s.typ = HatRelay;

@@ -89,8 +89,15 @@ impl Task<App> for ProfileResyncTask {
 	}
 }
 
+/// `profileResyncDone` WS message plus a `system.task` notification.
 async fn notify(app: &App, tn_id: TnId, data: serde_json::Value) {
+	let ok = data["ok"].as_bool().unwrap_or(false);
+	let summary = data["refreshed"].as_u64().map(|refreshed| {
+		let errors = data["errors"].as_u64().unwrap_or(0);
+		format!("{refreshed} profiles refreshed, {errors} errors")
+	});
 	cloudillo_core::ws_broadcast::notify_tenant(app, tn_id, "profileResyncDone", data).await;
+	cloudillo_core::notify::notify_system_task(app, tn_id, "resync", ok, summary).await;
 }
 
 /// POST /api/profiles/resync — schedule a full profile re-sync for the calling tenant.

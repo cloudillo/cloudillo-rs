@@ -112,9 +112,17 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 		return Ok(HookResult { status: Some('D'), ..Default::default() });
 	}
 
+	let mut notify = None;
 	match context.subtype.as_deref() {
 		None => {
 			info!("FLLW: {} started following {}", context.issuer, audience);
+			if context.issuer != context.tenant_tag
+				&& context.audience.as_deref().is_none_or(|a| a == context.tenant_tag)
+			{
+				let mut n = context.notification("action.FLLW", serde_json::json!({}));
+				n.group_key = Some("fllw".into());
+				notify = Some(n);
+			}
 
 			// Ensure issuer profile exists locally (sync from remote if needed)
 			// This ensures we have info about our new follower
@@ -156,7 +164,7 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 	// profile (set above), which is the single source of truth consumed by the
 	// broadcast path via `list_follower_tags`.
 
-	Ok(HookResult::default())
+	Ok(HookResult { notify, ..Default::default() })
 }
 
 // vim: ts=4

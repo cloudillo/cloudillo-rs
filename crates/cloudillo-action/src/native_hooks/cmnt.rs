@@ -30,6 +30,7 @@ use crate::hooks::{HookContext, HookResult};
 use crate::native_hooks::ownership::owns_subject;
 use crate::native_hooks::stat_emit::emit_stat_for_subject;
 use crate::prelude::*;
+use cloudillo_core::notify::NewNotification;
 use cloudillo_types::meta_adapter::{
 	ActionCountGroupBy, ActionView, ListActionOptions, UpdateActionDataOptions,
 };
@@ -139,6 +140,7 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 		super::auto_track_root(&app, tn_id, root_id, "CMNT on_receive").await;
 	}
 	stamp_reader_thread(&app, &context, &parent_action, parent_id).await;
+	let notify = comment_notification(&app, &context, &parent_action, parent_id).await;
 
 	if !owned {
 		tracing::debug!(
@@ -146,7 +148,7 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 			parent_id,
 			context.tenant_tag
 		);
-		return Ok(HookResult::default());
+		return Ok(HookResult { notify, ..Default::default() });
 	}
 
 	// Recompute the parent's comment stats from its live child rows — see the
@@ -177,12 +179,52 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 			parent_id,
 			e
 		);
-		return Ok(HookResult::default());
+		return Ok(HookResult { notify, ..Default::default() });
 	}
 
 	emit_stat_for_subject(&app, tn_id, &context.tenant_tag, parent_id, context.effects).await;
 
-	Ok(HookResult::default())
+	Ok(HookResult { notify, ..Default::default() })
+}
+
+/// `action.CMNT` notification (group `cmnt:<root>`, data `{root, snippet}`) when someone
+/// else comments on content the tenant authored — its own post on any host, or a reply to
+/// its own comment. Not for edits, deletes, or a thread the tenant muted.
+async fn comment_notification(
+	app: &App,
+	context: &HookContext,
+	parent_action: &ActionView,
+	parent_id: &str,
+) -> Option<NewNotification> {
+	if context.subtype.is_some()
+		|| context.issuer == context.tenant_tag
+		|| *parent_action.issuer.id_tag != *context.tenant_tag
+	{
+		return None;
+	}
+	let root_id = parent_action.root_id.as_deref().unwrap_or(parent_id);
+	if thread_muted(app, context.tn_id, root_id).await {
+		return None;
+	}
+	let mut n = context.notification(
+		"action.CMNT",
+		serde_json::json!({
+			"root": root_id,
+			"snippet": crate::helpers::content_snippet(context.content.as_ref()),
+		}),
+	);
+	n.group_key = Some(format!("cmnt:{root_id}").into());
+	Some(n)
+}
+
+/// The tenant muted the thread rooted at `root_id` (`notify = 'M'` on the root action's
+/// reader-state row; an expired `notifyUntil` reads as unset). Best-effort: `false` on a
+/// missing row or read error. Muted threads create no CMNT/REACT notification at all.
+pub(crate) async fn thread_muted(app: &App, tn_id: TnId, root_id: &str) -> bool {
+	matches!(
+		app.meta_adapter.get_action(tn_id, root_id).await,
+		Ok(Some(root)) if root.reader_state.as_ref().and_then(|r| r.notify) == Some('M')
+	)
 }
 
 /// Stamp the reader's thread row (`A:<root type>`, ref = the root action) with this

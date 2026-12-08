@@ -7,12 +7,12 @@ use std::collections::HashSet;
 
 use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 
-use crate::utils::{Db, collect_res, map_res, parse_str_list, push_patch};
+use crate::utils::{Db, begin_write, collect_res, map_res, parse_str_list, push_patch};
 use cloudillo_types::meta_adapter::{
 	BrokenReason, ContentInfo, CreateFile, CreatedFile, DeleteFileResult, EntryChange,
 	EntryChanges, EntryVersion, FileId, FileResolution, FileStatus, FileUserData, FileVariant,
 	FileView, ListFileOptions, MANAGED_PARENT_ID, MAX_PARENT_DEPTH, ProfileRef, ProfileType,
-	ROOT_PARENT_ID, SHARE_FILE_REF_TYPE, TRASH_PARENT_ID, UpdateFileOptions,
+	ROOT_PARENT_ID, SHARE_FILE_REF_TYPE, SHARED_PARENT_ID, TRASH_PARENT_ID, UpdateFileOptions,
 };
 use cloudillo_types::types::AccessLevel;
 use cloudillo_types::utils::normalize_id_tag;
@@ -527,7 +527,11 @@ pub(crate) async fn list(
 				query.push(" AND e.parent_id IS NULL");
 			}
 			push_drive_channel(&mut query, opts.channel.as_deref());
-		} else if recursive && parent_id != TRASH_PARENT_ID && parent_id != MANAGED_PARENT_ID {
+		} else if recursive
+			&& parent_id != TRASH_PARENT_ID
+			&& parent_id != MANAGED_PARENT_ID
+			&& parent_id != SHARED_PARENT_ID
+		{
 			// Every descendant: the parent is the folder itself or any folder below it. A
 			// subquery (not the `SUBTREE_CTE` statement prefix) so it composes with the builder.
 			query.push(" AND e.parent_id IN ");
@@ -535,7 +539,7 @@ pub(crate) async fn list(
 				q.push_bind(parent_id.as_str()).push(", 0");
 			});
 		} else {
-			// Specific folder (including "__trash__" / "__managed__" for those contents)
+			// Specific folder (including "__trash__" / "__managed__" / "__shared__" for those contents)
 			query.push(" AND e.parent_id=").push_bind(parent_id.as_str());
 		}
 	} else if opts.file_id.is_none() && !opts.sweep_all {
@@ -1231,7 +1235,7 @@ pub(crate) async fn create_sync_content(
 	content_type: &str,
 	x: Option<serde_json::Value>,
 ) -> ClResult<u64> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	let existing: Option<i64> =
 		sqlx::query_scalar("SELECT f_id FROM files WHERE tn_id=? AND file_id=?")
 			.bind(tn_id.0)
@@ -1343,7 +1347,7 @@ pub(crate) async fn create(
 	opts.upstream_tag = opts.upstream_tag.as_deref().map(|t| normalize_id_tag(t).into());
 	opts.owner_tag = opts.owner_tag.as_deref().map(|t| normalize_id_tag(t).into());
 
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	if opts.upstream_tag.is_some() {
 		let ref_file_id = opts
@@ -1523,7 +1527,7 @@ pub(crate) async fn create_variant<'a>(
 	f_id: u64,
 	opts: FileVariant<&'a str>,
 ) -> ClResult<&'a str> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	sqlx::query(
 		"SELECT 1 FROM files f WHERE f.tn_id=? AND f.f_id=? AND (f.preset='sync' \
 		 OR EXISTS (SELECT 1 FROM entries e WHERE e.f_id=f.f_id AND e.status='P') \
@@ -1596,7 +1600,7 @@ pub(crate) async fn finalize_file(
 	file_id: &str,
 ) -> ClResult<()> {
 	let f_id = f_id.cast_signed();
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	let current: Option<OptStr> =
 		sqlx::query_scalar("SELECT file_id FROM files WHERE tn_id=? AND f_id=?")
@@ -1979,7 +1983,7 @@ pub(crate) async fn create_pending_replace(
 	replaced_by: Option<&str>,
 	max_history_size: u64,
 ) -> ClResult<u64> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	let (e_id, cur_f_id, cur_file_id, file_tp) = entry_content(&mut tx, tn_id, entry_id).await?;
 	if file_tp.as_deref() != Some("BLOB") {
 		return Err(Error::ValidationError("only BLOB content can be replaced".into()));
@@ -2137,7 +2141,7 @@ pub(crate) async fn set_entry_version_name(
 	name: Option<&str>,
 	named_by: Option<&str>,
 ) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	let (e_id, f_id, _) = entry_version(&mut tx, tn_id, entry_id, file_id).await?;
 	if name.is_some() && !is_named(&mut tx, tn_id, e_id, f_id).await? {
 		let count: i64 =
@@ -2181,7 +2185,7 @@ pub(crate) async fn delete_entry_version(
 	entry_id: &str,
 	file_id: &str,
 ) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	let (e_id, f_id, current) = entry_version(&mut tx, tn_id, entry_id, file_id).await?;
 	if current {
 		return Err(Error::Conflict("cannot delete the current version".into()));
@@ -2218,7 +2222,7 @@ pub(crate) async fn restore_entry_version(
 	expected_file_id: Option<&str>,
 	replaced_by: Option<&str>,
 ) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	let (e_id, cur_f_id, cur_file_id, _) = entry_content(&mut tx, tn_id, entry_id).await?;
 	if expected_file_id.is_some_and(|exp| cur_file_id.as_deref() != Some(exp)) {
 		return Err(Error::PreconditionFailed);
@@ -2338,7 +2342,7 @@ pub(crate) async fn update_data(
 	}
 	let Some(e_id) = resolve_entry(db, tn_id, file_id).await? else { return Ok(()) };
 
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	if entry_set {
 		entry_q
 			.push(" WHERE tn_id = ")
@@ -2381,7 +2385,7 @@ pub(crate) async fn move_entry_subtree(
 	channel: Option<&str>,
 ) -> ClResult<()> {
 	let e_id = resolve_entry(db, tn_id, entry_id).await?.ok_or(Error::NotFound)?;
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	let old_channel: Option<Box<str>> =
 		sqlx::query_scalar("SELECT channel FROM entries WHERE tn_id=? AND e_id=?")
 			.bind(tn_id.0)
@@ -2707,7 +2711,7 @@ pub(crate) async fn list_files_by_parent(
 		   AND e.created_at < ?
 		   AND (e.action_id IS NULL OR NOT EXISTS (SELECT 1 FROM actions a \
 				WHERE a.tn_id = e.tn_id AND a.action_id = e.action_id \
-				AND coalesce(a.status, 'A') <> 'D'))",
+				AND coalesce(a.status, 'A') NOT IN ('D', 'X')))",
 	)
 	.bind(tn_id.0)
 	.bind(parent_id)
@@ -2935,7 +2939,7 @@ pub(crate) async fn hard_delete_file(
 	tn_id: TnId,
 	e_id: u64,
 ) -> ClResult<Option<Box<str>>> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	let key: Option<Box<str>> = sqlx::query_scalar(
 		"SELECT COALESCE(f.file_id, e.ref_file_id, e.entry_id) FROM entries e \
 		 LEFT JOIN files f ON f.f_id = e.f_id WHERE e.tn_id = ? AND e.e_id = ?",
@@ -2952,7 +2956,7 @@ pub(crate) async fn hard_delete_file(
 
 /// Hard-delete every tombstoned entry of `tn_id` ([`hard_delete_entry`]), in one transaction.
 pub(crate) async fn purge_tombstones(db: &SqlitePool, tn_id: TnId) -> ClResult<u64> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	let newest: Option<i64> =
 		sqlx::query_scalar("SELECT MAX(updated_at) FROM entries WHERE tn_id = ? AND status = 'D'")
 			.bind(tn_id.0)
@@ -3099,7 +3103,7 @@ pub(crate) async fn reap_orphan_files(
 	tn_id: TnId,
 	before: Timestamp,
 ) -> ClResult<Vec<Box<str>>> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	// A name left behind by a future bug keeps its content forever (a leak) rather
 	// than naming deleted content; add a name sweep if that ever shows up.
 	let orphans: Vec<(i64, OptStr)> = sqlx::query_as(
@@ -3141,7 +3145,7 @@ pub(crate) async fn delete_managed_entries(
 	tn_id: TnId,
 	action_id: &str,
 ) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	delete_action_entries(&mut tx, tn_id, action_id).await?;
 	tx.commit().await.db()
 }
@@ -3194,7 +3198,7 @@ pub(crate) async fn create_entry_for_content(
 	mut opts: CreateFile,
 ) -> ClResult<Box<str>> {
 	opts.owner_tag = opts.owner_tag.as_deref().map(|t| normalize_id_tag(t).into());
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	let f_id = blob_f_id(&mut tx, tn_id, file_id).await?;
 	let entry_id: Box<str> = cloudillo_types::utils::random_id()?.into();
 	insert_entry(&mut tx, tn_id, &entry_id, Some(f_id), "A", &opts).await?;
@@ -3212,7 +3216,7 @@ pub(crate) async fn create_managed_entry(
 	visibility: Option<char>,
 	channel: Option<&str>,
 ) -> ClResult<Box<str>> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	let f_id = blob_f_id(&mut tx, tn_id, file_id).await?;
 
 	let existing: Option<Box<str>> = sqlx::query_scalar(
@@ -3262,7 +3266,7 @@ pub(crate) async fn delete(
 	file_id: &str,
 ) -> ClResult<DeleteFileResult> {
 	let root_e_id = resolve_entry(db, tn_id, file_id).await?.ok_or(Error::NotFound)?;
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	// Content id of the root: a folder's is its entry_id, a pending upload has none, and a
 	// reference roots no local tree.

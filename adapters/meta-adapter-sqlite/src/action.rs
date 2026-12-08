@@ -5,7 +5,7 @@
 
 use sqlx::{Row, SqlitePool};
 
-use crate::utils::{Db, escape_like, inspect, parse_str_list, push_in};
+use crate::utils::{Db, begin_write, escape_like, inspect, parse_str_list, push_in};
 use cloudillo_types::meta_adapter::{
 	Action, ActionData, ActionId, ActionView, AttachmentView, AudienceType, FinalizeActionOptions,
 	ListActionOptions, ProfileRef, ProfileRelation, ProfileStatus, ProfileType,
@@ -72,10 +72,10 @@ fn push_action_filters(
 		query.push(" AND coalesce(a.status, 'A') IN ");
 		query = push_in(query, status);
 	} else if opts.container.is_some() {
-		// Superseded joins and invites are conversation history.
+		// Superseded (D) and rejected (X) joins and invites are conversation history.
 		query.push(" AND (coalesce(a.status, 'A') IN ");
 		query = push_in(query, VISIBLE_ACTION_STATUSES);
-		query.push(" OR (coalesce(a.status, 'A') = 'D' AND a.type IN ('SUBS','INVT')))");
+		query.push(" OR (coalesce(a.status, 'A') IN ('D','X') AND a.type IN ('SUBS','INVT')))");
 	} else {
 		query.push(" AND coalesce(a.status, 'A') IN ");
 		query = push_in(query, VISIBLE_ACTION_STATUSES);
@@ -934,7 +934,7 @@ pub(crate) async fn create(
 	// The check, the supersede and the insert share one transaction. A same-second tie
 	// (`created_at` is the token `iat`, in seconds) lets the incoming action win.
 	// Outbound actions supersede in finalize().
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 	let mut superseded_on_arrival = false;
 	if !action.action_id.is_empty()
 		&& let Some(key) = key
@@ -942,6 +942,7 @@ pub(crate) async fn create(
 		// A failed ('F') newer row never wins. Pending ('P'/'V') rows still count as live.
 		// If a pending newer row later fails, the older one stays retired;
 		// re-evaluate the key on verification failure if that matters.
+		// Rejected ('X') rows count on purpose: a newer rejection keeps blocking an older replay.
 		let newer: Option<i64> = sqlx::query_scalar(
 			"SELECT 1 FROM actions WHERE tn_id=? AND key=? \
 			 AND coalesce(status, 'A') NOT IN ('D', 'F') AND created_at>? LIMIT 1",
@@ -1062,7 +1063,7 @@ pub(crate) async fn finalize(
 	}
 
 	// Update NULL action_id to new value, update attachments/subject/audience/key, and transition status from 'P' to 'A'
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	let attachments_str = options.attachments.map(|a| a.join(","));
 	let res = sqlx::query(
@@ -1317,7 +1318,7 @@ pub(crate) async fn get_by_key(
 	action_key: &str,
 ) -> ClResult<Option<Action<Box<str>>>> {
 	let res = sqlx::query("SELECT action_id, type, sub_type, issuer_tag, parent_id, root_id, audience, content, attachments, subject, created_at, expires_at, visibility, flags, x, hat_tag, channel
-		FROM actions WHERE tn_id=? AND key=? AND coalesce(status, 'A')!='D'
+		FROM actions WHERE tn_id=? AND key=? AND coalesce(status, 'A') NOT IN ('D', 'X')
 		ORDER BY a_id DESC LIMIT 1")
 		.bind(tn_id.0)
 		.bind(action_key)
@@ -1684,7 +1685,7 @@ pub(crate) async fn get(
 				AND ps.id_tag = substr(a.subject, 2)
 			LEFT JOIN profiles ph ON ph.tn_id=a.tn_id AND ph.id_tag=a.hat_tag
 			LEFT JOIN reader_state rs ON rs.tn_id=a.tn_id AND rs.kind='A:'||a.type AND rs.ref=a.action_id
-			WHERE a.tn_id=? AND a.a_id=? AND coalesce(a.status, 'A') NOT IN ('D')",
+			WHERE a.tn_id=? AND a.a_id=? AND coalesce(a.status, 'A') NOT IN ('D', 'X')",
 		))
 		.bind(tn_id.0)
 		.bind(a_id)
@@ -1710,7 +1711,7 @@ pub(crate) async fn get(
 				AND ps.id_tag = substr(a.subject, 2)
 			LEFT JOIN profiles ph ON ph.tn_id=a.tn_id AND ph.id_tag=a.hat_tag
 			LEFT JOIN reader_state rs ON rs.tn_id=a.tn_id AND rs.kind='A:'||a.type AND rs.ref=a.action_id
-			WHERE a.tn_id=? AND a.action_id=? AND coalesce(a.status, 'A') NOT IN ('D')",
+			WHERE a.tn_id=? AND a.action_id=? AND coalesce(a.status, 'A') NOT IN ('D', 'X')",
 		))
 		.bind(tn_id.0)
 		.bind(action_id)
@@ -1809,6 +1810,7 @@ pub(crate) async fn get(
 	// own_reaction (lines 341-360) and ownRepostIds (lines 468-505) so an
 	// embedded subject_action carries the viewer's reaction/repost state.
 	if let Some(viewer) = viewer_id_tag {
+		// 'X' is not excluded on purpose: a REACT is never rejected.
 		let own_reaction: Option<String> = sqlx::query_scalar(
 			"SELECT sub_type FROM actions
 			WHERE tn_id=? AND subject=? AND issuer_tag=? AND type='REACT'
@@ -1987,7 +1989,7 @@ pub(crate) async fn delete(db: &SqlitePool, tn_id: TnId, action_id: &str) -> ClR
 			.db()?;
 	} else {
 		// Published action: soft delete by marking status as 'D'
-		let mut tx = db.begin().await.db()?;
+		let mut tx = begin_write(db).await?;
 		crate::file::delete_action_entries(&mut tx, tn_id, action_id).await?;
 		sqlx::query("UPDATE actions SET status = 'D' WHERE tn_id = ? AND action_id = ?")
 			.bind(tn_id.0)

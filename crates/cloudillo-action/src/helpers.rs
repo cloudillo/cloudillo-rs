@@ -151,8 +151,8 @@ pub fn serialize_content(content: Option<&serde_json::Value>) -> Option<String> 
 /// Handles the common content shapes: a bare `String`, an object with a `text`,
 /// `content` or `title` field (POST:LDOC carries only the document `title` when the
 /// author adds no commentary), or any other value (rendered via `to_string`). Caps
-/// the result at 200 characters. Used by the offline email notification path
-/// (`process::deliver_notification_email`).
+/// the result at 200 characters. Used by the notification snippets (`msg.mention`,
+/// `cloudillo_push::notify::notify_message`).
 pub(crate) fn content_snippet(content: Option<&serde_json::Value>) -> String {
 	content_text(content).chars().take(200).collect()
 }

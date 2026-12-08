@@ -1001,6 +1001,15 @@ pub async fn delete_action(
 	Ok(StatusCode::NO_CONTENT)
 }
 
+/// Optional body of POST /api/actions/{id}/accept.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptActionRequest {
+	/// FSHR: target folder for the accepted share (`"__root__"` = drive root; absent = the
+	/// `__shared__` landing place). Passed to the hook as the `parentId` var.
+	pub parent_id: Option<String>,
+}
+
 /// POST /api/actions/{id}/accept - Accept an action
 pub async fn post_action_accept(
 	State(app): State<App>,
@@ -1008,7 +1017,16 @@ pub async fn post_action_accept(
 	Auth(auth): Auth,
 	IdTag(id_tag): IdTag,
 	Path(action_id): Path<String>,
+	body: axum::body::Bytes,
 ) -> ClResult<StatusCode> {
+	// Optional body: clients send `Content-Type: application/json` with no body at all, which
+	// `Option<JsonBody<_>>` rejects, so an empty body means "no options".
+	let req: AcceptActionRequest = if body.is_empty() {
+		AcceptActionRequest::default()
+	} else {
+		serde_json::from_slice(&body)
+			.map_err(|e| Error::ValidationError(format!("invalid accept body: {e}")))?
+	};
 	info!("User {} accepting action {}", auth.id_tag, action_id);
 
 	// Fetch the action from database
@@ -1031,10 +1049,31 @@ pub async fn post_action_accept(
 	if !crate::native_hooks::ownership::accept_applicable(&action, &id_tag, &auth.id_tag) {
 		return Err(Error::ValidationError("action is not resolvable in this inbox".into()));
 	}
-
-	// Execute DSL on_accept hook if action type has one
+	// Pending ('C'), or an auto-accepted ('A') FSHR grant (not a DEL) that may still be placed. An active
+	// action of any other type has nothing left to accept, and re-running the status update,
+	// on_accept hook and APRV would duplicate them.
+	// A rejected ('X') or deleted row is already a 404 above (`get_action` hides it).
+	let pending = action.status.as_deref() == Some("C");
 	let dsl = app.ext::<Arc<DslEngine>>()?;
-	if let Some(resolved_type) = dsl.resolve_action_type(&action.typ, action.sub_typ.as_deref()) {
+	let resolved_type = dsl.resolve_action_type(&action.typ, action.sub_typ.as_deref());
+	let has_on_accept = match &resolved_type {
+		Some(t) => dsl.has_hook(&app, t, crate::hooks::HookType::OnAccept).await?,
+		None => false,
+	};
+	let replaceable = action.status.as_deref() == Some("A")
+		&& action.typ.as_ref() == "FSHR"
+		&& action.sub_typ.as_deref() != Some("DEL")
+		&& has_on_accept;
+	if !(pending || replaceable) {
+		return Err(Error::ValidationError("action is not awaiting a response".into()));
+	}
+	// The placement is the caller's own create: checked as the caller, not as the tenant the
+	// hook resolves for.
+	if let Some(p) = req.parent_id.as_deref() {
+		cloudillo_file::management::check_share_parent(&app, &auth, &id_tag, p).await?;
+	}
+
+	if let Some(resolved_type) = resolved_type.filter(|_| has_on_accept) {
 		use crate::hooks::{HookContext, HookType};
 
 		let tenant_type = app.meta_adapter.read_tenant(tn_id).await?.typ.as_str();
@@ -1057,6 +1096,12 @@ pub async fn post_action_accept(
 			.expires_at(action.expires_at.map(|ts| format!("{}", ts.0)))
 			.tenant(tn_id, &*id_tag, tenant_type)
 			.inbound()
+			.vars(
+				req.parent_id
+					.iter()
+					.map(|p| ("parentId".to_string(), serde_json::Value::from(p.as_str())))
+					.collect(),
+			)
 			.build();
 
 		if let Err(e) =
@@ -1070,8 +1115,14 @@ pub async fn post_action_accept(
 				error = %e,
 				"DSL on_accept hook failed"
 			);
-			// Don't fail the request if hook fails - log and continue
+			// The accept did not take effect: fail the request and leave the action at 'C'.
+			return Err(e);
 		}
+	}
+
+	if !pending {
+		info!(action_id = %action_id, user = %auth.id_tag, "Active action re-accepted (placed)");
+		return Ok(StatusCode::NO_CONTENT);
 	}
 
 	// Update action status to 'A' (Accepted)
@@ -1080,6 +1131,10 @@ pub async fn post_action_accept(
 		..Default::default()
 	};
 	app.meta_adapter.update_action_data(tn_id, &action_id, &update_opts).await?;
+	// The decision is made: its inbox notification is read. Best-effort.
+	if let Err(e) = app.meta_adapter.read_notifications_by_ref(tn_id, &action_id).await {
+		warn!(action_id = %action_id, error = %e, "failed to mark notifications read on accept");
+	}
 	cloudillo_core::search_index_action(&app, tn_id, &action_id);
 
 	// If action type is approvable, create APRV action to signal approval to the issuer
@@ -1228,12 +1283,15 @@ pub async fn post_action_reject(
 		}
 	}
 
-	// Update action status to 'D' (Deleted)
 	let update_opts = cloudillo_types::meta_adapter::UpdateActionDataOptions {
-		status: cloudillo_types::types::Patch::Value(crate::status::DELETED),
+		status: cloudillo_types::types::Patch::Value(crate::status::REJECTED),
 		..Default::default()
 	};
 	app.meta_adapter.update_action_data(tn_id, &action_id, &update_opts).await?;
+	// The decision is made: its inbox notification is read. Best-effort.
+	if let Err(e) = app.meta_adapter.read_notifications_by_ref(tn_id, &action_id).await {
+		warn!(action_id = %action_id, error = %e, "failed to mark notifications read on reject");
+	}
 	if cloudillo_types::badges::is_badge_type(&action.typ) {
 		app.profile_me.invalidate(tn_id);
 	}
@@ -1244,41 +1302,6 @@ pub async fn post_action_reject(
 		action_type = %action.typ,
 		user = %auth.id_tag,
 		"Action rejected"
-	);
-
-	Ok(StatusCode::NO_CONTENT)
-}
-
-/// POST /api/actions/{id}/dismiss - Dismiss a notification
-pub async fn post_action_dismiss(
-	State(app): State<App>,
-	tn_id: TnId,
-	Auth(auth): Auth,
-	Path(action_id): Path<String>,
-) -> ClResult<StatusCode> {
-	let action = app.meta_adapter.get_action(tn_id, &action_id).await?.ok_or(Error::NotFound)?;
-
-	match action.status.as_deref().unwrap_or("") {
-		"N" => {
-			let update_opts = cloudillo_types::meta_adapter::UpdateActionDataOptions {
-				status: cloudillo_types::types::Patch::Value(crate::status::ACTIVE),
-				..Default::default()
-			};
-			app.meta_adapter.update_action_data(tn_id, &action_id, &update_opts).await?;
-			cloudillo_core::search_index_action(&app, tn_id, &action_id);
-		}
-		"C" => {
-			return Err(Error::ValidationError(
-				"Cannot dismiss confirmation actions. Use accept or reject.".into(),
-			));
-		}
-		_ => { /* Already 'A' or 'D' — idempotent no-op */ }
-	}
-
-	info!(
-		action_id = %action_id,
-		user = %auth.id_tag,
-		"Action dismissed"
 	);
 
 	Ok(StatusCode::NO_CONTENT)

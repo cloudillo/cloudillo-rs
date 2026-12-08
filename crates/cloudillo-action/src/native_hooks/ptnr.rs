@@ -76,7 +76,7 @@ async fn may_announce(app: &App, tn_id: TnId, peer: &str, connected: bool) -> bo
 }
 
 /// The live (not retracted) `PTNR:{us}:@{peer}` row, pending ones included: the key is
-/// stored at creation and `get_action_by_key` skips only deleted rows.
+/// stored at creation and `get_action_by_key` skips only deleted or rejected rows.
 async fn live_announcement(app: &App, tn_id: TnId, key: &str) -> ClResult<bool> {
 	Ok(app
 		.meta_adapter

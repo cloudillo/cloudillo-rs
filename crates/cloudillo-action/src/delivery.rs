@@ -146,12 +146,6 @@ impl Task<App> for ActionDeliveryTask {
 	}
 
 	async fn on_failed(&self, app: &App, attempts: u16, last_error: &str) {
-		// The scheduler hands over `e.to_string()`, and `Error`'s `Display` is `{:?}`, so an
-		// `Error::Unsupported` arrives as `Unsupported("…")`. The `E-FED-UNSUPPORTED` code
-		// string never appears in it: match the variant-name prefix instead.
-		if !last_error.starts_with("Unsupported(") {
-			return;
-		}
 		let action = match app.meta_adapter.get_action(self.tn_id, &self.action_id).await {
 			Ok(action) => action,
 			Err(e) => {
@@ -159,12 +153,35 @@ impl Task<App> for ActionDeliveryTask {
 				None
 			}
 		};
-		// Directed = the refusing target is the action's audience; a broadcast copy refused by
-		// one follower or subscriber does not mark the action.
+		// Directed = the failing target is the action's audience. A broadcast copy failing at
+		// one follower or subscriber neither notifies nor marks the action.
 		let directed = action
 			.as_ref()
 			.and_then(|a| a.audience.as_ref())
 			.is_some_and(|aud| aud.id_tag == self.target_id_tag);
+
+		// An exhausted directed delivery tells the sender; one row per action.
+		// A directed automatic action (e.g. RCPT) still notifies; skip by type if it gets noisy.
+		if directed {
+			let data = serde_json::json!({ "target": self.target_id_tag, "attempts": attempts });
+			let group_key = Some(format!("delivery:{}", self.action_id).into());
+			let n = cloudillo_core::notify::NewNotification {
+				ref_: Some(self.action_id.clone()),
+				..cloudillo_core::notify::NewNotification::system(
+					"system.delivery",
+					data,
+					group_key,
+				)
+			};
+			cloudillo_core::notify::notify(app, self.tn_id, n).await;
+		}
+
+		// The scheduler hands over `e.to_string()`, and `Error`'s `Display` is `{:?}`, so an
+		// `Error::Unsupported` arrives as `Unsupported("…")`. The `E-FED-UNSUPPORTED` code
+		// string never appears in it: match the variant-name prefix instead.
+		if !last_error.starts_with("Unsupported(") {
+			return;
+		}
 		warn!(
 			action_id = %self.action_id,
 			target = %self.target_id_tag,

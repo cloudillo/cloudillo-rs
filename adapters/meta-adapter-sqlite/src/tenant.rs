@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use cloudillo_types::utils::normalize_id_tag;
 
-use crate::utils::{Db, push_patch};
+use crate::utils::{Db, begin_write, push_patch};
 use cloudillo_types::meta_adapter::{
 	ListTenantsMetaOptions, ProfileType, Tenant, TenantListMeta, UpdateTenantData,
 };
@@ -272,7 +272,7 @@ const TENANT_CASCADE_TABLES: &[&str] = &[
 
 /// Delete a tenant and all its associated data (cascading delete)
 pub(crate) async fn delete(db: &SqlitePool, tn_id: TnId) -> ClResult<()> {
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	// `task_dependencies` is keyed by task_id, not tn_id — clear it before the
 	// `tasks` rows go away (the subquery would otherwise miss them).

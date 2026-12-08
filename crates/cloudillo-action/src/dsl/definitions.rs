@@ -596,7 +596,8 @@ fn comment_definition() -> ActionDefinition {
 		},
 		hooks: ActionHooks {
 			on_create: HookImplementation::None,
-			on_receive: HookImplementation::None, // TODO: Get parent, update comment counter, create STAT, create notification
+			// native: native_hooks::cmnt::on_receive (stats, STAT, notification)
+			on_receive: HookImplementation::None,
 			on_accept: HookImplementation::None,
 			on_reject: HookImplementation::None,
 		},

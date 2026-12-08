@@ -21,9 +21,8 @@
 //!
 //! Notifications are NOT minted here. A stored inbound MSG is broadcast live over WS
 //! by `post_store::forward_to_websocket`; when the recipient is offline, that same
-//! branch sends push (`process::send_push_notification`) and email
-//! (`process::deliver_notification_email`), both behind the conversation
-//! mute/mention gate `process::msg_notify_gate`. Each member's node gets the MSG
+//! branch sends push and email (`cloudillo_push::notify::notify_message`), behind the
+//! conversation mute/mention gate `process::msg_notify_gate`. Each member's node gets the MSG
 //! through the DM audience or the CONV fan-out, and re-parses mentions itself.
 
 use crate::helpers::{self, SubscriptionRole, conv_role};

@@ -41,6 +41,7 @@ pub use cloudillo_types::worker;
 pub use cloudillo_action as action;
 pub use cloudillo_admin as admin;
 pub use cloudillo_auth as auth;
+pub use cloudillo_calendar as calendar;
 pub use cloudillo_core::scheduler;
 pub use cloudillo_core::settings;
 pub use cloudillo_crdt as crdt;

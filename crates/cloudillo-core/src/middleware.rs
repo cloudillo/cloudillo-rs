@@ -130,6 +130,23 @@ pub async fn require_leader(
 	req: Request<Body>,
 	next: Next,
 ) -> ClResult<Response<Body>> {
+	require_role(&auth_ctx, crate::roles::is_leader, "leader")?;
+	Ok(next.run(req).await)
+}
+
+/// Moderator gate: [`require_leader`] with the bar lowered to `moderator` (the notification
+/// inbox, which moderators work from). Same scope rule.
+pub async fn require_moderator(
+	Auth(auth_ctx): Auth,
+	req: Request<Body>,
+	next: Next,
+) -> ClResult<Response<Body>> {
+	require_role(&auth_ctx, crate::roles::is_moderator, "moderator")?;
+	Ok(next.run(req).await)
+}
+
+/// The scope rule of [`require_leader`], then the role test `has_role`.
+fn require_role(auth_ctx: &AuthCtx, has_role: fn(&[Box<str>]) -> bool, role: &str) -> ClResult<()> {
 	let scope_passes = auth_ctx
 		.scope
 		.as_deref()
@@ -138,19 +155,16 @@ pub async fn require_leader(
 		warn!(
 			subject = %auth_ctx.id_tag,
 			scope = ?auth_ctx.scope.as_deref().map(scope_for_log),
-			"Owner/leader permission denied - delegated token or malformed scope"
+			role,
+			"Role permission denied - delegated token or malformed scope"
 		);
 		return Err(Error::PermissionDenied);
 	}
-	if !crate::roles::is_leader(&auth_ctx.roles) {
-		warn!(
-			subject = %auth_ctx.id_tag,
-			roles = ?auth_ctx.roles,
-			"Owner/leader permission denied"
-		);
+	if !has_role(&auth_ctx.roles) {
+		warn!(subject = %auth_ctx.id_tag, roles = ?auth_ctx.roles, role, "Role permission denied");
 		return Err(Error::PermissionDenied);
 	}
-	Ok(next.run(req).await)
+	Ok(())
 }
 
 /// The tenant account itself. Must be layered *after* `require_auth`.

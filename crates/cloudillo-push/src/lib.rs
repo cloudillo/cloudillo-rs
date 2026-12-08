@@ -14,26 +14,19 @@
 //!
 //! # Settings
 //!
-//! Users can control which notification types they receive via settings:
-//! - `notify.push` - Master switch for all notifications
-//! - `notify.push.message` - Direct messages
-//! - `notify.push.connection` - Connection requests
-//! - `notify.push.file_share` - File shares
-//! - `notify.push.follow` - New followers
-//! - `notify.push.comment` - Comments on posts
-//! - `notify.push.reaction` - Reactions to posts
-//! - `notify.push.mention` - @mentions
-//! - `notify.push.post` - Posts from followed users
+//! Users control which notifications reach them by push / email via settings:
+//! - `notify.push` / `notify.email` - Master switches
+//! - `notify.{push,email}.<category>` - messages, connections, files, invites, mentions,
+//!   social, calendar, system (`security` has no toggle and always pushes)
 
 pub mod handler;
+pub mod notify;
 pub mod send;
 pub mod settings;
 
 mod prelude;
 
-pub use send::{
-	NotificationPayload, PushResult, log_notification, send_notification, send_to_tenant,
-};
+pub use send::{NotificationPayload, PushResult, send_notification, send_to_tenant};
 
 use crate::prelude::*;
 

@@ -24,6 +24,7 @@ use crate::prelude::*;
 use crate::subject_ref::{SubjectRef, parse_subject_ref};
 use crate::task::CreateAction;
 use cloudillo_core::channels::can_enter;
+use cloudillo_core::notify::NewNotification;
 use cloudillo_types::meta_adapter::{ActionView, Channel, UpdateActionDataOptions};
 
 /// Retire (soft-delete) any active INVTs for `invitee` on this subscribable
@@ -219,6 +220,7 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 				}
 				return Ok(HookResult {
 					status: (status != 'A').then_some(status),
+					notify: (status == 'C').then(|| knock_notification(&context, subject_id)),
 					..Default::default()
 				});
 			}
@@ -566,6 +568,15 @@ async fn is_hatted(app: &App, tn_id: TnId, action_id: &str) -> ClResult<bool> {
 		.is_some_and(|a| a.hat.is_some()))
 }
 
+/// The moderators' inbox entry for a knock left pending at 'C'. One row per knock (no group key),
+/// so each keeps its own `ref` for the pending count and for being read on accept.
+fn knock_notification(context: &HookContext, subject_id: &str) -> NewNotification {
+	NewNotification {
+		for_role: Some("moderator".into()),
+		..context.notification("action.SUBS", serde_json::json!({ "subject": subject_id }))
+	}
+}
+
 /// SUBS on_receive for a channel subject, per [`knock_status`]. `channel_members` is written
 /// only here at the host, and only for a closed room: an open room needs no roster row.
 async fn on_receive_channel(
@@ -602,7 +613,11 @@ async fn on_receive_channel(
 				retire_subject_invitations(app, tn_id, subject_id, &context.issuer).await;
 			}
 			// 'A' is the default rest status.
-			Ok(HookResult { status: (status != 'A').then_some(status), ..Default::default() })
+			Ok(HookResult {
+				status: (status != 'A').then_some(status),
+				notify: (status == 'C').then(|| knock_notification(context, subject_id)),
+				..Default::default()
+			})
 		}
 		Some("DEL") => {
 			// The member leaves: always accepted, the roster row goes.

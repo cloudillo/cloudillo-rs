@@ -13,7 +13,6 @@
 //! | `/api/actions/{id}/cancel`            | | `write()` ᶜ | | | |
 //! | `/api/actions/{id}/accept`            | | `moderate()` ᴱ | | | |
 //! | `/api/actions/{id}/reject`            | | `moderate()` ᴱ | | | |
-//! | `/api/actions/{id}/dismiss`           | | `write()` ᶜ | | | |
 //! | `/api/actions/verify`                 | | `reader_state()` ᴱ | | | |
 //! | `/api/reader-state`                   | `reader_state()` ᴱ | | | | |
 //! | `/api/reader-state/{kind}/{ref}`      | | | | `reader_state()` ᴱ | |
@@ -52,7 +51,6 @@ pub(crate) fn write() -> Router<App> {
 		.route("/api/actions/{id}", delete(handler::delete_action).patch(handler::patch_action))
 		.route("/api/actions/{id}/publish", post(handler::publish_draft))
 		.route("/api/actions/{id}/cancel", post(handler::cancel_scheduled))
-		.route("/api/actions/{id}/dismiss", post(handler::post_action_dismiss))
 }
 
 /// Inbox moderation — authentication only, the handlers self-enforce.
@@ -66,7 +64,7 @@ pub(crate) fn write() -> Router<App> {
 /// Both handlers run the complete pair before touching anything:
 /// `ownership::accept_applicable` (is this resolvable in this tenant's inbox?) then
 /// `ownership::accept_authority` (moderator of the tenant, or the profile it is addressed
-/// to). `/dismiss` stays in [`write`] — it has no such self-enforcement.
+/// to).
 pub(crate) fn moderate() -> Router<App> {
 	Router::new()
 		.route("/api/actions/{id}/accept", post(handler::post_action_accept))

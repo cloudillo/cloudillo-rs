@@ -432,13 +432,13 @@ async fn test_list_actions_exclude_issuer_profile_status() {
 /// used by subscriber fan-out (fanout.rs), broadcast-to-followers
 /// (post_store.rs `schedule_broadcast_delivery`), and timeline filtering
 /// (filter.rs) must include only rows resting at 'A' and exclude rows resting
-/// at 'N' (informational) or 'C' (confirmation).
+/// at 'X' (rejected) or 'C' (confirmation).
 ///
-/// This is why an auto-accepted CONN MUST rest at 'A' (not 'N') — otherwise it
-/// would be dropped from fan-out — and why an INVT invitee copy resting at 'C'
+/// This is why an auto-accepted CONN MUST rest at 'A' — otherwise it would be
+/// dropped from fan-out — and why an INVT invitee copy resting at 'C'
 /// is correctly excluded from these active-relationship queries.
 #[tokio::test]
-async fn test_list_actions_status_filter_active_excludes_notif_and_confirmation() {
+async fn test_list_actions_status_filter_active_excludes_rejected_and_confirmation() {
 	let (adapter, _temp) = create_test_adapter().await;
 	let tn_id = TnId(1);
 	adapter.create_tenant(tn_id, "owner").await.expect("Should create tenant");
@@ -446,9 +446,11 @@ async fn test_list_actions_status_filter_active_excludes_notif_and_confirmation(
 	let now = Timestamp::now();
 
 	// Three CONN actions from distinct issuers; created at default status 'P'.
-	for (action_id, issuer) in
-		[("c-active", "p-active"), ("c-notif", "p-notif"), ("c-confirm", "p-confirm")]
-	{
+	for (action_id, issuer) in [
+		("c-active", "p-active"),
+		("c-rejected", "p-rejected"),
+		("c-confirm", "p-confirm"),
+	] {
 		let action = Action {
 			action_id,
 			typ: "CONN",
@@ -473,7 +475,7 @@ async fn test_list_actions_status_filter_active_excludes_notif_and_confirmation(
 
 	// Move each to its resting status, mirroring what the post-store pipeline
 	// writes once after on_receive (process.rs).
-	for (action_id, status) in [("c-active", 'A'), ("c-notif", 'N'), ("c-confirm", 'C')] {
+	for (action_id, status) in [("c-active", 'A'), ("c-rejected", 'X'), ("c-confirm", 'C')] {
 		adapter
 			.update_action_data(
 				tn_id,
@@ -495,8 +497,8 @@ async fn test_list_actions_status_filter_active_excludes_notif_and_confirmation(
 
 	assert!(issuers.contains(&"p-active"), "'A'-resting CONN must be included in status=['A']");
 	assert!(
-		!issuers.contains(&"p-notif"),
-		"'N'-resting CONN must be excluded — auto-accepted CONNs therefore must rest at 'A'"
+		!issuers.contains(&"p-rejected"),
+		"'X'-resting CONN must be excluded from status=['A']"
 	);
 	assert!(
 		!issuers.contains(&"p-confirm"),
@@ -2330,7 +2332,8 @@ async fn test_reader_state_patch() {
 }
 
 /// `container` lists a conversation's rows: the CONV, its children, the actions naming it
-/// (with a superseded 'D' join kept as history), and a kick naming a member's SUBS.
+/// (with a superseded 'D' join and a rejected 'X' invitation kept as history), and a kick
+/// naming a member's SUBS.
 #[tokio::test]
 async fn test_list_actions_container() {
 	let (adapter, _temp) = create_test_adapter().await;
@@ -2377,12 +2380,21 @@ async fn test_list_actions_container() {
 		),
 		(row("a1~carol", "SUBS", None, "carol.example", None, Some(conv)), None),
 		(row("a1~invt", "INVT", None, "owner.example", None, Some(conv)), None),
+		(row("a1~rejected", "INVT", None, "owner.example", None, Some(conv)), None),
 		(row("a1~kick", "SUBS", Some("DEL"), "owner.example", None, Some("a1~carol")), None),
 		(row("a1~other", "MSG", None, "bob.example", Some("a1~conv2"), None), None),
 	];
 	for (action, key) in &rows {
 		adapter.create_action(tn_id, action, *key).await.expect("create action");
 	}
+	adapter
+		.update_action_data(
+			tn_id,
+			"a1~rejected",
+			&UpdateActionDataOptions { status: Patch::Value('X'), ..Default::default() },
+		)
+		.await
+		.expect("reject invitation");
 
 	let superseded = ListActionOptions {
 		action_id: Some("a1~join".into()),
@@ -2404,7 +2416,15 @@ async fn test_list_actions_container() {
 	assert_eq!(
 		ids,
 		[
-			"a1~carol", "a1~conv", "a1~invt", "a1~join", "a1~kick", "a1~leave", "a1~msg", "a1~upd"
+			"a1~carol",
+			"a1~conv",
+			"a1~invt",
+			"a1~join",
+			"a1~kick",
+			"a1~leave",
+			"a1~msg",
+			"a1~rejected",
+			"a1~upd"
 		]
 	);
 }

@@ -38,7 +38,7 @@ use cloudillo_types::blob_adapter;
 use cloudillo_types::hasher;
 use cloudillo_types::meta_adapter;
 use cloudillo_types::meta_adapter::{
-	MANAGED_PARENT_ID, ROOT_PARENT_ID, ShareSetReader, TRASH_PARENT_ID,
+	MANAGED_PARENT_ID, ROOT_PARENT_ID, SHARED_PARENT_ID, ShareSetReader, TRASH_PARENT_ID,
 };
 use cloudillo_types::types::{self, AccessLevel, ApiResponse, delegated_scope};
 use cloudillo_types::utils;
@@ -95,6 +95,48 @@ fn check_quota(tn_id: TnId, used: u64, size: u64, quota_bytes: u64) -> ClResult<
 		return Err(Error::QuotaExceeded);
 	}
 	Ok(())
+}
+
+/// Quota warning level (95 or 80) reached at `used` of `quota_bytes`, with the percent.
+fn quota_level(used: u64, quota_bytes: u64) -> Option<(u64, u64)> {
+	let percent = used.saturating_mul(100).checked_div(quota_bytes)?;
+	let level = if percent >= 95 {
+		95
+	} else if percent >= 80 {
+		80
+	} else {
+		return None;
+	};
+	Some((level, percent))
+}
+
+/// `system.quota` when usage has crossed 80% / 95% above the highest level any kept `quota`
+/// row carries (`data.level`, read or not, archived or not). Best effort: errors only skip
+/// the warning.
+// No re-arm until the row is pruned by retention; a usage drop and re-climb inside retention
+// warns once.
+async fn notify_quota(app: &App, tn_id: TnId, quota_bytes: u64) {
+	let Ok(used) = app.meta_adapter.get_storage_usage(tn_id).await else { return };
+	let Some((level, percent)) = quota_level(used, quota_bytes) else { return };
+	let mut notified = 0;
+	for archived in [false, true] {
+		let opts = meta_adapter::ListNotificationOptions {
+			archived: Some(archived),
+			kind_prefix: Some("system.quota".into()),
+			limit: Some(1),
+			..Default::default()
+		};
+		let Ok(rows) = app.meta_adapter.list_notifications(tn_id, &opts).await else { return };
+		let row_level = rows.first().and_then(|r| r.data["level"].as_u64()).unwrap_or(0);
+		notified = notified.max(row_level);
+	}
+	if level <= notified {
+		return;
+	}
+	let data = json!({ "percent": percent, "used": used, "quota": quota_bytes, "level": level });
+	let n =
+		cloudillo_core::notify::NewNotification::system("system.quota", data, Some("quota".into()));
+	cloudillo_core::notify::notify(app, tn_id, n).await;
 }
 
 /// Stream request body directly to a temp file (for large uploads).
@@ -272,7 +314,7 @@ fn serve_file<S: AsRef<str> + Debug>(
 /// DB, so a `Some("__root__")` value never appears on a `FileView` from the
 /// adapter.
 pub(crate) fn is_terminal_parent(parent_id: &str) -> bool {
-	parent_id == TRASH_PARENT_ID || parent_id == MANAGED_PARENT_ID
+	parent_id == TRASH_PARENT_ID || parent_id == MANAGED_PARENT_ID || parent_id == SHARED_PARENT_ID
 }
 
 /// Best-effort folder resolve for breadcrumb/parent-name enrichment: a read
@@ -471,7 +513,7 @@ pub async fn get_file_list(
 				}
 			}
 			// Trash, managed and by-id: the backstop filter after the query.
-			Some(TRASH_PARENT_ID | MANAGED_PARENT_ID) | None => {}
+			Some(TRASH_PARENT_ID | MANAGED_PARENT_ID | SHARED_PARENT_ID) | None => {}
 			Some(folder) => {
 				let in_drive = match app.meta_adapter.read_file(tn_id, folder).await {
 					Err(Error::Conflict(_)) => false,
@@ -651,8 +693,7 @@ pub async fn get_file_list(
 		&& is_real_auth
 		&& let Some(ref parent_id) = opts.parent_id
 		&& parent_id != ROOT_PARENT_ID
-		&& parent_id != TRASH_PARENT_ID
-		&& parent_id != MANAGED_PARENT_ID
+		&& !is_terminal_parent(parent_id)
 	{
 		inherited_share =
 			file_access::check_share_for_file(&app, tn_id, parent_id, subject_id_tag).await;
@@ -683,10 +724,8 @@ pub async fn get_file_list(
 	}
 
 	// A recursive listing mixes folders, so each row names its parent (like non-browse views).
-	// The trash/managed sentinels ignore `recursive` (the adapter lists their direct rows).
-	if opts.recursive
-		&& !matches!(opts.parent_id.as_deref(), Some(TRASH_PARENT_ID | MANAGED_PARENT_ID))
-	{
+	// The trash/managed/shared sentinels ignore `recursive` (the adapter lists their direct rows).
+	if opts.recursive && !opts.parent_id.as_deref().is_some_and(is_terminal_parent) {
 		opts.with_parent = true;
 	}
 
@@ -970,7 +1009,8 @@ pub struct PostFileQuery {
 /// `as=managed` always wins and routes the file into the managed folder.
 /// Otherwise, the explicit `parentId` is honored — except a client cannot plant
 /// a file directly into `__managed__` or `__trash__` without the matching
-/// `as=managed` hint, since those would be silently GC'd or hidden in trash.
+/// `as=managed` hint, since those would be silently GC'd or hidden in trash, nor into
+/// `__shared__`, which holds only accepted FSHR references.
 fn resolve_managed_parent(
 	as_kind: Option<&str>,
 	parent_id: Option<&str>,
@@ -984,6 +1024,12 @@ fn resolve_managed_parent(
 		return Err(Error::ValidationError(format!(
 			"parentId '{}' is reserved and requires as=managed",
 			p
+		)));
+	}
+	if parent_id == Some(SHARED_PARENT_ID) {
+		return Err(Error::ValidationError(format!(
+			"parentId '{}' is reserved for accepted shares",
+			SHARED_PARENT_ID
 		)));
 	}
 	Ok(parent_id.map(str::to_owned))
@@ -3237,6 +3283,7 @@ async fn store_blob_upload(
 			(entry_id, f_id, data)
 		}
 	};
+	notify_quota(app, tn_id, quota_bytes).await;
 	Ok((entry_id, Some((f_id, data))))
 }
 
@@ -3348,6 +3395,14 @@ pub async fn get_file_metadata(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn quota_level_thresholds() {
+		assert_eq!(quota_level(79, 100), None);
+		assert_eq!(quota_level(80, 100), Some((80, 80)));
+		assert_eq!(quota_level(96, 100), Some((95, 96)));
+		assert_eq!(quota_level(5, 0), None);
+	}
 
 	#[tokio::test]
 	async fn oversize_in_memory_upload_is_a_validation_error() {

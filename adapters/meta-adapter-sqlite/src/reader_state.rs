@@ -8,7 +8,7 @@ use std::borrow::Cow;
 
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteRow};
 
-use crate::utils::Db;
+use crate::utils::{Db, begin_write};
 use crate::{action, profile};
 use cloudillo_types::meta_adapter::{ListReaderStateOptions, PatchReaderState, ReaderState};
 use cloudillo_types::utils::normalize_id_tag;
@@ -203,7 +203,7 @@ pub(crate) async fn patch(
 		return Err(Error::ValidationError(format!("invalid notify level: {c}")));
 	}
 	let ref_ = norm_ref(kind, ref_).into_owned();
-	let mut tx = db.begin().await.db()?;
+	let mut tx = begin_write(db).await?;
 
 	if insert {
 		sqlx::query("INSERT OR IGNORE INTO reader_state (tn_id, kind, ref) VALUES (?, ?, ?)")
