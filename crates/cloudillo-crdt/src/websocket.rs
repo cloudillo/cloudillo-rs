@@ -1460,12 +1460,16 @@ async fn handle_yrs_message(
 	None
 }
 
+/// Matched verbatim by the frontend (cloudillo `libs/crdt/src/close-policy.ts`
+/// `PENDING_OVERFLOW_REASON`); do not reword.
+pub const PENDING_OVERFLOW_REASON: &str = "too many pending blocks";
+
 /// The close frame for an update [`apply_and_store`] refused. Clients should treat 1009 and
 /// 1003 as fatal for that update rather than reconnect and resend it in a loop; 1013 means
 /// retry later, 1011 a server fault. The reason carries no internal detail.
 fn refusal_frame(e: &Refused) -> CloseFrame {
 	let (code, reason) = match e {
-		Refused::PendingOverflow => (1009, "too many pending blocks"),
+		Refused::PendingOverflow => (1009, PENDING_OVERFLOW_REASON),
 		Refused::Malformed(_) | Refused::Failed(_) => (1003, "update refused"),
 		Refused::Other(Error::ServiceUnavailable(_)) => (1013, "busy, retry later"),
 		Refused::Other(_) => (1011, "update failed"),
@@ -1897,6 +1901,11 @@ async fn record_final_activity(app: &App, conn: &CrdtConnection) {
 mod tests {
 	use super::*;
 	use yrs::{GetString, Text};
+
+	#[test]
+	fn pending_overflow_reason_is_the_frontend_contract() {
+		assert_eq!(PENDING_OVERFLOW_REASON, "too many pending blocks");
+	}
 
 	/// A fresh, empty ownership registry. Every helper below drives the real one.
 	fn owners() -> AwarenessOwners {
