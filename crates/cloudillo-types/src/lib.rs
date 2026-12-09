@@ -25,6 +25,7 @@ pub mod prelude;
 pub mod reactions;
 pub mod roles;
 pub mod rtdb_adapter;
+pub mod run_tool;
 pub mod secret_box;
 pub mod site;
 pub mod snapshot;

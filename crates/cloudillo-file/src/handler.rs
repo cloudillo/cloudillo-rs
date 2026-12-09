@@ -1334,8 +1334,11 @@ async fn handle_post_video_stream(
 		0.0
 	};
 
-	// Extract frame using FFmpeg
-	ffmpeg::FFmpeg::extract_frame(temp_path, &frame_path, seek_time)
+	// Extract frame using FFmpeg, on the worker pool rather than the request task
+	let (src, dst) = (temp_path.to_path_buf(), frame_path.clone());
+	app.worker
+		.try_run(move || ffmpeg::FFmpeg::extract_frame(&src, &dst, seek_time))
+		.await
 		.map_err(|e| Error::Internal(format!("thumbnail extraction failed: {}", e)))?;
 
 	// Read frame and resize to thumbnail (keep frame file for other vis.* variants)
@@ -1566,16 +1569,16 @@ async fn handle_post_pdf(
 			.await?;
 
 	// 2. Write to temp file for thumbnail generation
-	let temp_path = scratch::scratch_path(&app.opts.tmp_dir, "pdf", "")?;
-	tokio::fs::write(&temp_path, bytes).await?;
+	// Guarded before the write, so every exit removes it.
+	let temp = TempFileGuard::scratch(&app.opts.tmp_dir, "pdf", "")?;
+	tokio::fs::write(temp.path(), bytes).await?;
 
 	// 3. Generate thumbnail synchronously (so vis.tn is available immediately)
-	let pdf_result = pdf::generate_pdf_thumbnail_variant(app, tn_id, f_id, &temp_path, 256).await?;
+	let pdf_result =
+		pdf::generate_pdf_thumbnail_variant(app, tn_id, f_id, temp.path(), 256).await?;
+	drop(temp);
 
-	// 4. Clean up temp file
-	let _ = tokio::fs::remove_file(&temp_path).await;
-
-	// 5. Create doc.orig variant with page count (now known from PDF info)
+	// 4. Create doc.orig variant with page count (now known from PDF info)
 	app.meta_adapter
 		.create_file_variant(
 			tn_id,
@@ -1595,7 +1598,7 @@ async fn handle_post_pdf(
 		)
 		.await?;
 
-	// 6. Create FileIdGeneratorTask (no dependencies needed)
+	// 5. Create FileIdGeneratorTask (no dependencies needed)
 	app.scheduler
 		.task(FileIdGeneratorTask::new(tn_id, f_id))
 		.key(format!("{},{}", tn_id, f_id))
@@ -3104,8 +3107,13 @@ async fn store_blob_upload(
 				temp_path, total_size, orig_blob_id
 			);
 
-			let media_info = ffmpeg::FFmpeg::probe(&temp_path)
-				.map_err(|e| Error::Internal(format!("ffprobe failed: {}", e)))?;
+			let probe_path = temp_path.clone();
+			let media_info = app
+				.worker
+				.try_run(move || ffmpeg::FFmpeg::probe(&probe_path))
+				.await
+				// Not rewrapped: a tool refusal (503) or timeout keeps its own status.
+				.inspect_err(|e| warn!("ffprobe failed: {}", e))?;
 			let resolution = media_info.video_resolution().unwrap_or((0, 0));
 			let duration = media_info.duration;
 
@@ -3165,8 +3173,13 @@ async fn store_blob_upload(
 				temp_path, total_size, orig_blob_id
 			);
 
-			let media_info = ffmpeg::FFmpeg::probe(&temp_path)
-				.map_err(|e| Error::Internal(format!("ffprobe failed: {}", e)))?;
+			let probe_path = temp_path.clone();
+			let media_info = app
+				.worker
+				.try_run(move || ffmpeg::FFmpeg::probe(&probe_path))
+				.await
+				// Not rewrapped: a tool refusal (503) or timeout keeps its own status.
+				.inspect_err(|e| warn!("ffprobe failed: {}", e))?;
 			let duration = media_info.duration;
 
 			let blob_stored =

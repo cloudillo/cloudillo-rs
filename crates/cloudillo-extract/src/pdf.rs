@@ -18,15 +18,11 @@
 //! OCR is out of scope: an image-only scan yields no text and is left to be found
 //! by its name and tags.
 
-use std::io::Read;
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::{Duration, Instant};
 
 use cloudillo_types::prelude::*;
+use cloudillo_types::run_tool::{ToolLimits, run_tool, tools_runnable};
 
 use crate::text::{Acc, ExtractedText};
 
@@ -39,47 +35,24 @@ use crate::text::{Acc, ExtractedText};
 /// backstop for the paths that do not.
 pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Whether `pdftotext` can be started at all, probed once per process.
+/// Whether `pdftotext` can be run at all, probed once per process.
 ///
-/// A missing binary is an operator condition, not a property of any one PDF: without
-/// this the same spawn failure would surface as a per-file `Internal` on every index
-/// run. Probed once and cached, so installing poppler needs a restart to take effect.
+/// A missing binary, or a missing `prlimit` without the opt-out (which makes
+/// [`run_tool`] refuse every run), is an operator condition, not a property of any one
+/// PDF: without this the same failure would surface per file on every index run.
+///
+/// The probe goes through [`run_tool`] like every other spawn, and checks the exit
+/// status rather than the spawn: under `prlimit` a missing binary is `prlimit` exiting
+/// non-zero, not a spawn error. (poppler before ~0.90 exited 99 on `-v`; current
+/// poppler exits 0.)
 pub fn available() -> bool {
 	static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 	*AVAILABLE.get_or_init(|| {
-		Command::new("pdftotext")
-			.env_remove("SECRET_KEY")
-			.arg("-v")
-			.stdin(Stdio::null())
-			.stdout(Stdio::null())
-			.stderr(Stdio::null())
-			.status()
-			.is_ok()
+		tools_runnable()
+			&& run_tool("pdftotext", &[OsStr::new("-v")], &ToolLimits::PROBE)
+				.is_ok_and(|out| out.stdout_ok())
 	})
 }
-
-/// Whether util-linux `prlimit` can be started, probed once per process. Without it the
-/// child runs with no address-space or CPU limit.
-fn prlimit_available() -> bool {
-	static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-	*AVAILABLE.get_or_init(|| {
-		let ok = Command::new("prlimit")
-			.env_remove("SECRET_KEY")
-			.arg("--version")
-			.stdin(Stdio::null())
-			.stdout(Stdio::null())
-			.stderr(Stdio::null())
-			.status()
-			.is_ok();
-		if !ok {
-			warn!("prlimit is not available; pdftotext runs without resource limits");
-		}
-		ok
-	})
-}
-
-/// Address-space limit for the `pdftotext` child.
-const MAX_CHILD_AS_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Output bytes read per indexed character before the child is killed.
 ///
@@ -91,26 +64,9 @@ const BYTES_PER_CHAR: usize = 8;
 /// Floor under the derived cap, so a tiny `max_chars` still reads a whole page of
 /// `pdftotext` preamble rather than cutting mid-word.
 const MIN_OUTPUT_BYTES: usize = 64 * 1024;
-/// Ceiling over it. PDF content streams are deflate-compressed, so a file inside
-/// [`MAX_INPUT_BYTES`] can expand to gigabytes of text.
-const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
-
-/// Wall clock a single `pdftotext` run may take before it is killed.
-///
-/// Not a performance budget — the ceiling on a crafted PDF that makes poppler
-/// spin. The pool that runs this has three Medium-queue threads
-/// (`WorkerPool::new(1, 2, 1)` in `server/src/main.rs`), all of which also serve High,
-/// so a child that never returns costs far more than this job. A legitimate document
-/// that needs more than 30s of `pdftotext` is pathological.
-// ponytail: no per-sweep extraction budget — the first sweep over a PDF-heavy tenant is
-// bounded only by the caller's one-permit semaphore. Every later sweep re-extracts nothing
-// (the stamp part caches both outcomes), so a budget only pays off if first-sweep latency
-// matters.
-const EXTRACT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How often the watchdog rechecks a child that has closed stdout but not yet exited.
-/// Only ever runs in the window between EOF and exit, which is normally microseconds.
-const EXIT_POLL: Duration = Duration::from_millis(50);
+/// Ceiling over it: [`ToolLimits::PDFTOTEXT`]'s cap. PDF content streams are
+/// deflate-compressed, so a file inside [`MAX_INPUT_BYTES`] can expand to gigabytes of text.
+const MAX_OUTPUT_BYTES: usize = ToolLimits::PDFTOTEXT.output_cap;
 
 /// Output bytes worth reading for a `max_chars` budget.
 ///
@@ -129,15 +85,17 @@ fn output_cap(max_chars: usize) -> usize {
 ///
 /// Everything that is a permanent property of *this blob* comes back as
 /// [`Error::ValidationError`], which callers treat as "index it without a body"
-/// rather than retrying it forever: past [`MAX_INPUT_BYTES`], past
-/// [`EXTRACT_TIMEOUT`], or a non-zero `pdftotext` exit — which is what an encrypted
-/// file, a damaged content stream, or something that is not really a PDF produces.
-/// Only `pdftotext` failing to start stays [`Error::Internal`]: a binary missing
-/// from the image is an operator problem and must keep failing loudly.
+/// rather than retrying it forever: past [`MAX_INPUT_BYTES`], past the
+/// [`ToolLimits::PDFTOTEXT`] deadline, or a non-zero `pdftotext` exit — which is what an
+/// encrypted file, a damaged content stream, or something that is not really a PDF
+/// produces. The operator conditions keep [`run_tool`]'s errors and fail loudly:
+/// `ServiceUnavailable` when `prlimit` is missing without the opt-out, `Internal` when
+/// the spawn fails. Callers gate on [`available`] first, which rules both out. (Under
+/// `prlimit` a missing `pdftotext` is `prlimit` exiting non-zero, so it would read as a
+/// `ValidationError` — hence the gate.)
 ///
-/// The child's stderr is discarded rather than reported — an unread stderr pipe can
-/// fill and block the child, `-q` already suppresses poppler's chatter, and the exit
-/// status is the whole diagnosis.
+/// The exit status is the whole diagnosis; `-q` suppresses poppler's chatter and
+/// [`run_tool`] drains and drops stderr.
 ///
 /// Blocking: it spawns a process and waits. Callers on the async runtime put it on the
 /// worker pool.
@@ -149,114 +107,31 @@ pub fn extract_text(path: &Path, max_chars: usize) -> ClResult<ExtractedText> {
 		return Err(Error::ValidationError("PDF input exceeds the extraction limit".into()));
 	}
 
-	// `prlimit` execs `pdftotext`, so the watchdog's kill still lands on it.
-	let mut cmd = if prlimit_available() {
-		let mut cmd = Command::new("prlimit");
-		cmd.arg(format!("--as={MAX_CHILD_AS_BYTES}"))
-			.arg(format!("--cpu={}", EXTRACT_TIMEOUT.as_secs()))
-			.args(["--", "pdftotext"]);
-		cmd
-	} else {
-		Command::new("pdftotext")
-	};
-	// `stdin` must be set explicitly: unlike `output()`, `spawn()` leaves it inherited.
-	let mut child = cmd
-		.env_remove("SECRET_KEY")
-		.args(["-q", "-enc", "UTF-8"])
-		.arg(path)
-		.arg("-")
-		.stdin(Stdio::null())
-		.stdout(Stdio::piped())
-		.stderr(Stdio::null())
-		.spawn()
-		.map_err(|e| Error::Internal(format!("pdftotext failed to start: {e}")))?;
-	let stdout = child.stdout.take().ok_or_else(|| Error::Internal("pdftotext stdout".into()))?;
-
-	// The watchdog *owns* the child, so killing it needs no shared lock. The channel
-	// is the only signal it takes: a timeout fires the kill, a send asks for one, and
-	// a disconnect means this thread read to EOF.
-	//
-	// The deadline is absolute and no branch escapes it. EOF on stdout is not proof of
-	// exit, so a child that finishes writing and then hangs would otherwise block
-	// `wait()` forever — holding one of the pool's three Medium threads, which also serve
-	// High, and that is the exact failure this watchdog exists to prevent.
-	let deadline = Instant::now() + EXTRACT_TIMEOUT;
-	let (tx, rx) = mpsc::channel::<()>();
-	let timed_out = Arc::new(AtomicBool::new(false));
-	let overstayed = Arc::new(AtomicBool::new(false));
-	let watchdog = {
-		let timed_out = Arc::clone(&timed_out);
-		let overstayed = Arc::clone(&overstayed);
-		std::thread::spawn(move || {
-			match rx.recv_timeout(EXTRACT_TIMEOUT) {
-				Err(RecvTimeoutError::Timeout) => {
-					timed_out.store(true, Ordering::Relaxed);
-					let _ = child.kill();
-				}
-				Ok(()) => {
-					let _ = child.kill();
-				}
-				// Clean EOF: the output is already in hand, so the child is given the
-				// rest of the deadline to exit on its own and killed if it will not.
-				Err(RecvTimeoutError::Disconnected) => {
-					while !matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-						if Instant::now() >= deadline {
-							overstayed.store(true, Ordering::Relaxed);
-							let _ = child.kill();
-							break;
-						}
-						std::thread::sleep(EXIT_POLL);
-					}
-				}
-			}
-			child.wait()
-		})
+	let args: [&OsStr; 5] =
+		["-q".as_ref(), "-enc".as_ref(), "UTF-8".as_ref(), path.as_os_str(), "-".as_ref()];
+	let limits = ToolLimits { output_cap: output_cap(max_chars), ..ToolLimits::PDFTOTEXT };
+	let out = match run_tool("pdftotext", &args, &limits) {
+		Err(Error::Timeout) => {
+			return Err(Error::ValidationError("PDF extraction timed out".into()));
+		}
+		r => r?,
 	};
 
-	let cap = output_cap(max_chars);
-	let mut buf = Vec::new();
-	// One byte past the cap, so "cap hit" and "whole output, then EOF" are distinguishable.
-	let mut limited = stdout.take(cap as u64 + 1);
-	let read = limited.read_to_end(&mut buf);
-	// Closes the read end, so a child still writing gets EPIPE rather than blocking.
-	drop(limited);
-	let hit_cap = matches!(read, Ok(n) if n > cap);
-	// Asked for either reason, because returning the read error while the watchdog
-	// still holds the child would leave both alive for the whole timeout.
-	if hit_cap || read.is_err() {
-		let _ = tx.send(());
-	} else {
-		drop(tx);
-	}
-	let status = watchdog
-		.join()
-		.map_err(|_| Error::Internal("pdftotext watchdog panicked".into()))?
-		.map_err(|e| Error::Internal(format!("pdftotext wait failed: {e}")))?;
-	read?;
-
-	// Checked before the status, which is meaningless once we killed the child: what
+	// Checked before the status, which is meaningless once the child was killed: what
 	// was read is a valid prefix of the document's text.
-	if hit_cap {
-		let mut out = accumulate(&buf, max_chars);
-		out.truncated = true;
-		return Ok(out);
+	if out.truncated {
+		let mut text = accumulate(&out.stdout, max_chars);
+		text.truncated = true;
+		return Ok(text);
 	}
-	// Same reason as `hit_cap`, and deliberately *not* `timed_out`: the output was read
-	// in full and only the child overstayed, so the text is the whole document's and
-	// throwing it away would cost a good PDF its body.
-	if overstayed.load(Ordering::Relaxed) {
-		return Ok(accumulate(&buf, max_chars));
-	}
-	if timed_out.load(Ordering::Relaxed) {
-		return Err(Error::ValidationError("PDF extraction timed out".into()));
-	}
-	if !status.success() {
+	// An overstay kill came after stdout's EOF: the text is whole.
+	if !out.stdout_ok() {
 		return Err(Error::ValidationError(format!(
 			"pdftotext cannot read this PDF (exit {})",
-			status.code().map_or_else(|| "signal".to_owned(), |c| c.to_string())
+			out.status.code().map_or_else(|| "signal".to_owned(), |c| c.to_string())
 		)));
 	}
-	Ok(accumulate(&buf, max_chars))
+	Ok(accumulate(&out.stdout, max_chars))
 }
 
 fn accumulate(out: &[u8], max_chars: usize) -> ExtractedText {

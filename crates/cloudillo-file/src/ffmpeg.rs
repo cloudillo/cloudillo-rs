@@ -10,10 +10,22 @@
 //! - Extracting audio from video files
 
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::Command;
 
 use crate::prelude::*;
+use cloudillo_types::run_tool::{ToolLimits, run_tool};
+
+/// Demuxers ffmpeg/ffprobe may open, as `-format_whitelist` matches them (any one name of a
+/// demuxer's comma list): mp4/mov/m4a/3gp, mkv/webm, avi, MPEG-TS/PS, ogg/opus, mp3, flac,
+/// wav, raw aac, flv, asf/wmv. Playlist and indirection demuxers (hls, concat, image2, …)
+/// are left out on purpose: they open further inputs named inside the upload.
+const DEMUXERS: &str = "mov,matroska,avi,mpegts,mpeg,ogg,mp3,flac,wav,aac,flv,asf";
+
+/// Input options placed before every `-i` (and ffprobe's input). The protocol whitelist alone
+/// would still let a playlist demuxer read `file:` paths, hence the format whitelist.
+const INPUT_WHITELIST: [&str; 4] =
+	["-protocol_whitelist", "file,pipe", "-format_whitelist", DEMUXERS];
 
 /// Video stream information
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,21 +114,16 @@ pub struct FFmpeg;
 impl FFmpeg {
 	/// Probe a media file and get its information
 	pub fn probe(input: &Path) -> ClResult<MediaInfo> {
-		let output = Command::new("ffprobe")
-			.env_remove("SECRET_KEY")
-			.args([
-				"-v",
-				"quiet",
-				"-print_format",
-				"json",
-				"-show_format",
-				"-show_streams",
-				input.to_str().ok_or(Error::Internal("invalid path".into()))?,
-			])
-			.output()
-			.map_err(|e| Error::Internal(format!("ffprobe failed: {}", e)))?;
+		let mut args: Vec<&OsStr> =
+			["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams"]
+				.into_iter()
+				.chain(INPUT_WHITELIST)
+				.map(OsStr::new)
+				.collect();
+		args.push(input.as_os_str());
+		let output = run_tool("ffprobe", &args, &ToolLimits::PROBE)?;
 
-		if !output.status.success() {
+		if !output.stdout_ok() {
 			let stderr = String::from_utf8_lossy(&output.stderr);
 			return Err(Error::Internal(format!("ffprobe failed: {}", stderr)));
 		}
@@ -225,29 +232,42 @@ impl FFmpeg {
 
 	/// Extract a frame from a video at a specific timestamp
 	pub fn extract_frame(input: &Path, output: &Path, seek_seconds: f64) -> ClResult<()> {
-		let status = Command::new("ffmpeg")
-			.env_remove("SECRET_KEY")
-			.args([
-				"-y",
-				"-ss",
-				&format!("{:.3}", seek_seconds),
-				"-i",
-				input.to_str().ok_or(Error::Internal("invalid input path".into()))?,
-				"-vframes",
-				"1",
-				"-q:v",
-				"2",
-				"-update",
-				"1",
-				output.to_str().ok_or(Error::Internal("invalid output path".into()))?,
-			])
-			.status()
-			.map_err(|e| Error::Internal(format!("ffmpeg failed: {}", e)))?;
+		Self::run_ffmpeg(
+			&["-y", "-ss", &format!("{:.3}", seek_seconds)],
+			input,
+			&["-vframes", "1", "-q:v", "2", "-update", "1"],
+			output,
+			&ToolLimits::FFMPEG_FRAME,
+			"ffmpeg frame extraction failed",
+		)
+	}
 
-		if !status.success() {
-			return Err(Error::Internal("ffmpeg frame extraction failed".into()));
+	/// `ffmpeg <pre> <whitelists> -i <input> <post> <output>`; a non-zero exit is
+	/// `Internal(failure)`.
+	fn run_ffmpeg(
+		pre: &[&str],
+		input: &Path,
+		post: &[&str],
+		output: &Path,
+		limits: &ToolLimits,
+		failure: &str,
+	) -> ClResult<()> {
+		let mut args: Vec<&OsStr> = pre
+			.iter()
+			.copied()
+			.chain(INPUT_WHITELIST)
+			.chain(["-i"])
+			.map(OsStr::new)
+			.collect();
+		args.push(input.as_os_str());
+		args.extend(post.iter().map(OsStr::new));
+		args.push(output.as_os_str());
+
+		// Not `stdout_ok`: ffmpeg writes a file, and EOF on stdout says nothing of whether
+		// that file is complete, so an overstay kill is a failure.
+		if !run_tool("ffmpeg", &args, limits)?.status.success() {
+			return Err(Error::Internal(failure.into()));
 		}
-
 		Ok(())
 	}
 
@@ -264,12 +284,10 @@ impl FFmpeg {
 			opts.max_dim, opts.max_dim
 		);
 
-		let status = Command::new("ffmpeg")
-			.env_remove("SECRET_KEY")
-			.args([
-				"-y",
-				"-i",
-				input.to_str().ok_or(Error::Internal("invalid input path".into()))?,
+		Self::run_ffmpeg(
+			&["-y"],
+			input,
+			&[
 				"-c:v",
 				&opts.codec,
 				"-preset",
@@ -284,14 +302,11 @@ impl FFmpeg {
 				"128k",
 				"-movflags",
 				"+faststart",
-				output.to_str().ok_or(Error::Internal("invalid output path".into()))?,
-			])
-			.status()
-			.map_err(|e| Error::Internal(format!("ffmpeg failed: {}", e)))?;
-
-		if !status.success() {
-			return Err(Error::Internal("ffmpeg video transcode failed".into()));
-		}
+			],
+			output,
+			&ToolLimits::FFMPEG_TRANSCODE,
+			"ffmpeg video transcode failed",
+		)?;
 
 		// Get the actual output resolution
 		let info = Self::probe(output)?;
@@ -304,25 +319,20 @@ impl FFmpeg {
 
 	/// Extract audio from a video or transcode audio file
 	pub fn extract_audio(input: &Path, output: &Path, opts: &AudioExtractOpts) -> ClResult<f64> {
-		let status = Command::new("ffmpeg")
-			.env_remove("SECRET_KEY")
-			.args([
-				"-y",
-				"-i",
-				input.to_str().ok_or(Error::Internal("invalid input path".into()))?,
+		Self::run_ffmpeg(
+			&["-y"],
+			input,
+			&[
 				"-vn", // No video
 				"-c:a",
 				&opts.codec,
 				"-b:a",
 				&format!("{}k", opts.bitrate),
-				output.to_str().ok_or(Error::Internal("invalid output path".into()))?,
-			])
-			.status()
-			.map_err(|e| Error::Internal(format!("ffmpeg failed: {}", e)))?;
-
-		if !status.success() {
-			return Err(Error::Internal("ffmpeg audio extraction failed".into()));
-		}
+			],
+			output,
+			&ToolLimits::FFMPEG_TRANSCODE,
+			"ffmpeg audio extraction failed",
+		)?;
 
 		// Get the duration of the output file
 		let info = Self::probe(output)?;

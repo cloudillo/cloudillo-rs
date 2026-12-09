@@ -10,8 +10,8 @@
 use async_trait::async_trait;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 
 use crate::prelude::*;
@@ -19,6 +19,7 @@ use crate::{image, store};
 use cloudillo_core::scheduler::{Task, TaskId};
 use cloudillo_types::blob_adapter;
 use cloudillo_types::meta_adapter;
+use cloudillo_types::run_tool::{ToolLimits, run_tool};
 
 /// PDF metadata extracted from pdfinfo
 #[derive(Debug, Clone)]
@@ -28,13 +29,9 @@ pub struct PdfInfo {
 
 /// Get PDF page count using pdfinfo
 pub fn get_pdf_info(input: &Path) -> ClResult<PdfInfo> {
-	let output = Command::new("pdfinfo")
-		.env_remove("SECRET_KEY")
-		.arg(input.to_str().ok_or(Error::Internal("invalid path".into()))?)
-		.output()
-		.map_err(|e| Error::Internal(format!("pdfinfo failed: {}", e)))?;
+	let output = run_tool("pdfinfo", &[input.as_os_str()], &ToolLimits::PROBE)?;
 
-	if !output.status.success() {
+	if !output.stdout_ok() {
 		let stderr = String::from_utf8_lossy(&output.stderr);
 		return Err(Error::Internal(format!("pdfinfo failed: {}", stderr)));
 	}
@@ -53,30 +50,24 @@ pub fn get_pdf_info(input: &Path) -> ClResult<PdfInfo> {
 /// Generate thumbnail from first page of PDF using pdftoppm
 pub fn generate_pdf_thumbnail(input: &Path, output: &Path, dpi: u32) -> ClResult<()> {
 	// pdftoppm outputs to filename-1.png for first page
-	let output_base = output
-		.with_extension("")
-		.to_str()
-		.ok_or(Error::Internal("invalid output path".into()))?
-		.to_string();
+	let output_base = output.with_extension("");
+	let dpi = dpi.to_string();
 
-	let status = Command::new("pdftoppm")
-		.env_remove("SECRET_KEY")
-		.args([
-			"-png",
-			"-f",
-			"1", // First page
-			"-l",
-			"1", // Last page (same as first = only first page)
-			"-r",
-			&dpi.to_string(),
-			"-singlefile",
-			input.to_str().ok_or(Error::Internal("invalid input path".into()))?,
-			&output_base,
-		])
-		.status()
-		.map_err(|e| Error::Internal(format!("pdftoppm failed: {}", e)))?;
+	let args: [&OsStr; 10] = [
+		"-png".as_ref(),
+		"-f".as_ref(),
+		"1".as_ref(), // First page
+		"-l".as_ref(),
+		"1".as_ref(), // Last page (same as first = only first page)
+		"-r".as_ref(),
+		dpi.as_ref(),
+		"-singlefile".as_ref(),
+		input.as_os_str(),
+		output_base.as_os_str(),
+	];
+	let output = run_tool("pdftoppm", &args, &ToolLimits::PDF_RENDER)?;
 
-	if !status.success() {
+	if !output.status.success() {
 		return Err(Error::Internal("pdftoppm thumbnail generation failed".into()));
 	}
 
