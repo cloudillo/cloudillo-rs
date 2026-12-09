@@ -314,7 +314,8 @@ impl EmailSender {
 			}
 			"starttls" => {
 				debug!("Using STARTTLS mode");
-				lettre::transport::smtp::client::Tls::Opportunistic(
+				// Required, not Opportunistic: a stripped STARTTLS offer must not send AUTH in clear
+				lettre::transport::smtp::client::Tls::Required(
 					lettre::transport::smtp::client::TlsParameters::builder(config.host.clone())
 						.build()
 						.map_err(|e| {
@@ -323,7 +324,19 @@ impl EmailSender {
 				)
 			}
 			"none" => {
-				debug!("No TLS mode");
+				let has_creds = !config.username.is_empty() || !config.password.is_empty();
+				let loopback = config.host.eq_ignore_ascii_case("localhost")
+					|| config
+						.host
+						.trim_matches(|c| c == '[' || c == ']')
+						.parse::<std::net::IpAddr>()
+						.is_ok_and(|ip| ip.is_loopback());
+				if has_creds && !loopback {
+					return Err(Error::ConfigError(
+						"TLS mode 'none' would send SMTP credentials in plaintext to a non-loopback host; use 'starttls' or 'tls'".into(),
+					));
+				}
+				warn!("SMTP TLS mode 'none': mail to {} is sent unencrypted", config.host);
 				lettre::transport::smtp::client::Tls::None
 			}
 			other => {
