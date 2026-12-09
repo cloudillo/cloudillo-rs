@@ -13,9 +13,11 @@ use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::prelude::*;
+use cloudillo_core::request::{allow_private_federation, filtered_http_connector, is_filtered_ip};
 use cloudillo_types::meta_adapter::PushSubscriptionData;
 use cloudillo_types::types::SHARED_TN;
 
@@ -112,6 +114,7 @@ pub async fn send_notification(
 
 	// Send the HTTP/2 POST request
 	send_push_request(
+		app.opts.enable_dnssec,
 		&subscription.endpoint,
 		&encrypted.body,
 		&encrypted.salt,
@@ -210,8 +213,30 @@ fn create_vapid_jwt(endpoint: &str, id_tag: &str, private_key_raw: &str) -> Resu
 	encode(&header, &claims, &encoding_key).map_err(|e| format!("JWT encoding failed: {}", e))
 }
 
+/// Checks a push endpoint before it is stored or POSTed to: it must be an https URL, and an
+/// IP-literal host must pass [`is_filtered_ip`] (hyper's `HttpConnector` connects to literals
+/// without asking the resolver). Named hosts are filtered by the resolver at connect time.
+/// `ALLOW_PRIVATE_FEDERATION=1` lifts the IP check, as it does for the resolver.
+pub(crate) fn check_endpoint(endpoint: &str) -> Result<(), String> {
+	let url = url::Url::parse(endpoint).map_err(|e| format!("invalid push endpoint: {e}"))?;
+	if url.scheme() != "https" {
+		return Err("push endpoint must be https".into());
+	}
+	let ip = match url.host() {
+		Some(url::Host::Domain(_)) => return Ok(()),
+		Some(url::Host::Ipv4(v4)) => IpAddr::V4(v4),
+		Some(url::Host::Ipv6(v6)) => IpAddr::V6(v6),
+		None => return Err("push endpoint has no host".into()),
+	};
+	if is_filtered_ip(ip) && !allow_private_federation() {
+		return Err("push endpoint address is not allowed".into());
+	}
+	Ok(())
+}
+
 /// Send the encrypted push request
 async fn send_push_request(
+	dnssec: bool,
 	endpoint: &str,
 	body: &[u8],
 	_salt: &[u8],
@@ -219,12 +244,21 @@ async fn send_push_request(
 	vapid_jwt: &str,
 	vapid_public_key: &str,
 ) -> PushResult {
-	// Create HTTP/2 client for push service
+	if let Err(e) = check_endpoint(endpoint) {
+		return PushResult::PermanentError(e);
+	}
+
+	// HTTP/2 client for the push service, resolving through the filtered federation resolver.
+	// resolver + client built per send (no shared DNS cache); keep one on App if push volume grows.
+	let http = match filtered_http_connector(dnssec) {
+		Ok(h) => h,
+		Err(e) => return PushResult::PermanentError(format!("resolver error: {}", e)),
+	};
 	let connector = match HttpsConnectorBuilder::new()
 		.with_native_roots()
 		.map_err(|e| format!("TLS error: {}", e))
 	{
-		Ok(c) => c.https_only().enable_http2().build(),
+		Ok(c) => c.https_only().enable_http2().wrap_connector(http),
 		Err(e) => return PushResult::PermanentError(e),
 	};
 
@@ -335,6 +369,27 @@ pub async fn send_to_tenant(
 	}
 
 	Ok(success_count)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::check_endpoint;
+
+	#[test]
+	fn endpoint_filter() {
+		for bad in [
+			"http://push.example.com/x",
+			"https://10.0.0.1/x",
+			"https://[::1]/x",
+			"https://[64:ff9b::a00:1]/x",
+			"https://198.18.0.1/x",
+		] {
+			assert!(check_endpoint(bad).is_err(), "expected refuse for {bad}");
+		}
+		for good in ["https://push.example.com/x", "https://8.8.8.8/x"] {
+			assert!(check_endpoint(good).is_ok(), "expected allow for {good}");
+		}
+	}
 }
 
 // vim: ts=4

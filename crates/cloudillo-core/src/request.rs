@@ -13,7 +13,7 @@ use hyper_util::client::legacy::{Client, connect::HttpConnector, connect::dns::N
 use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::borrow::Cow;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -36,9 +36,65 @@ use cloudillo_types::validation::{id_tag_to_ascii, validate_id_tag};
 
 /// Resolver of the federation client: hickory, built from the system configuration
 /// (`/etc/resolv.conf`). With `ENABLE_DNSSEC` it validates DNSSEC: bogus answers are
-/// refused, unsigned (insecure) zones still resolve.
+/// refused, unsigned (insecure) zones still resolve. Addresses [`is_filtered_ip`] refuses are
+/// dropped (SSRF guard) unless `ALLOW_PRIVATE_FEDERATION=1`; a name left with none fails to resolve.
 #[derive(Clone)]
-struct DnssecResolver(TokioResolver);
+pub struct DnssecResolver(TokioResolver);
+
+/// `ALLOW_PRIVATE_FEDERATION=1` (exactly): dev/test escape hatch that lifts the
+/// [`is_filtered_ip`] filter for federation and Web Push.
+pub fn allow_private_federation() -> bool {
+	std::env::var("ALLOW_PRIVATE_FEDERATION").as_deref() == Ok("1")
+}
+
+/// Whether an outbound connection to `ip` must be refused: private, loopback, link-local,
+/// CGNAT (100.64/10), "this network" (0/8), benchmarking (198.18/15), IETF (192.0.0/24),
+/// reserved (240/4, broadcast included), multicast; on IPv6 also ULA (fc00::/7), site-local
+/// (fec0::/10), the deprecated IPv4-compatible `::/96`, and NAT64 (64:ff9b::/96) or 6to4
+/// (2002::/16) addresses whose embedded IPv4 is filtered. IPv4-mapped addresses are unwrapped.
+pub fn is_filtered_ip(ip: IpAddr) -> bool {
+	match ip.to_canonical() {
+		IpAddr::V4(v4) => {
+			let [a, b, c, _] = v4.octets();
+			v4.is_private()
+				|| v4.is_loopback()
+				|| v4.is_link_local()
+				|| v4.is_multicast()
+				|| is_cgnat(v4)
+				|| a == 0 || a >= 240
+				|| (a == 198 && (b & 0xfe) == 18)
+				|| (a == 192 && b == 0 && c == 0)
+		}
+		IpAddr::V6(v6) => {
+			let seg = v6.segments();
+			let o = v6.octets();
+			let embedded = |i: usize| Ipv4Addr::new(o[i], o[i + 1], o[i + 2], o[i + 3]);
+			v6.is_multicast()
+				|| v6.is_unique_local()
+				|| v6.is_unicast_link_local()
+				|| (seg[0] & 0xffc0) == 0xfec0
+				// `::/96`: unspecified, loopback and IPv4-compatible
+				|| seg[..6].iter().all(|s| *s == 0)
+				|| (seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && is_filtered_ip(embedded(12).into()))
+				|| (seg[0] == 0x2002 && is_filtered_ip(embedded(2).into()))
+		}
+	}
+}
+
+/// 100.64.0.0/10 (RFC 6598 shared address space)
+fn is_cgnat(ip: Ipv4Addr) -> bool {
+	let [a, b, ..] = ip.octets();
+	a == 100 && (b & 0xc0) == 64
+}
+
+/// HTTP connector resolving through [`DnssecResolver`] (address filter included), accepting
+/// https URIs so a TLS layer (`HttpsConnectorBuilder::wrap_connector`) can wrap it.
+pub fn filtered_http_connector(dnssec: bool) -> ClResult<HttpConnector<DnssecResolver>> {
+	let mut http = HttpConnector::new_with_resolver(DnssecResolver(build_dnssec_resolver(dnssec)?));
+	// The TLS wrapper's `https_only()` enforces the scheme; the inner connector must accept https.
+	http.enforce_http(false);
+	Ok(http)
+}
 
 fn build_dnssec_resolver(validate: bool) -> ClResult<TokioResolver> {
 	let mut builder = TokioResolver::builder_tokio()
@@ -69,8 +125,20 @@ impl tower::Service<Name> for DnssecResolver {
 					name.as_str()
 				)));
 			}
+			let allow_private = allow_private_federation();
 			// Port 0: `HttpConnector` sets the URI's port on every address.
-			Ok(lookup.iter().map(|ip| SocketAddr::new(ip, 0)).collect::<Vec<_>>().into_iter())
+			let addrs: Vec<_> = lookup
+				.iter()
+				.filter(|ip| allow_private || !is_filtered_ip(*ip))
+				.map(|ip| SocketAddr::new(ip, 0))
+				.collect();
+			if addrs.is_empty() {
+				return Err(std::io::Error::other(format!(
+					"{} resolves only to refused (private/local) addresses",
+					name.as_str()
+				)));
+			}
+			Ok(addrs.into_iter())
 		})
 	}
 }
@@ -148,10 +216,7 @@ impl Request {
 				"DNSSEC validation disabled for federation requests (set ENABLE_DNSSEC to enable)"
 			);
 		}
-		let resolver = DnssecResolver(build_dnssec_resolver(dnssec)?);
-		let mut http = HttpConnector::new_with_resolver(resolver);
-		// `https_only()` below enforces the scheme; the inner connector must accept https URIs.
-		http.enforce_http(false);
+		let http = filtered_http_connector(dnssec)?;
 		let client = HttpsConnectorBuilder::new()
 			.with_native_roots()
 			.map_err(|_| Error::ConfigError("no native root CA certificates found".into()))?
@@ -663,6 +728,56 @@ mod tests {
 		assert!(!any_bogus([Proof::Secure, Proof::Insecure]));
 		assert!(any_bogus([Proof::Secure, Proof::Bogus]));
 		assert!(!any_bogus([]));
+	}
+
+	#[test]
+	fn filtered_ip_ranges() {
+		let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+		for bad in [
+			"10.0.0.1",
+			"172.16.5.5",
+			"192.168.1.1",
+			"127.0.0.1",
+			"169.254.169.254",
+			"100.64.0.1",
+			"100.127.255.255",
+			"0.0.0.0",
+			"255.255.255.255",
+			"::1",
+			"::",
+			"fe80::1",
+			"fc00::1",
+			"fd12:3456::1",
+			"::ffff:10.0.0.1",
+			"::ffff:127.0.0.1",
+			"0.1.2.3",
+			"198.18.0.1",
+			"198.19.255.255",
+			"240.0.0.1",
+			"192.0.0.8",
+			"fec0::1",
+			"::10.0.0.1",
+			"::8.8.8.8",
+			"64:ff9b::10.0.0.1",
+			"64:ff9b::7f00:1",
+			"2002:a00:1::1",
+			"2002:7f00:1::",
+		] {
+			assert!(is_filtered_ip(ip(bad)), "expected refuse for {bad}");
+		}
+		for good in [
+			"8.8.8.8",
+			"100.63.255.255",
+			"100.128.0.1",
+			"2001:4860:4860::8888",
+			"::ffff:1.1.1.1",
+			"198.20.0.1",
+			"192.0.1.1",
+			"64:ff9b::808:808",
+			"2002:808:808::1",
+		] {
+			assert!(!is_filtered_ip(ip(good)), "expected allow for {good}");
+		}
 	}
 
 	/// Network test: a signed zone must not come back bogus through the system's upstream

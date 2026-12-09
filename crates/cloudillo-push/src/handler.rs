@@ -77,6 +77,9 @@ pub async fn post_subscription(
 		return Err(Error::PermissionDenied);
 	}
 
+	// The server POSTs to this URL later: https only, no private/local IP literal (SSRF).
+	crate::send::check_endpoint(&body.subscription.endpoint).map_err(Error::ValidationError)?;
+
 	tracing::info!(
 		tn_id = %auth.tn_id.0,
 		endpoint = %body.subscription.endpoint,
