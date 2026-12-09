@@ -155,8 +155,8 @@ pub fn mask_email(email: &str) -> Option<String> {
 		return None;
 	}
 
-	let local_visible = &local[..local.len().min(1)];
-	let domain_visible = &domain_name[..domain_name.len().min(1)];
+	let local_visible = local.chars().next()?;
+	let domain_visible = domain_name.chars().next()?;
 
 	Some(format!("{}***@{}***.{}", local_visible, domain_visible, tld))
 }
@@ -289,6 +289,7 @@ mod tests {
 		assert_eq!(super::mask_email("@example.com"), None);
 		assert_eq!(super::mask_email("user@.com"), None);
 		assert_eq!(super::mask_email(""), None);
+		assert_eq!(super::mask_email("élise@ünï.hu"), Some("é***@ü***.hu".to_string()));
 	}
 }
 
