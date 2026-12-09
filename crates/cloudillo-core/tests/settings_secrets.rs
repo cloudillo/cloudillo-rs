@@ -23,7 +23,13 @@ const TN: TnId = TnId(1);
 async fn meta() -> (Arc<dyn MetaAdapter>, TempDir) {
 	let tmp = TempDir::new().unwrap();
 	let worker = Arc::new(WorkerPool::new(1, 1, 1));
-	let meta = MetaAdapterSqlite::new(worker, tmp.path()).await.unwrap();
+	let meta = MetaAdapterSqlite::new(
+		worker,
+		tmp.path(),
+		std::sync::Arc::new(cloudillo_types::secret_box::SecretBox::disabled()),
+	)
+	.await
+	.unwrap();
 	meta.create_tenant(TN, "alice").await.unwrap();
 	(Arc::new(meta), tmp)
 }

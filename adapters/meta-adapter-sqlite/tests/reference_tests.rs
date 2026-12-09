@@ -7,7 +7,10 @@
 //! NotFound for missing refs, and the empty-patch no-op contract.
 #![allow(clippy::panic, clippy::expect_used, clippy::unwrap_used)]
 
+mod common;
+
 use cloudillo_meta_adapter_sqlite::MetaAdapterSqlite;
+use cloudillo_types::hasher::ref_hash;
 use cloudillo_types::meta_adapter::{CreateRefOptions, MetaAdapter, UpdateRefOptions};
 use cloudillo_types::prelude::Error;
 use cloudillo_types::types::{Patch, TnId};
@@ -18,9 +21,7 @@ use tempfile::TempDir;
 async fn create_test_adapter() -> (MetaAdapterSqlite, TempDir) {
 	let temp_dir = TempDir::new().expect("Failed to create temp directory");
 	let worker_pool = Arc::new(WorkerPool::new(1, 1, 1));
-	let adapter = MetaAdapterSqlite::new(worker_pool, temp_dir.path())
-		.await
-		.expect("Failed to create adapter");
+	let adapter = common::new_adapter(worker_pool, temp_dir.path()).await;
 	(adapter, temp_dir)
 }
 
@@ -33,6 +34,7 @@ async fn seed_share_ref(adapter: &MetaAdapterSqlite, tn_id: TnId, ref_id: &str) 
 		resource_id: Some("file-abc".to_string()),
 		access_level: Some('R'),
 		params: None,
+		created_by: None,
 	};
 	adapter.create_ref(tn_id, ref_id, &opts).await.expect("seed ref");
 }
@@ -45,7 +47,10 @@ async fn test_update_ref_access_level_only() {
 	seed_share_ref(&adapter, tn_id, "ref-a1").await;
 
 	let opts = UpdateRefOptions { access_level: Patch::Value('C'), ..Default::default() };
-	let updated = adapter.update_ref(tn_id, "ref-a1", &opts).await.expect("update access_level");
+	let updated = adapter
+		.update_ref(tn_id, &ref_hash("ref-a1"), &opts)
+		.await
+		.expect("update access_level");
 
 	assert_eq!(updated.access_level, Some('C'));
 	assert_eq!(updated.description.as_deref(), Some("initial label"));
@@ -62,7 +67,10 @@ async fn test_update_ref_description_to_null_clears() {
 	seed_share_ref(&adapter, tn_id, "ref-a2").await;
 
 	let opts = UpdateRefOptions { description: Patch::Null, ..Default::default() };
-	let updated = adapter.update_ref(tn_id, "ref-a2", &opts).await.expect("clear description");
+	let updated = adapter
+		.update_ref(tn_id, &ref_hash("ref-a2"), &opts)
+		.await
+		.expect("clear description");
 
 	assert!(updated.description.is_none(), "description should be cleared to NULL");
 	// Other fields untouched.
@@ -78,7 +86,10 @@ async fn test_update_ref_count_to_null_unlimited() {
 	seed_share_ref(&adapter, tn_id, "ref-a3").await;
 
 	let opts = UpdateRefOptions { count: Patch::Null, ..Default::default() };
-	let updated = adapter.update_ref(tn_id, "ref-a3", &opts).await.expect("clear count");
+	let updated = adapter
+		.update_ref(tn_id, &ref_hash("ref-a3"), &opts)
+		.await
+		.expect("clear count");
 
 	assert!(updated.count.is_none(), "count should be NULL (unlimited)");
 	assert_eq!(updated.description.as_deref(), Some("initial label"));
@@ -91,7 +102,7 @@ async fn test_update_ref_missing_returns_not_found() {
 	adapter.create_tenant(tn_id, "alice").await.expect("create tenant");
 
 	let opts = UpdateRefOptions { access_level: Patch::Value('W'), ..Default::default() };
-	let err = adapter.update_ref(tn_id, "does-not-exist", &opts).await.unwrap_err();
+	let err = adapter.update_ref(tn_id, &ref_hash("does-not-exist"), &opts).await.unwrap_err();
 	assert!(matches!(err, Error::NotFound), "expected NotFound, got {:?}", err);
 }
 
@@ -104,7 +115,7 @@ async fn test_update_ref_empty_patch_is_noop() {
 
 	let opts = UpdateRefOptions::default();
 	let updated = adapter
-		.update_ref(tn_id, "ref-a4", &opts)
+		.update_ref(tn_id, &ref_hash("ref-a4"), &opts)
 		.await
 		.expect("empty patch should succeed as no-op");
 
@@ -123,11 +134,17 @@ async fn test_update_ref_expires_at_set_and_clear() {
 	let future =
 		cloudillo_types::types::Timestamp(cloudillo_types::types::Timestamp::now().0 + 3600);
 	let opts_set = UpdateRefOptions { expires_at: Patch::Value(future), ..Default::default() };
-	let after_set = adapter.update_ref(tn_id, "ref-a5", &opts_set).await.expect("set exp");
+	let after_set = adapter
+		.update_ref(tn_id, &ref_hash("ref-a5"), &opts_set)
+		.await
+		.expect("set exp");
 	assert_eq!(after_set.expires_at.map(|t| t.0), Some(future.0));
 
 	let opts_clear = UpdateRefOptions { expires_at: Patch::Null, ..Default::default() };
-	let after_clear = adapter.update_ref(tn_id, "ref-a5", &opts_clear).await.expect("clear exp");
+	let after_clear = adapter
+		.update_ref(tn_id, &ref_hash("ref-a5"), &opts_clear)
+		.await
+		.expect("clear exp");
 	assert_eq!(after_clear.expires_at, None);
 }
 
@@ -150,11 +167,12 @@ async fn test_update_ref_resurrect_count_blocked_by_sql_guard() {
 		resource_id: Some("file-xyz".to_string()),
 		access_level: Some('R'),
 		params: None,
+		created_by: None,
 	};
 	adapter.create_ref(tn_id, "ref-used", &opts).await.expect("seed used ref");
 
 	let patch = UpdateRefOptions { count: Patch::Value(5), ..Default::default() };
-	let err = adapter.update_ref(tn_id, "ref-used", &patch).await.unwrap_err();
+	let err = adapter.update_ref(tn_id, &ref_hash("ref-used"), &patch).await.unwrap_err();
 	match err {
 		Error::ValidationError(msg) => {
 			assert!(msg.contains("resurrect"), "expected resurrection message, got: {}", msg);
@@ -178,11 +196,12 @@ async fn test_update_ref_resurrect_zero_count_returns_validation_error() {
 		resource_id: Some("file-zzz".to_string()),
 		access_level: Some('R'),
 		params: None,
+		created_by: None,
 	};
 	adapter.create_ref(tn_id, "ref-used-2", &opts).await.expect("seed used ref");
 
 	let patch = UpdateRefOptions { count: Patch::Null, ..Default::default() };
-	let err = adapter.update_ref(tn_id, "ref-used-2", &patch).await.unwrap_err();
+	let err = adapter.update_ref(tn_id, &ref_hash("ref-used-2"), &patch).await.unwrap_err();
 	match err {
 		Error::ValidationError(msg) => {
 			assert!(msg.contains("resurrect"), "expected resurrection message, got: {}", msg);
@@ -207,6 +226,7 @@ async fn test_update_ref_non_share_file_adapter_allows() {
 		resource_id: None,
 		access_level: None,
 		params: None,
+		created_by: None,
 	};
 	adapter.create_ref(tn_id, "ref-inv", &opts).await.expect("seed invite ref");
 
@@ -215,7 +235,7 @@ async fn test_update_ref_non_share_file_adapter_allows() {
 		..Default::default()
 	};
 	let updated = adapter
-		.update_ref(tn_id, "ref-inv", &patch)
+		.update_ref(tn_id, &ref_hash("ref-inv"), &patch)
 		.await
 		.expect("adapter is permissive; handler enforces I2");
 	assert_eq!(updated.description.as_deref(), Some("hijacked"));

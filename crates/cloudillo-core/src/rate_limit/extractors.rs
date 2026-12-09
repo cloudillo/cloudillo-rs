@@ -7,6 +7,7 @@
 //! Supports IPv4 /32, /24 and IPv6 /64, /48 address levels.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::LazyLock;
 
 use axum::extract::ConnectInfo;
 use hyper::Request;
@@ -175,16 +176,32 @@ pub fn rewrite_client_ip<B>(req: &mut Request<B>, mode: &ServerMode) {
 	}
 }
 
-/// Extract IP from X-Forwarded-For header
+/// Number of trusted reverse proxies in front of the server (`TRUSTED_PROXY_HOPS`, default 1).
+/// Each one appends the address it saw to `X-Forwarded-For`, so the client is the entry this
+/// many places from the right; everything left of it is client-supplied and spoofable.
+static TRUSTED_PROXY_HOPS: LazyLock<usize> = LazyLock::new(|| {
+	std::env::var("TRUSTED_PROXY_HOPS")
+		.ok()
+		.and_then(|v| v.trim().parse::<usize>().ok())
+		.filter(|&n| n > 0)
+		.unwrap_or(1)
+});
+
+/// Extract IP from X-Forwarded-For header(s)
 fn extract_from_xff<B>(req: &Request<B>) -> Option<IpAddr> {
-	req.headers()
-		.get("x-forwarded-for")
-		.and_then(|h| h.to_str().ok())
-		.and_then(|s| {
-			// X-Forwarded-For can contain multiple IPs: "client, proxy1, proxy2"
-			// Take the first (leftmost) IP as the original client
-			s.split(',').next().map(str::trim).and_then(|ip| ip.parse().ok())
-		})
+	let joined = req
+		.headers()
+		.get_all("x-forwarded-for")
+		.iter()
+		.filter_map(|h| h.to_str().ok())
+		.collect::<Vec<_>>()
+		.join(",");
+	xff_client(&joined, *TRUSTED_PROXY_HOPS)
+}
+
+/// The entry `hops` places from the right of an `X-Forwarded-For` list ("client, proxy1, ...").
+fn xff_client(xff: &str, hops: usize) -> Option<IpAddr> {
+	xff.rsplit(',').nth(hops.checked_sub(1)?).and_then(|ip| ip.trim().parse().ok())
 }
 
 /// Extract IP from X-Real-IP header
@@ -273,6 +290,32 @@ mod tests {
 			.unwrap_or_default();
 		req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
 		req
+	}
+
+	#[test]
+	fn xff_takes_entry_hops_from_the_right() {
+		let ip = |s: &str| s.parse::<IpAddr>().ok();
+		let xff = "1.2.3.4, 203.0.113.7, 10.0.0.2";
+		assert_eq!(xff_client(xff, 1), ip("10.0.0.2"));
+		assert_eq!(xff_client(xff, 2), ip("203.0.113.7"));
+		assert_eq!(xff_client(xff, 3), ip("1.2.3.4"));
+		assert_eq!(xff_client(xff, 4), None);
+		assert_eq!(xff_client(xff, 0), None);
+		assert_eq!(xff_client("203.0.113.7", 1), ip("203.0.113.7"));
+	}
+
+	#[test]
+	fn xff_spoofed_leftmost_entry_is_ignored() {
+		let mut req = Request::builder()
+			.header("x-forwarded-for", "6.6.6.6")
+			.header("x-forwarded-for", "203.0.113.7")
+			.body(())
+			.unwrap_or_default();
+		req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
+		assert_eq!(
+			extract_client_ip(&req, &ServerMode::Proxy),
+			Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)))
+		);
 	}
 
 	fn peer_of(req: &Request<()>) -> Option<SocketAddr> {

@@ -60,8 +60,9 @@ impl SecretBox {
 		Self::new(&bytes)
 	}
 
-	/// `SECRET_KEY` (base64, 32 bytes) or `SECRET_KEY_FILE` (a file holding it); neither set =
-	/// no encryption at rest. Never generated: the operator owns the key and backs it up.
+	/// `SECRET_KEY` (base64, 32 bytes) or `SECRET_KEY_FILE` (a file holding it); neither set is a
+	/// config error unless `ALLOW_PLAINTEXT_SECRETS=1` (dev/tests), which gives no encryption at
+	/// rest. Never generated: the operator owns the key and backs it up.
 	pub fn from_env() -> ClResult<Self> {
 		let key = match (std::env::var("SECRET_KEY").ok(), std::env::var("SECRET_KEY_FILE").ok()) {
 			(Some(_), Some(_)) => {
@@ -72,7 +73,16 @@ impl SecretBox {
 			(Some(key), None) => key,
 			(None, Some(path)) => std::fs::read_to_string(&path)
 				.map_err(|e| Error::ConfigError(format!("SECRET_KEY_FILE {path:?}: {e}")))?,
-			(None, None) => return Ok(Self::disabled()),
+			(None, None) if std::env::var("ALLOW_PLAINTEXT_SECRETS").as_deref() == Ok("1") => {
+				return Ok(Self::disabled());
+			}
+			(None, None) => {
+				return Err(Error::ConfigError(
+					"SECRET_KEY or SECRET_KEY_FILE is required (ALLOW_PLAINTEXT_SECRETS=1 to run \
+					 without encryption at rest)"
+						.into(),
+				));
+			}
 		};
 		Self::from_base64(&key)
 	}

@@ -11,9 +11,12 @@
 //! must survive (other ref types, other files, other tenants).
 #![allow(clippy::panic, clippy::expect_used, clippy::unwrap_used)]
 
+mod common;
+
 use std::sync::Arc;
 
 use cloudillo_meta_adapter_sqlite::MetaAdapterSqlite;
+use cloudillo_types::hasher::ref_hash;
 use cloudillo_types::meta_adapter::{
 	CreateFile, CreateRefOptions, CreateShareEntry, FileId, FileStatus, ListNotificationOptions,
 	MetaAdapter, NewNotification, PROFILE_INVITE_REF_TYPE, PublishSiteDoc, SHARE_FILE_REF_TYPE,
@@ -26,9 +29,7 @@ use tempfile::TempDir;
 async fn create_test_adapter() -> (MetaAdapterSqlite, TempDir) {
 	let temp_dir = TempDir::new().expect("Failed to create temp directory");
 	let worker_pool = Arc::new(WorkerPool::new(1, 1, 1));
-	let adapter = MetaAdapterSqlite::new(worker_pool, temp_dir.path())
-		.await
-		.expect("Failed to create adapter");
+	let adapter = common::new_adapter(worker_pool, temp_dir.path()).await;
 	(adapter, temp_dir)
 }
 
@@ -211,12 +212,24 @@ async fn purging_a_tree_cascades_its_links_and_grants_and_nothing_else() {
 	);
 
 	for gone in ["link-root", "link-child"] {
-		assert!(adapter.get_ref(tn_id, gone).await.unwrap().is_none(), "{gone} should be gone");
+		assert!(
+			adapter.get_ref(tn_id, &ref_hash(gone)).await.unwrap().is_none(),
+			"{gone} should be gone"
+		);
 	}
 	for kept in ["invite", "link-keep"] {
-		assert!(adapter.get_ref(tn_id, kept).await.unwrap().is_some(), "{kept} should survive");
+		assert!(
+			adapter.get_ref(tn_id, &ref_hash(kept)).await.unwrap().is_some(),
+			"{kept} should survive"
+		);
 	}
-	assert!(adapter.get_ref(other_tn_id, "link-other-tenant").await.unwrap().is_some());
+	assert!(
+		adapter
+			.get_ref(other_tn_id, &ref_hash("link-other-tenant"))
+			.await
+			.unwrap()
+			.is_some()
+	);
 
 	// Resource side cleared...
 	for gone in [&doomed_eid, &child_b_eid] {
@@ -310,7 +323,7 @@ async fn deleting_by_f_id_resolves_the_content_id() {
 	assert_eq!(purged.refs_removed, 1);
 	assert_eq!(purged.share_entries_removed, 1);
 	assert!(is_deleted(&adapter, tn_id, "f1~by-int").await);
-	assert!(adapter.get_ref(tn_id, "link-int").await.unwrap().is_none());
+	assert!(adapter.get_ref(tn_id, &ref_hash("link-int")).await.unwrap().is_none());
 	assert!(
 		adapter
 			.list_share_entries(tn_id, 'F', &by_int_eid, None, None)
@@ -348,7 +361,7 @@ async fn an_already_tombstoned_child_still_has_its_links_swept() {
 	);
 	assert_eq!(purged.refs_removed, 1);
 	assert_eq!(purged.share_entries_removed, 1);
-	assert!(adapter.get_ref(tn_id, "link-dead-child").await.unwrap().is_none());
+	assert!(adapter.get_ref(tn_id, &ref_hash("link-dead-child")).await.unwrap().is_none());
 	assert!(
 		adapter
 			.list_share_entries(tn_id, 'F', &dead_eid, None, None)
@@ -428,7 +441,7 @@ async fn hard_deleting_a_file_sweeps_its_links_and_grants_too() {
 	adapter.hard_delete_file(tn_id, e_id).await.expect("hard delete");
 
 	assert!(adapter.read_file(tn_id, "f1~gc-me").await.unwrap().is_none(), "row should be gone");
-	assert!(adapter.get_ref(tn_id, "link-gc").await.unwrap().is_none());
+	assert!(adapter.get_ref(tn_id, &ref_hash("link-gc")).await.unwrap().is_none());
 	assert!(
 		adapter
 			.list_share_entries(tn_id, 'F', &gc_eid, None, None)
@@ -443,7 +456,7 @@ async fn hard_deleting_a_file_sweeps_its_links_and_grants_too() {
 	assert!(by_subject.is_empty(), "embed row survived: {by_subject:?}");
 
 	// Everything naming another file is untouched.
-	assert!(adapter.get_ref(tn_id, "link-keep").await.unwrap().is_some());
+	assert!(adapter.get_ref(tn_id, &ref_hash("link-keep")).await.unwrap().is_some());
 	let keep_entries = adapter.list_share_entries(tn_id, 'F', &keep_eid, None, None).await.unwrap();
 	assert_eq!(keep_entries.len(), 1, "only the embed should have been swept from f1~keep");
 	assert_eq!(keep_entries[0].subject_id.as_ref(), "dave.example.com");

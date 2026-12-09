@@ -73,9 +73,10 @@ use crate::push;
 /// and the handler gates that internally. Moving it under `require_tenant_self`
 /// would break self-scoped token issuance for every non-account caller.
 ///
-/// `/api/onboarding/complete` is the single commit point of the reversible
-/// onboarding wizard: it consumes the welcome ref (left intact by
-/// `post_set_password`) to retire the link.
+/// `/api/onboarding/complete` finishes the onboarding wizard for the account
+/// itself. It checks the ref is this tenant's welcome ref, then deletes the
+/// tenant's welcome refs, which ends the onboarding passkey exemption of
+/// `/api/auth/passkeys/challenge`.
 pub(crate) fn session() -> Router<App> {
 	Router::new()
 		.route("/api/auth/logout", post(handler::post_logout))

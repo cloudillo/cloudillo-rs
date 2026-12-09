@@ -500,9 +500,13 @@ pub fn classify_obj(
 }
 
 /// A mint cell's outcome (the mint request already ran in the fixture). A refused parameter
-/// (400) mints nothing: a Deny.
+/// (400) or a spent/expired ref (410) mints nothing: a Deny.
 pub fn classify_mint(c: &MintCell) -> Actual {
-	if c.status == StatusCode::BAD_REQUEST { Actual::Deny } else { status_class(c.status) }
+	if matches!(c.status, StatusCode::BAD_REQUEST | StatusCode::GONE) {
+		Actual::Deny
+	} else {
+		status_class(c.status)
+	}
 }
 
 pub(crate) async fn get(fx: &Fixture, s: &Subject, uri: &str) -> Result<Value, Actual> {

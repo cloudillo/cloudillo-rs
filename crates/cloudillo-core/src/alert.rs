@@ -43,15 +43,11 @@ fn alerted(ev: &AuditEvent) -> bool {
 	}
 }
 
-/// (tenant, actor) a failed-login window is kept for.
-type FailKey = (Option<u32>, Box<str>);
-
 // In-process counters, reset on restart and not shared across nodes; persist them
 // in the auth db if alerts must survive restarts.
-#[derive(Default)]
 struct AlertState {
 	/// Per (tenant, actor): failures in the window.
-	fails: HashMap<FailKey, VecDeque<Instant>>,
+	fails: WindowCounter,
 	/// Per throttle key (see [`throttle_key`]): when the last mail was queued.
 	last_sent: HashMap<String, Instant>,
 }
@@ -72,6 +68,12 @@ fn throttle_key(ev: &AuditEvent) -> Option<String> {
 	Some(format!("{}:{tn:?}:{subject}", ev.event))
 }
 
+impl Default for AlertState {
+	fn default() -> Self {
+		Self { fails: WindowCounter::new(WINDOW), last_sent: HashMap::new() }
+	}
+}
+
 impl AlertState {
 	/// Whether `ev` should be mailed now (alerted, and its throttle key not sent recently).
 	fn decide(&mut self, ev: &AuditEvent, now: Instant) -> bool {
@@ -81,25 +83,18 @@ impl AlertState {
 	/// Count one failed login; `Some(failures)` once the actor reaches the threshold and the
 	/// alert is not throttled.
 	fn login_failed(&mut self, ev: &AuditEvent, now: Instant) -> Option<u64> {
-		self.fails.retain(|_, q| {
-			while q.front().is_some_and(|t| now.duration_since(*t) >= WINDOW) {
-				q.pop_front();
-			}
-			!q.is_empty()
-		});
-		let key = (ev.tn_id.map(|t| t.0), ev.actor.clone().unwrap_or_default());
-		// Hard cap on tracked actors, sprays beyond it go uncounted; per-tenant
-		// counter if that matters
-		if self.fails.len() >= MAX_TRACKED_ACTORS && !self.fails.contains_key(&key) {
-			return None;
-		}
-		let q = self.fails.entry(key.clone()).or_default();
-		q.push_back(now);
-		let count = q.len() as u64;
+		let key =
+			format!("{:?}:{}", ev.tn_id.map(|t| t.0), ev.actor.as_deref().unwrap_or_default());
+		// With no limit, `Err` only means the tracker is full: a spray that size is itself
+		// alert-worthy, and `unthrottled` caps the mails.
+		let count = match self.fails.hit_at(&key, usize::MAX, now) {
+			Ok(n) => n as u64,
+			Err(_) => LOGIN_FAIL_THRESHOLD,
+		};
 		if count < LOGIN_FAIL_THRESHOLD {
 			return None;
 		}
-		self.fails.remove(&key);
+		self.fails.clear(&key);
 		self.unthrottled(ev, now).then_some(count)
 	}
 
@@ -232,9 +227,133 @@ async fn send(app: &App, ev: &AuditEvent, login: bool) -> ClResult<()> {
 	Ok(())
 }
 
+/// Keyed sliding-window counter for per-account limits (TOTP lock, reset quota, failed-login
+/// alerts). In-process: reset on restart and not shared across nodes (accepted). At most
+/// [`MAX_TRACKED_ACTORS`] keys; a new key past the cap is refused (`Err`), not tracked, so a
+/// spray cannot evict a victim's window. Callers fail closed at the cap: the TOTP lock and the
+/// reset quota refuse (reaching it takes 10 000 accounts or IPs), failed-login alerts fire.
+pub struct WindowCounter {
+	window: Duration,
+	hits: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl WindowCounter {
+	pub fn new(window: Duration) -> Self {
+		Self { window, hits: Mutex::new(HashMap::new()) }
+	}
+
+	/// Check and count in one step: `Err(wait until a slot frees)` when `key` already has
+	/// `limit` hits in the window, else count one hit and return the hits now in the window.
+	pub fn hit(&self, key: &str, limit: usize) -> Result<usize, Duration> {
+		self.hit_at(key, limit, Instant::now())
+	}
+
+	/// Refund the latest hit of `key` (a reserved attempt that turned out fine).
+	pub fn unhit(&self, key: &str) {
+		let mut hits = self.hits.lock();
+		if let Some(q) = hits.get_mut(key) {
+			q.pop_back();
+			if q.is_empty() {
+				hits.remove(key);
+			}
+		}
+	}
+
+	/// Forget every hit of `key`.
+	pub(crate) fn clear(&self, key: &str) {
+		self.hits.lock().remove(key);
+	}
+
+	#[cfg(test)]
+	fn len(&self) -> usize {
+		self.hits.lock().len()
+	}
+
+	pub(crate) fn hit_at(&self, key: &str, limit: usize, now: Instant) -> Result<usize, Duration> {
+		let mut hits = self.hits.lock();
+		hits.retain(|_, q| {
+			while q.front().is_some_and(|t| now.duration_since(*t) >= self.window) {
+				q.pop_front();
+			}
+			!q.is_empty()
+		});
+		if let Some(q) = hits.get(key)
+			&& q.len() >= limit
+		{
+			// The hit whose expiry brings the count back under `limit`
+			let idx = q.len() - limit;
+			let wait = q.get(idx).map(|t| self.window.saturating_sub(now.duration_since(*t)));
+			return Err(wait.unwrap_or(self.window));
+		}
+		if hits.len() >= MAX_TRACKED_ACTORS && !hits.contains_key(key) {
+			return Err(self.window);
+		}
+		let q = hits.entry(key.to_string()).or_default();
+		q.push_back(now);
+		Ok(q.len())
+	}
+}
+
+/// Client IP and ref id of a sent password-reset code.
+type LastReset = (std::net::IpAddr, Box<str>);
+
+/// Per tenant: the last password-reset code sent.
+static LAST_RESET: LazyLock<Mutex<HashMap<u32, LastReset>>> = LazyLock::new(Mutex::default);
+
+/// Record `ref_id` as `tn_id`'s latest reset code, requested from `ip`. Returns the previous
+/// code's ref id only when it was requested from the same IP (the caller invalidates it);
+/// `None` on a different IP or no entry (first request, or after a restart).
+pub fn swap_last_reset(tn_id: TnId, ip: std::net::IpAddr, ref_id: &str) -> Option<Box<str>> {
+	let prev = LAST_RESET.lock().insert(tn_id.0, (ip, ref_id.into()));
+	prev.and_then(|(prev_ip, prev_ref)| (prev_ip == ip).then_some(prev_ref))
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn window_counter_slides() {
+		let c = WindowCounter::new(Duration::from_mins(1));
+		let t0 = Instant::now();
+		assert_eq!(c.hit_at("a", 2, t0), Ok(1));
+		assert_eq!(c.hit_at("a", 2, t0 + Duration::from_secs(30)), Ok(2));
+		// Full: refused, the first hit frees a slot 60 s after it
+		assert_eq!(c.hit_at("a", 2, t0 + Duration::from_secs(40)), Err(Duration::from_secs(20)));
+		assert_eq!(c.hit_at("b", 2, t0 + Duration::from_secs(40)), Ok(1));
+		// The first hit slid out, the second is still in
+		assert_eq!(c.hit_at("a", 2, t0 + Duration::from_mins(1)), Ok(2));
+		assert_eq!(c.hit_at("a", 2, t0 + Duration::from_secs(200)), Ok(1));
+	}
+
+	#[test]
+	fn window_counter_refuses_at_limit_and_unhit_frees() {
+		let c = WindowCounter::new(Duration::from_mins(1));
+		let t0 = Instant::now();
+		for n in 1..=3 {
+			assert_eq!(c.hit_at("a", 3, t0), Ok(n));
+		}
+		assert!(c.hit_at("a", 3, t0).is_err());
+		c.unhit("a");
+		assert_eq!(c.hit_at("a", 3, t0), Ok(3));
+		// Refunding every hit drops the key
+		for _ in 0..3 {
+			c.unhit("a");
+		}
+		assert_eq!(c.len(), 0);
+		c.unhit("missing");
+	}
+
+	#[test]
+	fn last_reset_same_ip_only() {
+		let ip1: std::net::IpAddr = [10, 0, 0, 1].into();
+		let ip2: std::net::IpAddr = [10, 0, 0, 2].into();
+		let tn = TnId(990_001);
+		assert_eq!(swap_last_reset(tn, ip1, "r1"), None);
+		assert_eq!(swap_last_reset(tn, ip1, "r2").as_deref(), Some("r1"));
+		assert_eq!(swap_last_reset(tn, ip2, "r3"), None);
+		assert_eq!(swap_last_reset(tn, ip2, "r4").as_deref(), Some("r3"));
+	}
 
 	fn fail(actor: &str) -> AuditEvent {
 		AuditEvent {
@@ -330,15 +449,21 @@ mod tests {
 		}
 		assert_eq!(s.login_failed(&other, t0), Some(5));
 
-		// Tracked actors are capped: a new actor past the cap is not counted.
+		// Tracked actors are capped: a spray cannot evict a victim's count, and a new actor
+		// past the cap alerts at once.
 		let mut s = AlertState::default();
-		for i in 0..MAX_TRACKED_ACTORS {
+		for _ in 0..4 {
+			assert_eq!(s.login_failed(&fail("victim"), t0), None);
+		}
+		for i in 1..MAX_TRACKED_ACTORS {
 			assert_eq!(s.login_failed(&fail(&format!("u{i}")), t0), None);
 		}
-		for _ in 0..5 {
-			assert_eq!(s.login_failed(&fail("late"), t0), None);
-		}
+		let t1 = t0 + Duration::from_secs(1);
 		assert_eq!(s.fails.len(), MAX_TRACKED_ACTORS);
+		assert_eq!(s.login_failed(&fail("late"), t1), Some(LOGIN_FAIL_THRESHOLD));
+		assert_eq!(s.fails.len(), MAX_TRACKED_ACTORS);
+		let victim = format!("{:?}:victim", Some(1));
+		assert_eq!(s.fails.hit_at(&victim, usize::MAX, t1), Ok(5));
 	}
 
 	#[test]

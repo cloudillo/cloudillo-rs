@@ -23,7 +23,7 @@
 
 use crate::prelude::*;
 use crate::presence::{PresenceFrame, PresenceKey, RTDB_PRESENCE, RateBucket, presence_frame};
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use cloudillo_types::rtdb_adapter::{ChangeEvent, LockMode, project_doc};
 use cloudillo_types::types::{AccessLevel, ApiTime};
 use cloudillo_types::utils::random_id;
@@ -182,10 +182,10 @@ impl RtdbConnection {
 /// independent of `access_level`: presence must work at `Read` and for anonymous
 /// connections, since a read-only viewer is exactly the peer it exists to show.
 ///
-/// SECURITY TODO: Access level is checked once at connection time but not re-validated.
-/// If a user's access is revoked (e.g., FSHR action deleted), they keep their original
-/// access level until reconnection. Consider adding periodic re-validation (every 30s
-/// or 100 messages) to enforce access revocation mid-session.
+/// `liveness` closes the socket when the token expires or its 60s access re-check fails
+/// (see [`cloudillo_core::middleware::WsLiveness::lost`]); `access_level` stays fixed
+/// because a downgrade closes rather than narrows.
+#[expect(clippy::too_many_arguments, reason = "connection context from the upgrade handler")]
 pub async fn handle_rtdb_connection(
 	ws: WebSocket,
 	id_tag: Option<String>,
@@ -194,6 +194,7 @@ pub async fn handle_rtdb_connection(
 	tn_id: TnId,
 	access_level: AccessLevel,
 	presence_enabled: bool,
+	liveness: cloudillo_core::middleware::WsLiveness,
 ) {
 	let user_id = id_tag.clone().unwrap_or_default();
 	info!("RTDB connection: {} / file_id={} (access={})", user_id, file_id, access_level.as_str());
@@ -265,7 +266,7 @@ pub async fn handle_rtdb_connection(
 	let conn_clone = conn.clone();
 	let app_clone = app.clone();
 	let ws_tx_clone = ws_tx.clone();
-	let ws_recv_task = tokio::spawn(async move {
+	let mut ws_recv_task = tokio::spawn(async move {
 		let mut ws_rx = ws_rx;
 		while let Some(msg) = ws_rx.next().await {
 			match msg {
@@ -303,7 +304,7 @@ pub async fn handle_rtdb_connection(
 	// Database change stream forwarding task — reads from aggregated channel
 	let ws_tx_clone = ws_tx.clone();
 	let conn_clone2 = conn.clone();
-	let forward_task = tokio::spawn(async move {
+	let mut forward_task = tokio::spawn(async move {
 		let mut aggregated_rx = aggregated_rx;
 		while let Some((subscription_id, event)) = aggregated_rx.recv().await {
 			// Skip own lock/unlock events — the originator already has the response.
@@ -377,15 +378,25 @@ pub async fn handle_rtdb_connection(
 		})
 	});
 
-	// Wait for either task to complete
+	// Wait for either task to complete, or for the token/access to lapse
 	tokio::select! {
-		_ = ws_recv_task => {
+		_ = &mut ws_recv_task => {
 			debug!("WebSocket receive task ended");
 		}
-		_ = forward_task => {
+		_ = &mut forward_task => {
 			debug!("Forward task ended");
 		}
+		(code, reason) = liveness.lost() => {
+			info!("RTDB connection revoked ({}: {}): {}", code, reason, user_id);
+			let frame = CloseFrame { code, reason: reason.into() };
+			let _ = ws_tx.lock().await.send(Message::Close(Some(frame))).await;
+		}
 	}
+	// Whichever is still running must stop serving this connection (a no-op on the finished
+	// one): after a revoke the receive task would otherwise keep applying commands at the old
+	// level, and the forwarder holds `aggregated_tx` through `conn`, so it never ends on its own.
+	ws_recv_task.abort();
+	forward_task.abort();
 
 	// Leave the presence room first: everything below this point awaits an adapter,
 	// and peers should not keep staring at a ghost avatar for the duration of a lock

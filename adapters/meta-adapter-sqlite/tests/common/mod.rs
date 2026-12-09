@@ -4,10 +4,22 @@
 //! Helpers shared by the adapter test binaries; each binary uses a subset.
 #![allow(dead_code, clippy::expect_used)]
 
+use std::path::Path;
+use std::sync::Arc;
+
 use cloudillo_meta_adapter_sqlite::MetaAdapterSqlite;
 use cloudillo_types::meta_adapter::{CreateFile, CreatedFile, FileId, FileVariant, MetaAdapter};
+use cloudillo_types::secret_box::SecretBox;
 use cloudillo_types::types::TnId;
+use cloudillo_types::worker::WorkerPool;
 use tempfile::TempDir;
+
+/// Open (and migrate) the adapter at `path`, secrets disabled.
+pub async fn new_adapter(worker: Arc<WorkerPool>, path: &Path) -> MetaAdapterSqlite {
+	MetaAdapterSqlite::new(worker, path, Arc::new(SecretBox::disabled()))
+		.await
+		.expect("Failed to create adapter")
+}
 
 /// One BLOB upload: dedups on (`preset`, `orig_variant_id`) against content of any origin,
 /// otherwise goes pending → orig variant → finalized as `file_id`. `file` carries the

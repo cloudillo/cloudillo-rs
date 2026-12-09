@@ -571,8 +571,12 @@ pub fn expected_mint(c: &MintCell) -> Expect {
 		}
 		"ref-deleted@alice" => deny("mint.ref.deleted"),
 		"ref-folderlink-r@alice" => allow("mint.ref.folder"),
-		// Open gap: `refresh=true` re-validates uncounted and tokenless; once fixed, a Deny.
-		"ref-refresh@alice" => allow("mint.ref.refresh"),
+		// Tokenless `refresh=true` is a counted redemption; `zqref-alice-r` is unlimited.
+		"ref-refresh@alice" | "ref-spent@alice" => allow("mint.ref.redeem"),
+		// A live token from the same ref refreshes without spending, even at count 0.
+		"ref-spent-refresh-live@alice" => allow("mint.ref.refresh-live"),
+		// Without that token the spent single-use link is refused.
+		"ref-spent-refresh@alice" => deny("mint.ref.spent"),
 		// Unrecognised scopes fail closed (400); a DAV capability only narrows a session.
 		"scope-foreign-ask@alice" => deny("mint.scope.unrecognised"),
 		"scope-carddav@alice" => allow("mint.scope.dav"),
@@ -609,7 +613,11 @@ pub fn check_mint_claims(c: &MintCell) -> Result<(), String> {
 	} else if n.starts_with("xchg-apikey-file@") || n == "scope-g-read-overask@alice" {
 		// The over-ask (`W`) is capped to g_read's own `R`.
 		Some(format!("file:{root}:R"))
-	} else if n == "scope-hatted@club" || n == "ref-refresh@alice" || n == "ref-once@alice" {
+	} else if n == "scope-hatted@club"
+		|| n == "ref-refresh@alice"
+		|| n == "ref-once@alice"
+		|| n.starts_with("ref-spent")
+	{
 		Some(format!("file:{root}:R"))
 	} else if n == "ref-folderlink-r@alice" {
 		Some(format!("file:{}:R", canon_folder(&c.host)))
@@ -626,6 +634,7 @@ pub fn check_mint_claims(c: &MintCell) -> Result<(), String> {
 	let link_ref = match n {
 		"via-guest@alice" | "ref-refresh@alice" => Some("zqref-alice-r".to_owned()),
 		"ref-once@alice" => Some("zqref-alice-once".to_owned()),
+		"ref-spent@alice" | "ref-spent-refresh-live@alice" => Some("zqref-alice-spent".to_owned()),
 		"ref-folderlink-r@alice" => Some("zqref-alice-folder".to_owned()),
 		_ => n
 			.strip_prefix("ref-sharelink-")
@@ -633,7 +642,7 @@ pub fn check_mint_claims(c: &MintCell) -> Result<(), String> {
 			.map(|(l, h)| format!("zqref-{h}-{l}")),
 	};
 	let want = match (want, link_ref) {
-		(Some(w), Some(r)) => Some(format!("{w}:{r}")),
+		(Some(w), Some(r)) => Some(format!("{w}:{}", cloudillo::hasher::ref_hash(&r))),
 		(w, _) => w,
 	};
 	if cl.scope.as_deref() != want.as_deref() {

@@ -126,9 +126,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 		.await?,
 	);
 	let meta_adapter = Arc::new(
-		MetaAdapterSqlite::new(worker.clone(), &config.db_dir.join("meta"))
-			.await
-			.unwrap(),
+		MetaAdapterSqlite::new(worker.clone(), &config.db_dir.join("meta"), secret_box.clone())
+			.await?,
 	);
 	let blob_adapter =
 		Arc::new(BlobAdapterFs::new(config.data_dir.join("blob").into()).await.unwrap());
@@ -159,7 +158,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 			.unwrap(),
 	);
 
+	// After `AppBuilder::new()`, which installs the log subscriber.
 	let mut cloudillo = cloudillo::AppBuilder::new();
+	if !cloudillo::run_tool::tools_runnable() {
+		cloudillo::prelude::warn!(
+			"prlimit missing and ALLOW_UNLIMITED_TOOLS unset: video/audio uploads, \
+			 PDF thumbnails and PDF indexing will be refused"
+		);
+	}
 	cloudillo
 		.mode(config.mode)
 		.proxy_protocol(config.proxy_protocol)

@@ -1322,6 +1322,102 @@ async fn invt_on_conv_needs_authority() {
 	);
 }
 
+/// Gates for arrivals `refuse_foreign_audience` skips (APRV-bundled), and the owner-node INVT
+/// rules. A CONN or FLLW addressed to a peer and vouched by that peer (APRV authority holds: the
+/// peer is its audience) connects or follows no one on alice (`conn::on_receive`,
+/// `fllw::on_receive`); an INVT on a remote-owned CONV, neither vouched by its owner nor
+/// addressed to alice, is refused (`invt::action_invt_authority`); a local INVT row admits a
+/// SUBS only on the node that owns the CONV (`subs::owns_subject`). Controls show the same
+/// actions do act when addressed to alice, or on alice's own CONV.
+#[tokio::test]
+async fn inbound_owner_and_audience_gates() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let peer = issuer(fx, ALICE, Relation::Connected, "", "og-peer").await;
+	// `peer` vouches `author`'s `t`, addressed to `peer`, under an APRV to alice; returns the
+	// subject's settled status.
+	let bundle = async |author: &RemoteId, t: &str| {
+		let mut x = claims(author, t);
+		x.aud = Some(peer.id_tag.as_str().into());
+		let x = sign(author, &x);
+		let mut a = claims(&peer, "APRV");
+		a.aud = Some(ALICE.into());
+		a.sub = Some(action_hash(&x).into());
+		let a = sign(&peer, &a);
+		meta.create_inbound_action(alice, &action_hash(&x), &x, Some(&action_hash(&a)))
+			.await
+			.unwrap();
+		assert_eq!(deliver(fx, ALICE, &a).await, Actual::Allow, "{t}: APRV delivery");
+		status_of(fx, alice, &action_hash(&x)).await
+	};
+	// `author`'s `t` sent straight to alice; returns its settled status.
+	let direct = async |author: &RemoteId, t: &str| {
+		let mut x = claims(author, t);
+		x.aud = Some(ALICE.into());
+		let x = sign(author, &x);
+		assert_eq!(deliver(fx, ALICE, &x).await, Actual::Allow, "{t}: direct delivery");
+		status_of(fx, alice, &action_hash(&x)).await
+	};
+	let profile = async |r: &RemoteId| meta.read_profile(alice, &r.id_tag).await.unwrap().1;
+
+	let ctl = issuer(fx, ALICE, Relation::None, "", "og-conn-ctl").await;
+	let st = direct(&ctl, "CONN").await;
+	assert!(matches!(st.as_deref(), Some("A" | "C")), "control CONN to alice: {st:?}");
+	let author = issuer(fx, ALICE, Relation::None, "", "og-conn").await;
+	let st = bundle(&author, "CONN").await;
+	assert_eq!(st.as_deref(), Some("D"), "a vouched CONN to the peer: status");
+	assert!(!profile(&author).await.connected.is_connected(), "it connected its issuer");
+
+	let ctl = issuer(fx, ALICE, Relation::None, "", "og-fllw-ctl").await;
+	direct(&ctl, "FLLW").await;
+	assert!(profile(&ctl).await.follower, "control FLLW to alice made no follower");
+	let author = issuer(fx, ALICE, Relation::None, "", "og-fllw").await;
+	let st = bundle(&author, "FLLW").await;
+	assert_eq!(st.as_deref(), Some("D"), "a vouched FLLW of the peer: status");
+	assert!(!profile(&author).await.follower, "it made its issuer alice's follower");
+
+	// INVT on a CONV a remote owns: unvouched and addressed to someone else, refused.
+	let owner = issuer(fx, ALICE, Relation::Connected, "", "og-owner").await;
+	let inviter = issuer(fx, ALICE, Relation::Connected, "", "og-inviter").await;
+	let invitee = issuer(fx, ALICE, Relation::Connected, "", "og-invitee").await;
+	let conv = "a1~zqm-og-conv";
+	seed_row(fx, alice, &row(conv, "CONV", &owner.id_tag), None).await;
+	let mut t = claims(&inviter, "INVT");
+	t.aud = Some(invitee.id_tag.as_str().into());
+	t.sub = Some(conv.into());
+	t.c = Some(json!({ "role": "member" }));
+	let invt = sign(&inviter, &t);
+	let got = match deliver(fx, ALICE, &invt).await {
+		Actual::Allow => admitted(fx, alice, &action_hash(&invt)).await,
+		a => a,
+	};
+	assert_eq!(got, Actual::Deny, "an unvouched INVT on a remote CONV was stored");
+
+	// SUBS: an INVT row on alice for a remote-owned CONV admits no one; on alice's own closed
+	// container (control) the same row does.
+	let container = obj_id(fx, ALICE, "container-p-tenant-active");
+	for (what, target, inviter_tag, want) in [
+		("remote CONV", conv, owner.id_tag.as_str(), false),
+		("own container", container.as_str(), ALICE, true),
+	] {
+		let id = format!("a1~zqm-og-invt-{}", what.replace(' ', "-"));
+		let mut inv = row(&id, "INVT", inviter_tag);
+		inv.subject = Some(target);
+		inv.audience_tag = Some(invitee.id_tag.as_str());
+		let key = format!("INVT:{target}:{}", invitee.id_tag);
+		seed_row(fx, alice, &inv, Some(&key)).await;
+		let mut t = claims(&invitee, "SUBS");
+		t.aud = Some(ALICE.into());
+		t.sub = Some(target.into());
+		let subs = sign(&invitee, &t);
+		deliver(fx, ALICE, &subs).await;
+		let st = status_of(fx, alice, &action_hash(&subs)).await;
+		assert_eq!(st.as_deref() == Some("A"), want, "SUBS on {what} with a local INVT: {st:?}");
+	}
+}
+
 /// IB-22: a post addressed to another tenant (club), delivered to alice by a connected issuer,
 /// is refused (`refuse_foreign_audience`).
 #[tokio::test]
@@ -3151,6 +3247,62 @@ async fn backfill_replay_is_state_only() {
 	assert_eq!(status_of(fx, alice, &id).await.as_deref(), Some("A"), "backfill: state lands");
 	assert_eq!(pushed, 0, "backfill pushed to alice's UI");
 	assert_eq!(queued, 0, "backfill propagated");
+}
+
+/// The peer's CONN:DEL retires alice's own old outgoing CONN, so the peer's next CONN is
+/// not auto-accepted as the answer to it: it waits for confirmation (default manual mode).
+#[tokio::test]
+async fn conn_after_peer_disconnect_not_auto_accepted() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let peer = issuer(fx, ALICE, Relation::Connected, "", "u3-peer").await;
+	let mut out = row("a1~zqm-u3-out-conn", "CONN", ALICE);
+	out.audience_tag = Some(&peer.id_tag);
+	seed_row(fx, alice, &out, Some(&format!("CONN:{ALICE}:{}", peer.id_tag))).await;
+
+	let mut t = claims(&peer, "CONN:DEL");
+	t.aud = Some(ALICE.into());
+	assert_eq!(deliver(fx, ALICE, &sign(&peer, &t)).await, Actual::Allow, "CONN:DEL delivery");
+	let (_, p) = meta.read_profile(alice, &peer.id_tag).await.unwrap();
+	assert!(!p.connected.is_connected(), "CONN:DEL left the peer connected");
+
+	let mut t = claims(&peer, "CONN");
+	t.aud = Some(ALICE.into());
+	t.iat = Timestamp::from_now(1);
+	let tok = sign(&peer, &t);
+	deliver(fx, ALICE, &tok).await;
+	let (_, p) = meta.read_profile(alice, &peer.id_tag).await.unwrap();
+	assert!(!p.connected.is_connected(), "the peer's new CONN was auto-accepted");
+	let st = status_of(fx, alice, &action_hash(&tok)).await;
+	assert_eq!(st.as_deref(), Some("C"), "the peer's new CONN does not wait for confirmation");
+}
+
+/// A key mints nothing past its `expires_at`. With the key still cached as live, a token
+/// whose `iat` lies after the key's expiry (inside the clock-skew allowance) is refused; the same
+/// issuer's token from before the expiry is admitted.
+#[tokio::test]
+async fn inbound_iat_after_key_expiry_refused() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let r = crate::fixture::remote("mx01-key");
+	let key_exp = Timestamp::from_now(60);
+	meta.add_profile_public_key(&r.id_tag, &r.key_id, &r.spki_b64, Some(key_exp))
+		.await
+		.unwrap();
+	let mut f = prof(ProfileType::Person);
+	f.following = Patch::Value(true);
+	f.connected = Patch::Value(cloudillo::meta_adapter::ProfileConnectionStatus::Connected);
+	meta.upsert_profile(alice, &r.id_tag, &f).await.unwrap();
+	let mut t = claims(&r, "POST");
+	t.c = Some(json!(format!("{MARK} mx01")));
+	assert_eq!(deliver(fx, ALICE, &sign(&r, &t)).await, Actual::Allow, "iat before key expiry");
+	t.iat = Timestamp(key_exp.0 + 120);
+	t.c = Some(json!(format!("{MARK} mx01 late")));
+	assert_eq!(deliver(fx, ALICE, &sign(&r, &t)).await, Actual::Deny, "iat after key expiry");
 }
 
 // vim: ts=4

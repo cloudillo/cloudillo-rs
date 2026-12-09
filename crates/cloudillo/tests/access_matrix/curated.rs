@@ -482,13 +482,13 @@ pub const FC: &[Row] = &[
 		),
 		"400",
 	),
-	("FC-261", "stranger@alice", "", Get(REFS_CLUB_CUR), "Deny"),
-	("FC-262", "m_leader@club", "", Get(REFS_CLUB_CUR), "Deny"),
-	("FC-263", "idp-mgmt@alice", "", Get(REFS_CLUB_CUR), "Deny"),
+	("FC-261", "stranger@alice", "", Get(REFS_CUR), "Deny"),
+	("FC-262", "m_leader@club", "", Get(REFS_CUR), "Deny"),
+	("FC-263", "idp-mgmt@alice", "", Get(REFS_CUR), "Deny"),
 	("FC-264", "sharelink-r@alice", "", Get(REFS_OFFSET_CUR), "Deny"),
 	("FC-265", "owner@alice", "", Get(REFS_OFFSET_CUR), "400"),
-	// club's ref as alice's anchor: the anchor lookup is tenant-scoped, so the page is empty.
-	("FC-266", "owner@alice", "", Fields(REFS_CLUB_CUR, &["id"]), "Clean"),
+	// A ref cursor past the oldest ref yields an empty page (the cursor holds no ref id).
+	("FC-266", "owner@alice", "", Fields(REFS_END_CUR, &["id"]), "Clean"),
 	// A mutation names a placement. By content id it is refused for everyone, the owner
 	// included (404 = Deny); a read by the same content id still answers.
 	("FC-267", "owner@alice", "", Call("PATCH", FILE_BY_CONTENT, "{}"), "Deny"),
@@ -798,9 +798,12 @@ const SHARES_F_BLOB: &str =
 const SHARES_ALICE: &str = "/api/shares?subjectType=user&subjectId=alice.test";
 /// [`SHARES_ALICE`] with a well-formed share cursor past every id (`{s:"share",v:i64::MAX}`).
 const SHARES_ALICE_CUR: &str = "/api/shares?subjectType=user&subjectId=alice.test&cursor=eyJzIjoic2hhcmUiLCJ2Ijo5MjIzMzcyMDM2ODU0Nzc1ODA3LCJpZCI6IiJ9";
-/// `/api/refs` anchored on club's `zqref-club-r` (`{s:"ref",v:null,id:"zqref-club-r"}`).
-const REFS_CLUB_CUR: &str =
-	"/api/refs?cursor=eyJzIjoicmVmIiwidiI6bnVsbCwiaWQiOiJ6cXJlZi1jbHViLXIifQ";
+/// `/api/refs` with a ref cursor before every ref (`{s:"ref",v:i64::MAX,id:"0"}`): `v` is a
+/// `created_at`, `id` the count of rows at that `created_at` already returned; no ref id.
+const REFS_CUR: &str =
+	"/api/refs?cursor=eyJzIjoicmVmIiwidiI6OTIyMzM3MjAzNjg1NDc3NTgwNywiaWQiOiIwIn0";
+/// `/api/refs` with a ref cursor past every ref (`{s:"ref",v:0,id:"0"}`).
+const REFS_END_CUR: &str = "/api/refs?cursor=eyJzIjoicmVmIiwidiI6MCwiaWQiOiIwIn0";
 /// `/api/refs` with a foreign-kind (offset) cursor.
 const REFS_OFFSET_CUR: &str = "/api/refs?cursor=eyJzIjoib2Zmc2V0IiwidiI6MCwiaWQiOiIifQ";
 
@@ -1102,6 +1105,8 @@ const RCPT_POST: Route = Call(
 	"/api/actions",
 	r#"{"type":"RCPT","audienceTag":"connected.test","content":1700000000}"#,
 );
+/// MG-958..964: sign out everywhere.
+const LOGOUT_EVERYWHERE: Route = Call("POST", "/api/auth/logout", r#"{"everywhere":true}"#);
 /// AC-139..147: an undecodable token, so even `sync` makes no outbound request.
 const VERIFY: Route = Call("POST", "/api/actions/verify", r#"{"tokens":["x.y.z"],"sync":true}"#);
 /// BDG issue bodies (AC-121..138). The audience `m-follower.test` is a connected club member.
@@ -1639,7 +1644,7 @@ const REF_SHARE: Route = Call(
 	r#"{"type":"share.file","resourceId":"f1~zqm-alice-tenant-blob-d-active","accessLevel":"R"}"#,
 );
 const REF_WELCOME: Route = Call("POST", "/api/refs", r#"{"type":"welcome"}"#);
-const REF_DEL: Route = Call("DELETE", "/api/refs/zqref-alice-r", "");
+const REF_DEL: Route = Call("DELETE", "/api/refs/{ref:zqref-alice-r}", "");
 const ME_PATCH: Route = Call("PATCH", "/api/me", r#"{"extra":{"zqm":"1"}}"#);
 const IDP_STATUS: Route = Call("GET", "/api/me/idp-status", "");
 const ME_IMAGE: Route = Call("PUT", "/api/me/image", "");
@@ -1652,6 +1657,8 @@ const REF_FIELDS: Route = Fields("/api/refs/zqref-alice-r", &["resourceId", "acc
 /// Management routes: admin, settings writes, profile writes and settings, tags, doc formats,
 /// the `require_leader` and `require_tenant_self` groups, session helpers, IdP, file shares and
 /// refs. Allow rows run in table order, so a write precedes the delete that clears it.
+/// Ids are grouped by topic, not number. Next free id: MG-975 (bump when adding; the
+/// [`GRIDS`] route tables such as `OWNER_CRED_ROUTES` draw from the same sequence).
 pub const MG: &[Row] = &[
 	// `/api/admin/*`: SADM only.
 	("MG-01", "owner-sadm@admin", "", ADMIN_TENANTS, "Allow"),
@@ -1813,13 +1820,26 @@ pub const MG: &[Row] = &[
 	// Community creation needs an invite or SADM; refused before any write either way.
 	("MG-42", "sharelink-w@alice", "", PUT_COMMUNITY, "Deny"),
 	("MG-43", "owner@alice", "", PUT_COMMUNITY_BAD_REF, "Deny"),
-	// Pinned: any authenticated caller may refresh; an untracked profile is 404.
+	// Refresh: the tenant itself or moderator+ (others 403); an untracked profile is 404.
 	("MG-44", "owner@alice", "", REFRESH_UNTRACKED, "Deny"),
 	("MG-45", "anon@alice", "", REFRESH_UNTRACKED, "Deny"),
-	// Pinned known exception: any authenticated caller lists the tenant's tags.
-	("MG-46", "stranger@alice", "", TAGS, "Allow"),
+	("MG-953", "stranger@alice", "", REFRESH_UNTRACKED, "Deny"),
+	// Tags: the tenant itself or an unscoped holder of a role above follower.
+	("MG-46", "stranger@alice", "", TAGS, "Deny"),
 	("MG-47", "owner@alice", "", TAGS, "Allow"),
 	("MG-48", "anon@alice", "", TAGS, "Deny"),
+	("MG-954", "m_contributor@club", "", TAGS, "Allow"),
+	("MG-955", "stranger@club", "", TAGS, "Deny"),
+	// Tags are the tenant's or a real community role's, not a follower's or an `idp_` key's.
+	("MG-965", "follower@alice", "", TAGS, "Deny"),
+	("MG-966", "m_follower@club", "", TAGS, "Deny"),
+	("MG-967", "idp-mgmt@alice", "", TAGS, "Deny"),
+	("MG-968", "idp-key@alice", "", TAGS, "Deny"),
+	// Refreshing a tracked profile is the tenant's or a moderator's and above.
+	("MG-969", "stranger@alice", "", REFRESH_CONNECTED, "Deny"),
+	("MG-970", "follower@alice", "", REFRESH_CONNECTED, "Deny"),
+	("MG-971", "m_contributor@club", "", REFRESH_MEMBER, "Deny"),
+	("MG-972", "m_moderator@club", "", REFRESH_MEMBER, "Allow*"),
 	// Doc formats.
 	("MG-49", "owner@alice", "", FORMATS, "Allow"),
 	("MG-50", "m_leader@club", "", FORMATS, "Allow"),
@@ -2084,11 +2104,11 @@ pub const MG: &[Row] = &[
 		"MG-252",
 		"stranger@alice",
 		"",
-		Call("PATCH", "/api/refs/zqref-alice-r", r#"{"description":"zqm"}"#),
+		Call("PATCH", "/api/refs/{ref:zqref-alice-r}", r#"{"description":"zqm"}"#),
 		"Deny",
 	),
-	// Session helpers: a password change verifies the caller's own account; onboarding retires
-	// only the caller's tenant's welcome ref (`ONBOARD_REF`, seeded on club).
+	// Session helpers: a password change verifies the caller's own account; onboarding accepts
+	// only the caller's tenant's welcome ref (`zqref-club-welcome`, seeded on club).
 	(
 		"MG-253",
 		"stranger@alice",
@@ -2130,8 +2150,10 @@ pub const MG: &[Row] = &[
 	("MG-262", "stranger@alice", "", ME_FULL, "Clean"),
 	("MG-263", "connected@alice", "", ME_FULL, "Leak:extra.zqmconn"),
 	("MG-264", "owner@alice", "", ME_FULL, "Leak:extra.zqmconn"),
-	// Pinned: the installed-app listing is public (the managing `/api/apps/installed` is not).
-	("MG-265", "anon@alice", "", Get("/api/apps"), "Allow"),
+	// The installed-app listing needs auth; non-admins get name/publisher/version only.
+	("MG-265", "anon@alice", "", Get("/api/apps"), "Deny"),
+	("MG-956", "owner@alice", "", Get("/api/apps"), "Allow"),
+	("MG-957", "stranger@alice", "", Get("/api/apps"), "Allow"),
 	// Ref edits and revocation: the named file's share managers (MG-252 for a stranger).
 	("MG-266", "g_write@alice", "", REF_PATCH_W, "Deny"),
 	("MG-267", "sharelink-w@alice", "", REF_PATCH_W, "Deny"),
@@ -2139,13 +2161,13 @@ pub const MG: &[Row] = &[
 		"MG-268",
 		"owner@alice",
 		"",
-		Call("PATCH", "/api/refs/zqref-alice-r", r#"{"accessLevel":"admin"}"#),
+		Call("PATCH", "/api/refs/{ref:zqref-alice-r}", r#"{"accessLevel":"admin"}"#),
 		"400",
 	),
 	("MG-269", "g_write@alice", "", REF_DEL, "Deny"),
 	("MG-270", "sharelink-w@alice", "", REF_DEL, "Deny"),
 	("MG-271", "owner-scoped-w@alice", "", REF_DEL, "Deny"),
-	("MG-272", "owner@alice", "", Call("DELETE", "/api/refs/zqref-alice-del", ""), "Allow"),
+	("MG-272", "owner@alice", "", Call("DELETE", "/api/refs/{ref:zqref-alice-del}", ""), "Allow"),
 	// Minting a link is re-sharing: a leader on a local community row, never on a mirror.
 	("MG-273", "m_leader@club", "memberowned-blob-d-active@club", REF_SHARE_OBJ, "Allow"),
 	("MG-274", "m_leader@club", "mirroredplacer-blob-p-active@club", REF_SHARE_OBJ, "Deny"),
@@ -2321,7 +2343,23 @@ pub const MG: &[Row] = &[
 	("MG-324", "m_leader@club", "", Call("POST", "/api/auth/passkeys", "{}"), "Deny"),
 	("MG-325", "m_leader@club", "", Call("POST", "/api/auth/passkeys/challenge", "{}"), "Deny"),
 	("MG-326", "owner@alice", "", Get("/api/auth/api-keys/1"), "Allow"),
-	("MG-327", "owner@alice", "", Call("POST", "/api/auth/passkeys/challenge", "{}"), "Allow"),
+	// A registration challenge needs a fresh re-auth proof; `{}` carries none.
+	("MG-327", "owner@alice", "", Call("POST", "/api/auth/passkeys/challenge", "{}"), "Deny"),
+	// With a proof it is served; the password mirrors `fixture::PASSWORD`.
+	(
+		"MG-973",
+		"owner@alice",
+		"",
+		Call("POST", "/api/auth/passkeys/challenge", r#"{"reauth":{"password":"matrix-pass-0"}}"#),
+		"Allow",
+	),
+	(
+		"MG-974",
+		"owner@alice",
+		"",
+		Call("POST", "/api/auth/passkeys/challenge", r#"{"reauth":{"password":"wrong-pass"}}"#),
+		"Deny",
+	),
 	("MG-328", "owner@club", "", Get("/api/auth/api-keys/6"), "Allow"),
 	// More of the `require_leader` group. The layer runs before the handler: a contributor's
 	// 403 against the leader's 400 on a non-numeric id is not a missing-row 404.
@@ -2364,7 +2402,7 @@ pub const MG: &[Row] = &[
 		"MG-350",
 		"owner@alice",
 		"",
-		Call("PATCH", "/api/refs/zqref-alice-patch", r#"{"description":"zqm"}"#),
+		Call("PATCH", "/api/refs/{ref:zqref-alice-patch}", r#"{"description":"zqm"}"#),
 		"Allow",
 	),
 	("MG-351", "anon@alice", "", REF_DEL, "Deny"),
@@ -2502,6 +2540,16 @@ pub const MG: &[Row] = &[
 	("MG-455", "anon@alice", "", Get("/.well-known/caldav"), "Allow*"),
 	("MG-456", "anon@alice", "", Call("POST", "/api/auth/login/passkey/challenge", ""), "Deny"),
 	("MG-457", "owner@alice", "", Call("POST", "/api/auth/logout", "{}"), "Allow"),
+	// Sign out everywhere is the account's own: no member, follower, SADM visitor, scoped owner
+	// token, share link or `idp_` key may cut the tenant's sessions. The owner's Allow (it moves
+	// `sessions_valid_after`) is the `sign_out_everywhere` scenario in `management_flows.rs`.
+	("MG-958", "m_leader@club", "", LOGOUT_EVERYWHERE, "Deny"),
+	("MG-959", "m_contributor@club", "", LOGOUT_EVERYWHERE, "Deny"),
+	("MG-960", "follower@alice", "", LOGOUT_EVERYWHERE, "Deny"),
+	("MG-961", "sharelink-r@alice", "", LOGOUT_EVERYWHERE, "Deny"),
+	("MG-962", "idp-key@alice", "", LOGOUT_EVERYWHERE, "Deny"),
+	("MG-963", "owner-scoped-r@alice", "", LOGOUT_EVERYWHERE, "Deny"),
+	("MG-964", "sadm-visit@alice", "", LOGOUT_EVERYWHERE, "Deny"),
 	// A DAV key reaches no push or reindex route (it reads PIM only).
 	(
 		"MG-474",
@@ -2528,12 +2576,12 @@ pub const MG: &[Row] = &[
 	("MG-482", "owner@alice", "", Get("/api/auth/api-keys/6"), "Deny"),
 	("MG-483", "owner@alice", "", Call("DELETE", "/api/auth/api-keys/6", ""), "Deny"),
 	("MG-484", "owner@alice", "", Get("/api/refs/zqref-club-r"), "Deny"),
-	("MG-485", "owner@alice", "", Call("DELETE", "/api/refs/zqref-club-del", ""), "Deny"),
+	("MG-485", "owner@alice", "", Call("DELETE", "/api/refs/{ref:zqref-club-del}", ""), "Deny"),
 	(
 		"MG-486",
 		"owner@alice",
 		"",
-		Call("PATCH", "/api/refs/zqref-club-patch", r#"{"description":"zqm"}"#),
+		Call("PATCH", "/api/refs/{ref:zqref-club-patch}", r#"{"description":"zqm"}"#),
 		"Deny",
 	),
 	// Pinned like MG-129: an authenticated identity reads a ref's details; a link is a guest on
@@ -3294,15 +3342,16 @@ const PUT_ZQM_TYPE: Route =
 	Call("POST", "/api/communities", r#"{"idTag":"zqm-new.test","type":"zqm"}"#);
 const UNTAG_OBJ: &str = "/api/files/{entry}/tags/zqm";
 const REFRESH_CONNECTED: Route = Call("POST", "/api/profiles/connected.test/refresh", "");
+const REFRESH_MEMBER: Route = Call("POST", "/api/profiles/m-follower.test/refresh", "");
 const PROXY_TO_PEER: Route = Call("POST", "/api/auth/proxy-token", r#"{"idTag":"peer.test"}"#);
 const AB_CONTACT_POST: Route = Call("POST", "/api/address-books/zqm/contacts", "{}");
 const CAL_OBJECT_POST: Route = Call("POST", "/api/calendars/zqm/objects", "{}");
 const SITE_MOUNT: Route = Call("POST", "/api/site/mounts", "{}");
 const SITE_UNMOUNT: Route = Call("DELETE", "/api/site/mounts/zqm", "");
 const SITE_ROLLBACK: Route = Call("POST", "/api/site/rollback", "{}");
-const REF_WELCOME2_DEL: Route = Call("DELETE", "/api/refs/zqref-club-welcome2", "");
+const REF_WELCOME2_DEL: Route = Call("DELETE", "/api/refs/{ref:zqref-club-welcome2}", "");
 const REF_REGISTER_PATCH: Route =
-	Call("PATCH", "/api/refs/zqref-alice-register", r#"{"description":"zqm"}"#);
+	Call("PATCH", "/api/refs/{ref:zqref-alice-register}", r#"{"description":"zqm"}"#);
 
 const CONN_EMPTY_SUB: Route =
 	Call("POST", "/api/actions", r#"{"type":"CONN","subType":"","audienceTag":"zqm-nobody.test"}"#);
@@ -3331,7 +3380,8 @@ const INVT_CLUB: Route = Call(
 	r#"{"type":"INVT","subject":"@club.test","audienceTag":"zqm-invitee.test"}"#,
 );
 
-const REF_PATCH_W: Route = Call("PATCH", "/api/refs/zqref-alice-r", r#"{"accessLevel":"write"}"#);
+const REF_PATCH_W: Route =
+	Call("PATCH", "/api/refs/{ref:zqref-alice-r}", r#"{"accessLevel":"write"}"#);
 const REF_SHARE_OBJ: Route =
 	Call("POST", "/api/refs", r#"{"type":"share.file","resourceId":"{obj}","accessLevel":"R"}"#);
 const SHARE_U: &str = r#"{"subjectType":"user","subjectId":"zqm-l.test","permission":"read"}"#;
@@ -3726,6 +3776,22 @@ pub fn management_cells() -> Vec<Cell> {
 		}
 	}
 	out
+}
+
+/// MG ids are unique across [`MG`] and every [`GRIDS`] route table.
+#[test]
+fn management_ids_unique() {
+	let mut seen = std::collections::HashSet::new();
+	let mut tables: Vec<GridRoutes> = Vec::new();
+	for &(routes, _, _) in GRIDS {
+		if !tables.iter().any(|t| std::ptr::eq(*t, routes)) {
+			tables.push(routes);
+		}
+	}
+	let grid_ids = tables.iter().flat_map(|t| t.iter().map(|&(id, _)| id));
+	for id in MG.iter().map(|r| r.0).chain(grid_ids) {
+		assert!(seen.insert(id), "duplicate curated id {id}");
+	}
 }
 
 const BATCH_URI: &str = "/api/profiles/batch?idTags=connected.test";
@@ -4592,6 +4658,16 @@ fn request(s: &Subject, route: Route, tgt: &Tgt) -> Request<Body> {
 		(Call(m, uri, body), _) => {
 			let uri = uri.replace("{obj}", &key).replace("{entry}", &entry);
 			let uri = uri.replace("{variant}", &variant);
+			// `{ref:<code>}`: PATCH/DELETE /api/refs/{id} take the stored id, `ref_hash(code)`.
+			let uri = match uri
+				.split_once("{ref:")
+				.and_then(|(pre, r)| Some((pre, r.split_once('}')?)))
+			{
+				Some((pre, (code, post))) => {
+					format!("{pre}{}{post}", cloudillo::hasher::ref_hash(code))
+				}
+				None => uri,
+			};
 			let body = body.replace("{obj}", &key).replace("{entry}", &entry);
 			let body = if body.is_empty() { Body::empty() } else { Body::from(body) };
 			raw(Method::from_bytes(m.as_bytes()).expect("method"), &uri, body)

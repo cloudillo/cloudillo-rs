@@ -187,6 +187,21 @@ pub struct AuthCtx {
 }
 
 impl AuthCtx {
+	/// Tokenless caller: empty id tag (matches no share subject; every guest check treats `""`
+	/// like `"guest"`), no roles, no scope.
+	pub fn guest(tn_id: TnId) -> Self {
+		Self {
+			tn_id,
+			id_tag: "".into(),
+			roles: vec![].into(),
+			scope: None,
+			anonymous: true,
+			hat: None,
+			exp: None,
+			auth_time: None,
+		}
+	}
+
 	/// Whether `id_tag` names the credential's holder, for owner-only rungs that match it
 	/// (pending uploads). False only for a sub-less *scoped* token (share link, via-embed),
 	/// whose `id_tag` is the tenant's. An owner session is sub-less but unscoped: the tenant
@@ -399,6 +414,10 @@ pub struct CreateApiKeyOptions<'a> {
 	pub scopes: Option<&'a str>,
 	pub expires_at: Option<Timestamp>,
 }
+
+/// `api_keys.kind` of the keys `mint_remember_key` mints ("remember me" on login). Unlike
+/// user-created keys (`'user'`), they die with a password change/reset or "sign out everywhere".
+pub const API_KEY_KIND_REMEMBER: &str = "remember";
 
 /// Result of creating an API key (includes plaintext key shown only once)
 #[derive(Debug)]
@@ -644,7 +663,19 @@ pub trait AuthAdapter: Debug + Send + Sync {
 		expires_at: Option<Timestamp>,
 	) -> ClResult<ApiKeyInfo>;
 	async fn delete_api_key(&self, tn_id: TnId, key_id: i64) -> ClResult<()>;
+	/// Set `api_keys.kind` (`'user'` by default; [`API_KEY_KIND_REMEMBER`] for remembered-device
+	/// keys). `NotFound` for no such key.
+	async fn set_api_key_kind(&self, tn_id: TnId, key_id: i64, kind: &str) -> ClResult<()>;
+	/// Delete the tenant's [`API_KEY_KIND_REMEMBER`] keys; returns how many were deleted.
+	async fn delete_remembered_api_keys(&self, tn_id: TnId) -> ClResult<u64>;
 	async fn cleanup_expired_api_keys(&self) -> ClResult<u32>;
+
+	// Session cutoff (`tenants.sessions_valid_after`): owner sessions whose `auth_time` is older
+	// are refused by the auth middleware. Implementations cache it in memory.
+	/// `None` = no cutoff set.
+	async fn get_sessions_valid_after(&self, tn_id: TnId) -> ClResult<Option<Timestamp>>;
+	/// `NotFound` for no tenant.
+	async fn set_sessions_valid_after(&self, tn_id: TnId, at: Timestamp) -> ClResult<()>;
 	async fn cleanup_expired_verification_codes(&self) -> ClResult<u32>;
 
 	// Proxy site management

@@ -339,8 +339,8 @@ pub async fn list_profiles(
 			profile_pic: p.profile_pic.map(|s| s.to_string()),
 			status: p.status.filter(|_| full),
 			connected: Some(p.connected.is_connected()),
-			following: Some(p.following).filter(|_| full),
-			follower: Some(p.follower).filter(|_| full),
+			following: full.then_some(p.following),
+			follower: full.then_some(p.follower),
 			trust: p.trust.filter(|_| full),
 			roles: p
 				.roles
@@ -435,9 +435,9 @@ pub(crate) async fn profile_with_status(
 		r#type: Some(p.typ.as_str().to_string()),
 		profile_pic: p.profile_pic.map(|s| s.to_string()),
 		status: p.status.filter(|_| full),
-		connected: Some(p.connected.is_connected()).filter(|_| sees),
-		following: Some(p.following).filter(|_| full),
-		follower: Some(p.follower).filter(|_| full),
+		connected: sees.then_some(p.connected.is_connected()),
+		following: full.then_some(p.following),
+		follower: full.then_some(p.follower),
 		trust: p.trust.filter(|_| full),
 		msg_state: p.msg_state.filter(|_| full),
 		feed_state: p.feed_state.filter(|_| full),

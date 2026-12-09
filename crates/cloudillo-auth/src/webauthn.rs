@@ -22,7 +22,7 @@ use webauthn_rs::prelude::*;
 use crate::audit::record_auth;
 use cloudillo_core::Auth;
 use cloudillo_core::extract::IdTag;
-use cloudillo_types::{auth_adapter, types::ApiResponse};
+use cloudillo_types::{auth_adapter, meta_adapter, types::ApiResponse};
 
 use crate::prelude::*;
 
@@ -252,6 +252,15 @@ pub struct RegReq {
 	description: Option<String>,
 }
 
+/// Registration challenge request body; `{}` or no body is refused by
+/// [`crate::api_key::require_reauth`]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegChallengeReq {
+	#[serde(default)]
+	reauth: Option<crate::api_key::Reauth>,
+}
+
 /// Login request body
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -299,13 +308,57 @@ pub async fn list_reg(
 	Ok((StatusCode::OK, Json(ApiResponse::new(result))))
 }
 
+/// Session age limit for the onboarding exemption from re-auth.
+const ONBOARDING_FRESH_SECS: i64 = 600;
+
+/// The onboarding exemption from re-auth: the account's own interactive session while the tenant
+/// still holds an unexpired `welcome` ref (used is fine — set-password consumes it). Only server
+/// code mints welcome refs (`send_welcome_email`, 30 days), PATCH refuses the type, and
+/// `post_complete_onboarding` deletes them, which closes the exemption. The session must also be
+/// fresh (`auth_time` within [`ONBOARDING_FRESH_SECS`]): an unfinished onboarding keeps its ref
+/// for up to 30 days, and the exemption must not last that long.
+async fn in_onboarding(
+	app: &App,
+	auth: &auth_adapter::AuthCtx,
+	tenant_id_tag: &str,
+) -> ClResult<bool> {
+	if auth.exp.is_none() || !cloudillo_core::abac::is_tenant_account(auth, tenant_id_tag) {
+		return Ok(false);
+	}
+	let fresh_after = Timestamp::now().add_seconds(-ONBOARDING_FRESH_SECS);
+	if auth.auth_time.is_none_or(|t| t.0 < fresh_after.0) {
+		return Ok(false);
+	}
+	let opts = meta_adapter::ListRefsOptions {
+		typ: Some(meta_adapter::WELCOME_REF_TYPE.to_string()),
+		..Default::default()
+	};
+	let now = Timestamp::now().0;
+	let refs = app.meta_adapter.list_refs(auth.tn_id, &opts).await?;
+	Ok(refs.iter().any(|r| r.expires_at.is_some_and(|e| e.0 > now)))
+}
+
 /// POST /api/auth/passkeys/challenge - Mint a registration challenge
+///
+/// During onboarding (see [`in_onboarding`]) a request without `reauth` is let through.
+///
+/// Needs a fresh re-authentication (a passkey is an owner credential). `post_reg` does not ask
+/// again: its challenge token is signed, bound to the tenant, lives 2 minutes and is only minted
+/// here after the proof, and a passkey proof is single-use so it could not be sent twice.
 pub async fn post_reg_challenge(
 	State(app): State<App>,
+	ConnectInfo(addr): ConnectInfo<SocketAddr>,
 	IdTag(id_tag): IdTag,
 	Auth(auth): Auth,
+	req: Option<JsonBody<RegChallengeReq>>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<RegChallengeRes>>)> {
 	info!("Getting WebAuthn registration challenge for {}", auth.id_tag);
+	let reauth = req.as_ref().and_then(|JsonBody(r)| r.reauth.as_ref());
+	if reauth.is_none() && in_onboarding(&app, &auth, &id_tag).await? {
+		info!(id_tag = %auth.id_tag, "passkey challenge without re-auth - onboarding");
+	} else {
+		crate::api_key::require_reauth(&app, &addr, &auth, reauth).await?;
+	}
 
 	// The RP is the *tenant*, not the caller: `post_login` builds it from the tenant's
 	// id_tag, so enrolling under the caller's own domain would store a credential in
@@ -446,6 +499,8 @@ pub async fn post_reg(
 	.await;
 	let data = serde_json::json!({ "summary": description });
 	super::handler::notify_security(&app, auth.tn_id, "security.passkey", data).await;
+	crate::totp::notify_credential_added(&app, auth.tn_id, &auth.id_tag, &addr, "passkey_added")
+		.await;
 
 	info!("WebAuthn credential registered: {}", cred_id);
 

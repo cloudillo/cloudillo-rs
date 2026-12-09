@@ -58,6 +58,12 @@ pub async fn post_invite_community(
 	let admin_tenant = app.meta_adapter.read_tenant(admin_tn_id).await?;
 	let node_id_tag = admin_tenant.id_tag.to_string();
 
+	// The ref names its invitee: community creation refuses anyone else (`invite_target`
+	// in cloudillo-profile/src/community.rs). A canonical id_tag holds no `&`, `=`, `+` or `%`.
+	let target = cloudillo_types::validation::canonicalize_id_tag(&req.target_id_tag)
+		.map_err(|_| Error::ValidationError("invalid target id_tag".into()))?;
+	let params = format!("target={target}");
+
 	// Calculate expiration
 	let expires_at = Some(Timestamp::now().add_seconds(i64::from(expires_in_days) * 86400));
 
@@ -74,6 +80,8 @@ pub async fn post_invite_community(
 			// must be a real query param, or the ref lands after the `=` as a path segment.
 			path_prefix: "/~/communities/create",
 			query_param: Some("invite"),
+			params: Some(&params),
+			created_by: Some(admin_id_tag.as_ref()),
 			..Default::default()
 		},
 	)

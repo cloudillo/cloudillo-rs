@@ -91,6 +91,7 @@ pub(crate) fn settings() -> Router<App> {
 /// guard; the handlers authorize themselves per resource, dispatching on the ref's
 /// type via `cloudillo_ref::handler::ref_gate`. Scoped tokens are refused outright.
 ///
+/// `PATCH`/`DELETE /api/refs/{id}` take the ref hash (`ref_hash(code)`), the list's `id`.
 /// `GET /api/refs/{id}` is **not** here — it is public, in [`ref_public`],
 /// because the reset page must load ref data before the user has any session.
 pub(crate) fn refs() -> Router<App> {
@@ -133,6 +134,8 @@ pub(crate) fn ref_idp_status() -> Router<App> {
 /// A failed-login auto-ban must NOT lock a user out of account recovery. The
 /// reset page loads ref data plus the profile display name; no secrets are
 /// exposed.
+///
+/// Takes the CODE from the link (hashed in the handler), not the hash.
 pub(crate) fn ref_public() -> Router<App> {
 	Router::new().route("/api/refs/{id}", get(r#ref::handler::get_ref))
 }

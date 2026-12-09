@@ -4,22 +4,48 @@
 //! Reference/bookmark management
 //!
 //! Handles named references or bookmarks that can be used to mark important resources.
+//!
+//! `refs.ref_id` is `ref_hash(code)`: every lookup here takes the hash, and only `create` sees
+//! the code. Re-copyable types also keep the code in `sealed_code`, sealed with the
+//! `SecretBox` under `aad("refs", "sealed_code", ref_id)`.
 
 use sqlx::{Row, SqlitePool};
 
-use cloudillo_types::meta_adapter::{CreateRefOptions, ListRefsOptions, RefData, UpdateRefOptions};
+use cloudillo_types::hasher::{ref_hash, ref_log_id};
+use cloudillo_types::meta_adapter::{
+	CreateRefOptions, ListRefsOptions, RECOPYABLE_REF_TYPES, RefData, UpdateRefOptions,
+};
+use cloudillo_types::secret_box::{PREFIX, SecretBox, aad};
 use cloudillo_types::{prelude::*, types::ApiTime};
 
 use crate::utils::{Db, begin_write, push_patch};
 
-fn row_to_ref_data(row: &sqlx::sqlite::SqliteRow) -> RefData {
+/// AAD of a ref's sealed code; `ref_id` is the hash
+pub(crate) fn sealed_code_aad(ref_id: &str) -> String {
+	aad("refs", "sealed_code", ref_id)
+}
+
+fn row_to_ref_data(row: &sqlx::sqlite::SqliteRow, sb: &SecretBox) -> RefData {
+	let ref_id: Box<str> = row.get("ref_id");
 	let created_at: i64 = row.get("created_at");
 	let expires_at: Option<i64> = row.get("expires_at");
 	let count: Option<i32> = row.get("count");
 	let access_level: Option<String> = row.get("access_level");
+	let sealed_code: Option<String> = row.get("sealed_code");
+	// The code is a copy-link convenience: an unreadable one degrades to "not copyable", it
+	// never fails the lookup (redemption does not need it).
+	let code = sealed_code.and_then(|v| match sb.decrypt(&v, &sealed_code_aad(&ref_id)) {
+		Ok(code) => Some(code.into()),
+		Err(err) => {
+			warn!(ref_hash = %ref_log_id(&ref_id), error = %err, "cannot unseal refs.sealed_code");
+			None
+		}
+	});
 
 	RefData {
-		ref_id: row.get("ref_id"),
+		ref_id,
+		code,
+		created_by: row.get("created_by"),
 		r#type: row.get("type"),
 		description: row.get("description"),
 		created_at: ApiTime(created_at),
@@ -46,12 +72,11 @@ pub(crate) fn push_live_ref(
 /// List references with optional filtering
 pub(crate) async fn list(
 	db: &SqlitePool,
+	sb: &SecretBox,
 	tn_id: TnId,
 	opts: &ListRefsOptions,
 ) -> ClResult<Vec<RefData>> {
-	let mut query = sqlx::QueryBuilder::new(
-		"SELECT ref_id, type, description, created_at, expires_at, count, resource_id, access_level, params FROM refs WHERE tn_id = ",
-	);
+	let mut query = sqlx::QueryBuilder::new("SELECT * FROM refs WHERE tn_id = ");
 	query.push_bind(tn_id.0);
 
 	if let Some(ref typ) = opts.typ {
@@ -82,62 +107,71 @@ pub(crate) async fn list(
 		}
 	}
 
-	// The anchor row is looked up by id, so deleting it mid-walk ends the walk early;
-	// carry created_at in `after` if that matters.
-	if let Some(ref after) = opts.after {
-		query.push(
-			" AND (created_at, ref_id) < (SELECT created_at, ref_id FROM refs WHERE tn_id = ",
-		);
-		query.push_bind(tn_id.0);
-		query.push(" AND ref_id = ");
-		query.push_bind(after.as_str());
-		query.push(")");
+	// The cursor carries no ref id: `created_at <= v`, then skip the `n` rows at exactly `v`
+	// already returned (they sort first). A row added or deleted at `v` mid-walk shifts by one.
+	if let Some((created_at, _)) = opts.after {
+		query.push(" AND created_at <= ");
+		query.push_bind(created_at);
 	}
 
 	query.push(" ORDER BY created_at DESC, ref_id DESC");
 
-	if let Some(limit) = opts.limit {
+	let offset = opts.after.map_or(0, |(_, n)| n);
+	if opts.limit.is_some() || offset > 0 {
 		query.push(" LIMIT ");
-		query.push_bind(i64::from(limit));
+		// -1 = no limit in SQLite; OFFSET needs a LIMIT clause
+		query.push_bind(opts.limit.map_or(-1, i64::from));
+	}
+	if offset > 0 {
+		query.push(" OFFSET ");
+		query.push_bind(i64::from(offset));
 	}
 
 	let rows = query.build().fetch_all(db).await.db()?;
 
-	Ok(rows.iter().map(row_to_ref_data).collect())
+	Ok(rows.iter().map(|row| row_to_ref_data(row, sb)).collect())
 }
 
-/// Get a single reference by ID
-pub(crate) async fn get(db: &SqlitePool, tn_id: TnId, ref_id: &str) -> ClResult<Option<RefData>> {
-	let row = sqlx::query(
-		"SELECT ref_id, type, description, created_at, expires_at, count, resource_id, access_level, params \
-		 FROM refs WHERE tn_id = ? AND ref_id = ?",
-	)
-	.bind(tn_id.0)
-	.bind(ref_id)
-	.fetch_optional(db)
-	.await
-	.db()?;
-
-	Ok(row.map(|row| row_to_ref_data(&row)))
-}
-
-/// Create a new reference
-pub(crate) async fn create(
+/// Get a single reference by its hash
+pub(crate) async fn get(
 	db: &SqlitePool,
+	sb: &SecretBox,
 	tn_id: TnId,
 	ref_id: &str,
+) -> ClResult<Option<RefData>> {
+	let row = sqlx::query("SELECT * FROM refs WHERE tn_id = ? AND ref_id = ?")
+		.bind(tn_id.0)
+		.bind(ref_id)
+		.fetch_optional(db)
+		.await
+		.db()?;
+
+	Ok(row.map(|row| row_to_ref_data(&row, sb)))
+}
+
+/// Create a new reference keyed by `ref_hash(code)`
+pub(crate) async fn create(
+	db: &SqlitePool,
+	sb: &SecretBox,
+	tn_id: TnId,
+	code: &str,
 	opts: &CreateRefOptions,
 ) -> ClResult<RefData> {
 	let now = Timestamp::now();
+	let ref_id = ref_hash(code);
+	let recopyable = RECOPYABLE_REF_TYPES.contains(&opts.typ.as_str());
+	// Disabled box (ALLOW_PLAINTEXT_SECRETS=1): stored as plaintext, sealed on the first keyed start
+	let sealed_code =
+		if recopyable { Some(sb.encrypt(code, &sealed_code_aad(&ref_id))?) } else { None };
 
 	// Convert access_level char to string for storage
 	let access_level_str = opts.access_level.map(|c| c.to_string());
 
 	sqlx::query(
-		"INSERT INTO refs (tn_id, ref_id, type, description, created_at, expires_at, count, resource_id, access_level, params) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+		"INSERT INTO refs (tn_id, ref_id, type, description, created_at, expires_at, count, resource_id, access_level, params, sealed_code, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 	)
 		.bind(tn_id.0)
-		.bind(ref_id)
+		.bind(&*ref_id)
 		.bind(opts.typ.as_str())
 		.bind(opts.description.as_deref())
 		.bind(now.0)
@@ -146,12 +180,16 @@ pub(crate) async fn create(
 		.bind(opts.resource_id.as_deref())
 		.bind(access_level_str.as_deref())
 		.bind(opts.params.as_deref())
+		.bind(sealed_code.as_deref())
+		.bind(opts.created_by.as_deref())
 		.execute(db)
 		.await
 		.db()?;
 
 	Ok(RefData {
-		ref_id: ref_id.into(),
+		ref_id,
+		code: recopyable.then(|| code.into()),
+		created_by: opts.created_by.clone().map(Into::into),
 		r#type: opts.typ.clone().into(),
 		description: opts.description.clone().map(Into::into),
 		created_at: now.into(),
@@ -182,6 +220,7 @@ pub(crate) async fn delete(db: &SqlitePool, tn_id: TnId, ref_id: &str) -> ClResu
 /// `refs_updated_at` trigger. Returns the post-update row via `RETURNING`.
 pub(crate) async fn update(
 	db: &SqlitePool,
+	sb: &SecretBox,
 	tn_id: TnId,
 	ref_id: &str,
 	opts: &UpdateRefOptions,
@@ -194,7 +233,7 @@ pub(crate) async fn update(
 		|| !opts.access_level.is_undefined();
 
 	if !any_change {
-		return get(db, tn_id, ref_id).await?.ok_or(Error::NotFound);
+		return get(db, sb, tn_id, ref_id).await?.ok_or(Error::NotFound);
 	}
 
 	// A patch is "resurrecting" when it would re-enable a fully-used (count=0)
@@ -217,18 +256,15 @@ pub(crate) async fn update(
 	if is_resurrecting {
 		query.push(" AND (count IS NULL OR count > 0)");
 	}
-	query.push(
-		" RETURNING ref_id, type, description, created_at, expires_at, \
-		 count, resource_id, access_level, params",
-	);
+	query.push(" RETURNING *");
 
 	let row = query.build().fetch_optional(db).await.db()?;
 
 	match row {
-		Some(row) => Ok(row_to_ref_data(&row)),
+		Some(row) => Ok(row_to_ref_data(&row, sb)),
 		None if is_resurrecting => {
 			// Disambiguate: did the row not exist, or did the guard block it?
-			match get(db, tn_id, ref_id).await? {
+			match get(db, sb, tn_id, ref_id).await? {
 				Some(existing) if existing.count == Some(0) => Err(Error::ValidationError(
 					"cannot resurrect a fully-used ref; create a new ref instead".to_string(),
 				)),
@@ -239,19 +275,41 @@ pub(crate) async fn update(
 	}
 }
 
-/// Validate a reference without consuming it
+/// Type and expiry checks shared by `validate_ref` and `use_ref`
+fn check_type_and_expiry(ref_data: &RefData, expected_types: &[&str]) -> ClResult<()> {
+	if !expected_types.contains(&&*ref_data.r#type) {
+		return Err(Error::ValidationError(format!(
+			"Invalid ref type: expected one of {:?}, got {}",
+			expected_types, ref_data.r#type
+		)));
+	}
+	if let Some(exp) = ref_data.expires_at
+		&& exp.0 <= Timestamp::now().0
+	{
+		return Err(Error::RefExpired);
+	}
+	Ok(())
+}
+
+/// `(TnId, id_tag)` of a `refs r JOIN tenants t` row
+fn owner(row: &sqlx::sqlite::SqliteRow) -> ClResult<(TnId, Box<str>)> {
+	let tn_id: i64 = row.get("tn_id");
+	let id_tag: Box<str> = row.get("id_tag");
+	Ok((TnId(u32::try_from(tn_id).map_err(|_| Error::DbError)?), id_tag))
+}
+
+/// Validate a reference (by hash) without consuming it
 /// Performs global lookup across all tenants
 /// Returns (TnId, id_tag, RefData) on success
 pub(crate) async fn validate_ref(
 	db: &SqlitePool,
+	sb: &SecretBox,
 	ref_id: &str,
 	expected_types: &[&str],
 ) -> ClResult<(TnId, Box<str>, RefData)> {
 	// Look up the ref globally (across all tenants) and get tenant info
 	let row = sqlx::query(
-		"SELECT r.tn_id, r.ref_id, r.type, r.description, r.created_at, r.count, r.expires_at, r.resource_id, r.access_level, r.params, t.id_tag
-		 FROM refs r
-		 INNER JOIN tenants t ON r.tn_id = t.tn_id
+		"SELECT r.*, t.id_tag FROM refs r INNER JOIN tenants t ON r.tn_id = t.tn_id
 		 WHERE r.ref_id = ?",
 	)
 	.bind(ref_id)
@@ -260,61 +318,25 @@ pub(crate) async fn validate_ref(
 	.db()?
 	.ok_or(Error::NotFound)?;
 
-	let tn_id: i64 = row.get("tn_id");
-	let ref_type: String = row.get("type");
-	let count: Option<i32> = row.get("count"); // None = unlimited
-	let expires_at: Option<i64> = row.get("expires_at");
-	let id_tag: String = row.get("id_tag");
-	let created_at: i64 = row.get("created_at");
-	let description: Option<Box<str>> = row.get("description");
-	let resource_id: Option<Box<str>> = row.get("resource_id");
-	let access_level_str: Option<String> = row.get("access_level");
-	let params: Option<Box<str>> = row.get("params");
+	let ref_data = row_to_ref_data(&row, sb);
+	check_type_and_expiry(&ref_data, expected_types)?;
 
-	// Validate ref type
-	if !expected_types.contains(&ref_type.as_str()) {
-		return Err(Error::ValidationError(format!(
-			"Invalid ref type: expected one of {:?}, got {}",
-			expected_types, ref_type
-		)));
-	}
-
-	// Validate not expired
-	if let Some(exp) = expires_at {
-		let now = Timestamp::now();
-		if exp <= now.0 {
-			return Err(Error::RefExpired);
-		}
-	}
-
-	// Validate count > 0 (skip if NULL = unlimited)
-	if let Some(c) = count
-		&& c <= 0
-	{
+	// Validate count > 0 on the raw column (NULL = unlimited; a corrupt negative is used up)
+	let count: Option<i32> = row.get("count");
+	if count.is_some_and(|c| c <= 0) {
 		return Err(Error::RefUsed);
 	}
 
-	// Return ref data without decrementing count
-	let ref_data = RefData {
-		ref_id: ref_id.into(),
-		r#type: ref_type.into(),
-		description,
-		created_at: ApiTime(created_at),
-		expires_at: expires_at.map(ApiTime),
-		count: count.and_then(|c| u32::try_from(c).ok()),
-		resource_id,
-		access_level: access_level_str.and_then(|s| s.chars().next()),
-		params,
-	};
-
-	Ok((TnId(u32::try_from(tn_id).map_err(|_| Error::DbError)?), id_tag.into(), ref_data))
+	let (tn_id, id_tag) = owner(&row)?;
+	Ok((tn_id, id_tag, ref_data))
 }
 
-/// Use/consume a reference - validates and decrements counter
+/// Use/consume a reference (by hash) - validates and decrements counter
 /// Performs global lookup across all tenants
 /// Returns (TnId, id_tag, RefData) on success
 pub(crate) async fn use_ref(
 	db: &SqlitePool,
+	sb: &SecretBox,
 	ref_id: &str,
 	expected_types: &[&str],
 ) -> ClResult<(TnId, Box<str>, RefData)> {
@@ -323,9 +345,7 @@ pub(crate) async fn use_ref(
 
 	// Look up the ref globally (across all tenants) and get tenant info
 	let row = sqlx::query(
-		"SELECT r.tn_id, r.ref_id, r.type, r.description, r.created_at, r.count, r.expires_at, r.resource_id, r.access_level, r.params, t.id_tag
-		 FROM refs r
-		 INNER JOIN tenants t ON r.tn_id = t.tn_id
+		"SELECT r.*, t.id_tag FROM refs r INNER JOIN tenants t ON r.tn_id = t.tn_id
 		 WHERE r.ref_id = ?",
 	)
 	.bind(ref_id)
@@ -334,35 +354,13 @@ pub(crate) async fn use_ref(
 	.db()?
 	.ok_or(Error::NotFound)?;
 
-	let tn_id: i64 = row.get("tn_id");
-	let ref_type: String = row.get("type");
-	let count: Option<i32> = row.get("count"); // None = unlimited
-	let expires_at: Option<i64> = row.get("expires_at");
-	let id_tag: String = row.get("id_tag");
-	let created_at: i64 = row.get("created_at");
-	let description: Option<Box<str>> = row.get("description");
-	let resource_id: Option<Box<str>> = row.get("resource_id");
-	let access_level_str: Option<String> = row.get("access_level");
-	let params: Option<Box<str>> = row.get("params");
+	let mut ref_data = row_to_ref_data(&row, sb);
+	check_type_and_expiry(&ref_data, expected_types)?;
 
-	// Validate ref type
-	if !expected_types.contains(&ref_type.as_str()) {
-		return Err(Error::ValidationError(format!(
-			"Invalid ref type: expected one of {:?}, got {}",
-			expected_types, ref_type
-		)));
-	}
-
-	// Validate not expired
-	if let Some(exp) = expires_at {
-		let now = Timestamp::now();
-		if exp <= now.0 {
-			return Err(Error::RefExpired);
-		}
-	}
-
-	// Atomically decrement counter (only if count is not NULL = unlimited)
-	let new_count = if count.is_some() {
+	// Atomically decrement counter (only if count is not NULL = unlimited). The raw column, so a
+	// corrupt negative count (mapped to `None` in `RefData`) is refused, not read as unlimited.
+	let raw_count: Option<i32> = row.get("count");
+	if let Some(count) = raw_count {
 		let result =
 			sqlx::query("UPDATE refs SET count = count - 1 WHERE ref_id = ? AND count > 0")
 				.bind(ref_id)
@@ -372,25 +370,69 @@ pub(crate) async fn use_ref(
 		if result.rows_affected() == 0 {
 			return Err(Error::RefUsed);
 		}
-		count.and_then(|c| u32::try_from((c - 1).max(0)).ok())
-	} else {
-		None // Still unlimited
-	};
+		ref_data.count = u32::try_from((count - 1).max(0)).ok();
+	}
 
 	// Commit transaction
 	tx.commit().await.db()?;
 
-	let ref_data = RefData {
-		ref_id: ref_id.into(),
-		r#type: ref_type.into(),
-		description,
-		created_at: ApiTime(created_at),
-		expires_at: expires_at.map(ApiTime),
-		count: new_count, // None = unlimited
-		resource_id,
-		access_level: access_level_str.and_then(|s| s.chars().next()),
-		params,
-	};
+	let (tn_id, id_tag) = owner(&row)?;
+	Ok((tn_id, id_tag, ref_data))
+}
 
-	Ok((TnId(u32::try_from(tn_id).map_err(|_| Error::DbError)?), id_tag.into(), ref_data))
+/// Re-credit one use taken by `use_ref` (by hash). A single UPDATE is atomic, so it cannot race
+/// a concurrent `use_ref`; a NULL (unlimited) count stays NULL.
+pub(crate) async fn release_ref(db: &SqlitePool, ref_id: &str) -> ClResult<()> {
+	sqlx::query("UPDATE refs SET count = count + 1 WHERE ref_id = ? AND count IS NOT NULL")
+		.bind(ref_id)
+		.execute(db)
+		.await
+		.db()?;
+	Ok(())
+}
+
+/// Startup pass over `refs.sealed_code`, modelled on the auth adapter's `init_secrets`. With a
+/// key, seal every value still in plaintext (migration v72 and `ALLOW_PLAINTEXT_SECRETS=1` runs
+/// write it so); without one, refuse a database that holds sealed codes. No canary of its own:
+/// the auth adapter's canary already proves the shared key.
+pub(crate) async fn seal_codes(db: &SqlitePool, sb: &SecretBox) -> ClResult<()> {
+	if !sb.is_enabled() {
+		let sealed =
+			sqlx::query("SELECT 1 FROM refs WHERE substr(sealed_code, 1, length(?1)) = ?1 LIMIT 1")
+				.bind(PREFIX)
+				.fetch_optional(db)
+				.await
+				.db()?;
+		if sealed.is_some() {
+			return Err(Error::ConfigError(
+				"meta database holds sealed ref codes but SECRET_KEY is not set".into(),
+			));
+		}
+		return Ok(());
+	}
+
+	let mut tx = begin_write(db).await?;
+	let rows = sqlx::query(
+		"SELECT ref_id, sealed_code FROM refs \
+		 WHERE sealed_code IS NOT NULL AND substr(sealed_code, 1, length(?1)) <> ?1",
+	)
+	.bind(PREFIX)
+	.fetch_all(&mut *tx)
+	.await
+	.db()?;
+	for row in &rows {
+		let ref_id: String = row.get("ref_id");
+		let code: String = row.get("sealed_code");
+		sqlx::query("UPDATE refs SET sealed_code = ? WHERE ref_id = ?")
+			.bind(sb.encrypt(&code, &sealed_code_aad(&ref_id))?)
+			.bind(&ref_id)
+			.execute(&mut *tx)
+			.await
+			.db()?;
+	}
+	tx.commit().await.db()?;
+	if !rows.is_empty() {
+		info!("Sealed {} plaintext ref code(s) in the meta database", rows.len());
+	}
+	Ok(())
 }

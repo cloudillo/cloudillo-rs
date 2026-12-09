@@ -23,9 +23,7 @@ const TN: TnId = TnId(1);
 async fn create_test_adapter() -> (MetaAdapterSqlite, TempDir) {
 	let temp_dir = TempDir::new().expect("Failed to create temp directory");
 	let worker_pool = Arc::new(WorkerPool::new(1, 1, 1));
-	let adapter = MetaAdapterSqlite::new(worker_pool, temp_dir.path())
-		.await
-		.expect("Failed to create adapter");
+	let adapter = common::new_adapter(worker_pool, temp_dir.path()).await;
 	adapter.create_tenant(TN, "alice").await.expect("create tenant");
 	(adapter, temp_dir)
 }
@@ -894,7 +892,7 @@ async fn v58_migrates_a_legacy_files_table() {
 	let url = format!("sqlite://{}/meta.db", temp.path().display());
 	{
 		let worker_pool = Arc::new(WorkerPool::new(1, 1, 1));
-		let adapter = MetaAdapterSqlite::new(worker_pool, temp.path()).await.expect("adapter");
+		let adapter = common::new_adapter(worker_pool, temp.path()).await;
 		adapter.create_tenant(TN, "alice").await.expect("create tenant");
 	}
 	let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -961,7 +959,7 @@ async fn v58_migrates_a_legacy_files_table() {
 
 	// Reopening runs the migration.
 	let worker_pool = Arc::new(WorkerPool::new(1, 1, 1));
-	let adapter = MetaAdapterSqlite::new(worker_pool, temp.path()).await.expect("migrate");
+	let adapter = common::new_adapter(worker_pool, temp.path()).await;
 	let pool = sqlx::sqlite::SqlitePoolOptions::new().connect(&url).await.expect("reopen");
 
 	let entry = |e_id: i64| {

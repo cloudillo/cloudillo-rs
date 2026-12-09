@@ -717,4 +717,216 @@ fn rest_extractors_use_cloudillo_wrappers() {
 	fail("raw axum Query/Json extractor (use cloudillo_types::extract::{Query, JsonBody})", &hits);
 }
 
+// A ref code is a bearer credential, so it must never reach a log. Tracing macros
+// (`trace!` … `error!`) must not name a credential field ([`SECRET_FIELDS`]: the ref id, a
+// code, a token, an invite ref) — as a field (`<field> = %x` / `= ?x`), an argument (`x.<field>`
+// counts, a method call `.<field>()` does not), or an inline `{<field>}` capture. False positives
+// go in [`SECRET_LOG_ALLOW`]. Log `cloudillo_types::hasher::ref_log_id(&hash)` instead;
+// arguments wrapped in `ref_log_id(..)` are allowed. `ref_surrogate(..)` is not: logs keep the
+// one `ref_log_id` form per ref.
+
+/// Split so this file never contains the pattern it hunts for.
+const REF_FIELD: &str = concat!("ref", "_id");
+/// Identifiers a tracing macro must not name.
+const SECRET_FIELDS: [&str; 4] = [REF_FIELD, "code", "token", "invite_ref"];
+/// `(file, trimmed line text)` of a tracing macro that names a [`SECRET_FIELDS`] word
+/// without logging a secret.
+const SECRET_LOG_ALLOW: &[(&str, &str)] = &[
+	// The HTTP-01 challenge token is public: the CA fetches it over plain HTTP.
+	("crates/cloudillo-core/src/acme.rs", r#"debug!("ACME challenge {} {}", identifier, token);"#),
+	// WebSocket close codes.
+	(
+		"crates/cloudillo-core/src/ws_bus.rs",
+		r#"info!("Bus connection revoked ({}: {}): {}", code, reason, user_id);"#,
+	),
+	(
+		"crates/cloudillo-crdt/src/websocket.rs",
+		r#"info!("CRDT connection revoked ({}: {}): {}", code, reason, conn.user_id());"#,
+	),
+	(
+		"crates/cloudillo-rtdb/src/websocket.rs",
+		r#"info!("RTDB connection revoked ({}: {}): {}", code, reason, user_id);"#,
+	),
+	// Stored enum codes.
+	(
+		"crates/cloudillo-types/src/api_enums.rs",
+		r#"tracing::warn!(code = %c, "unknown stored enum code");"#,
+	),
+	(
+		"crates/cloudillo-types/src/api_enums.rs",
+		r#"tracing::warn!(code = %code, "malformed stored enum code");"#,
+	),
+];
+
+/// Whether `code` names `word` as an identifier that is not a method call (`.word()`).
+fn names_field(code: &str, word: &str) -> bool {
+	let ident = |c: char| c.is_alphanumeric() || c == '_';
+	code.match_indices(word).any(|(at, m)| {
+		let after = code[at + m.len()..].trim_start();
+		!code[..at].ends_with(ident) && !after.starts_with(ident) && !after.starts_with('(')
+	})
+}
+
+/// Split a macro body (from just after `(` up to its matching `)`) into code with string
+/// literals removed and the literals themselves. Returns `None` if the body never closes.
+fn split_body(chars: &[char], mut i: usize) -> Option<(String, Vec<String>)> {
+	let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+	let mut code = String::new();
+	let mut strings = Vec::new();
+	let mut depth = 1;
+	while i < chars.len() {
+		let c = chars[i];
+		match c {
+			'"' => {
+				let mut s = String::new();
+				i += 1;
+				while i < chars.len() && chars[i] != '"' {
+					if chars[i] == '\\' {
+						i += 1;
+					}
+					if let Some(&ch) = chars.get(i) {
+						s.push(ch);
+					}
+					i += 1;
+				}
+				strings.push(s);
+				code.push(' ');
+			}
+			'r' if matches!(chars.get(i + 1), Some('"' | '#')) && !code.ends_with(is_ident) => {
+				let hashes = chars[i + 1..].iter().take_while(|&&h| h == '#').count();
+				let open = i + 1 + hashes;
+				if chars.get(open) != Some(&'"') {
+					code.push(c);
+					i += 1;
+					continue;
+				}
+				let close: String =
+					std::iter::once('"').chain("#".repeat(hashes).chars()).collect();
+				let rest: String = chars[open + 1..].iter().collect();
+				let end = rest.find(&close)?;
+				strings.push(rest[..end].to_owned());
+				code.push(' ');
+				i = open + 1 + rest[..end].chars().count() + close.chars().count() - 1;
+			}
+			'\'' if chars.get(i + 1) == Some(&'\\') || chars.get(i + 2) == Some(&'\'') => {
+				// Char literal: skip to its closing quote.
+				i += 2;
+				while i < chars.len() && chars[i] != '\'' {
+					i += 1;
+				}
+				code.push(' ');
+			}
+			'(' | '[' | '{' => {
+				depth += 1;
+				code.push(c);
+			}
+			')' | ']' | '}' => {
+				depth -= 1;
+				if depth == 0 {
+					return Some((code, strings));
+				}
+				code.push(c);
+			}
+			_ => code.push(c),
+		}
+		i += 1;
+	}
+	None
+}
+
+/// `code` with every `ref_log_id(...)` call removed.
+fn drop_log_id_calls(code: &str) -> String {
+	let mut out = String::new();
+	let mut rest = code;
+	while let Some(at) = rest.find("ref_log_id(") {
+		out.push_str(&rest[..at]);
+		let after = &rest[at + "ref_log_id(".len()..];
+		let mut depth = 1;
+		let mut end = after.len();
+		for (j, c) in after.char_indices() {
+			match c {
+				'(' => depth += 1,
+				')' => {
+					depth -= 1;
+					if depth == 0 {
+						end = j + 1;
+						break;
+					}
+				}
+				_ => {}
+			}
+		}
+		rest = &after[end..];
+	}
+	out.push_str(rest);
+	out
+}
+
+#[test]
+fn tracing_macros_never_log_ref_codes() {
+	let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+	let mut hits = Vec::new();
+	let mut used_allow = vec![false; SECRET_LOG_ALLOW.len()];
+	for (rel, lines) in sources() {
+		let text = lines.join("\n");
+		let chars: Vec<char> = text.chars().collect();
+		for name in ["trace", "debug", "info", "warn", "error"] {
+			let pat = format!("{name}!(");
+			for (at, _) in text.match_indices(&pat) {
+				if text[..at].ends_with(is_ident) {
+					continue;
+				}
+				let start = text[..at + pat.len()].chars().count();
+				let Some((code, strings)) = split_body(&chars, start) else { continue };
+				let code = drop_log_id_calls(&code);
+				let leaks = code.contains("ref_surrogate(")
+					|| SECRET_FIELDS.iter().any(|f| {
+						let capture = format!("{{{f}");
+						names_field(&code, f)
+							|| strings.iter().any(|s| {
+								s.match_indices(&capture).any(|(i, m)| {
+									matches!(s[i + m.len()..].chars().next(), Some('}' | ':'))
+								})
+							})
+					});
+				if leaks {
+					let line = text[..at].matches('\n').count() + 1;
+					let src = lines.get(line - 1).map_or("", |l| l.trim());
+					let allowed = SECRET_LOG_ALLOW.iter().position(|(f, l)| *f == rel && *l == src);
+					match allowed {
+						Some(i) => used_allow[i] = true,
+						None => hits.push(format!("{rel}:{line}: {src}")),
+					}
+				}
+			}
+		}
+	}
+	fail("tracing macro logs a credential; wrap a stored ref hash in ref_log_id(&..)", &hits);
+	let stale: Vec<String> = SECRET_LOG_ALLOW
+		.iter()
+		.zip(used_allow)
+		.filter(|(_, used)| !used)
+		.map(|((f, l), _)| format!("{f}: {l}"))
+		.collect();
+	fail("stale SECRET_LOG_ALLOW entry", &stale);
+}
+
+/// External processes start only through `run_tool` (empty env, null stdin, prlimit, process
+/// group kill at a deadline, capped output).
+#[test]
+fn processes_only_through_run_tool() {
+	let mut hits = Vec::new();
+	for (rel, lines) in sources() {
+		if rel == "crates/cloudillo-types/src/run_tool.rs" {
+			continue;
+		}
+		for (i, l) in lines.iter().enumerate() {
+			if l.contains("Command::new") {
+				hits.push(format!("{rel}:{}", i + 1));
+			}
+		}
+	}
+	fail("Command::new outside run_tool.rs; use cloudillo_types::run_tool", &hits);
+}
+
 // vim: ts=4

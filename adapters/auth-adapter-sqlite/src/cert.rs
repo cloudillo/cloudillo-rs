@@ -15,19 +15,31 @@ use cloudillo_types::{
 	validation::{dns_host_to_unicode_lossy, strip_host_port},
 };
 
-/// Create or update a certificate. INSERT OR REPLACE clears the failure-tracking
-/// columns; renewal success is otherwise recorded via `record_renewal_success`.
+/// Create or update this tenant's certificate (upsert on `tn_id`), clearing the
+/// failure-tracking columns; renewal success is otherwise recorded via `record_renewal_success`.
+/// A domain or id_tag held by another tenant's row is refused with `Conflict` — never
+/// `INSERT OR REPLACE`, which would delete that row and hand its domain over.
 pub(crate) async fn create_cert(
 	db: &SqlitePool,
 	sb: &SecretBox,
 	cert_data: &CertData,
 ) -> ClResult<()> {
 	debug!("create_cert {}", &cert_data.id_tag);
-	sqlx::query(
-		"INSERT OR REPLACE INTO certs (
+	let res = sqlx::query(
+		"INSERT INTO certs (
 			tn_id, id_tag, domain, expires_at, cert, key,
 			last_renewal_attempt_at, last_renewal_error, failure_count, notified_at
-		) VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(), NULL, 0, NULL)",
+		) VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(), NULL, 0, NULL)
+		ON CONFLICT(tn_id) DO UPDATE SET
+			id_tag = excluded.id_tag,
+			domain = excluded.domain,
+			expires_at = excluded.expires_at,
+			cert = excluded.cert,
+			key = excluded.key,
+			last_renewal_attempt_at = unixepoch(),
+			last_renewal_error = NULL,
+			failure_count = 0,
+			notified_at = NULL",
 	)
 	.bind(cert_data.tn_id.0)
 	.bind(normalize_id_tag(&cert_data.id_tag).as_ref())
@@ -38,8 +50,14 @@ pub(crate) async fn create_cert(
 	.bind(&cert_data.cert)
 	.bind(sb.encrypt(&cert_data.key, &cert_aad(cert_data.tn_id))?)
 	.execute(db)
-	.await
-	.db()?;
+	.await;
+	if let Err(e) = &res
+		&& e.as_database_error()
+			.is_some_and(sqlx::error::DatabaseError::is_unique_violation)
+	{
+		return Err(Error::Conflict("certificate domain belongs to another tenant".into()));
+	}
+	res.db()?;
 
 	Ok(())
 }

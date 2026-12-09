@@ -866,6 +866,7 @@ async fn seed_extras(app: &App, o: &FileObj, entry_id: &str) {
 				resource_id: Some(entry_id.to_owned()),
 				access_level: Some(rf.access),
 				params: None,
+				created_by: None,
 			},
 		)
 		.await
@@ -1022,8 +1023,8 @@ pub async fn seed_actions(app: &App, t: &Tenants, r: &Remotes) -> Vec<Obj> {
 	let mut objs = Vec::new();
 	for (spec, tn_id) in action_specs(t) {
 		let container = || containers[&(tn_id, spec.vis)].clone();
-		let parent_id = (spec.typ == ActionShape::Child).then(&container);
-		let subject = (spec.typ == ActionShape::OnContainer).then(&container);
+		let parent_id = (spec.typ == ActionShape::Child).then(container);
+		let subject = (spec.typ == ActionShape::OnContainer).then(container);
 		let o = seed_action(app, spec, tn_id, parent_id, subject, r).await;
 		if o.spec.typ == ActionShape::Container
 			&& o.spec.issuer == Issuer::Tenant

@@ -75,12 +75,15 @@ impl BusMessage {
 	}
 }
 
-/// Handle a bus connection (the tenant account's, see `get_ws_bus`).
+/// Handle a bus connection (the tenant account's, see `get_ws_bus`). `liveness` closes the
+/// socket when the token expires or the session is revoked
+/// (see [`crate::middleware::WsLiveness::lost`]).
 pub async fn handle_bus_connection(
 	ws: WebSocket,
 	user_id: String,
 	tn_id: TnId,
 	app: crate::app::App,
+	liveness: crate::middleware::WsLiveness,
 ) {
 	let connection_id = random_id().unwrap_or_default();
 	info!("Bus connection: {} (tn_id={}, conn={})", user_id, tn_id.0, &connection_id[..8]);
@@ -113,7 +116,7 @@ pub async fn handle_bus_connection(
 	// WebSocket receive task - handles incoming messages
 	let user_id_clone = user_id.clone();
 	let ws_tx_clone = ws_tx.clone();
-	let ws_recv_task = tokio::spawn(async move {
+	let mut ws_recv_task = tokio::spawn(async move {
 		let mut ws_rx = ws_rx;
 		while let Some(msg) = ws_rx.next().await {
 			match msg {
@@ -147,7 +150,7 @@ pub async fn handle_bus_connection(
 
 	// Message receive task - forwards messages to WebSocket
 	let ws_tx_clone = ws_tx.clone();
-	let message_task = tokio::spawn(async move {
+	let mut message_task = tokio::spawn(async move {
 		let mut rx = user_rx.lock().await;
 		loop {
 			match rx.recv().await {
@@ -176,17 +179,24 @@ pub async fn handle_bus_connection(
 
 	// Wait for any task to complete
 	tokio::select! {
-		_ = ws_recv_task => {
+		_ = &mut ws_recv_task => {
 			debug!("WebSocket receive task ended");
 		}
-		_ = message_task => {
+		_ = &mut message_task => {
 			debug!("Message task ended");
+		}
+		(code, reason) = liveness.lost() => {
+			info!("Bus connection revoked ({}: {}): {}", code, reason, user_id);
+			let frame = axum::extract::ws::CloseFrame { code, reason: reason.into() };
+			let _ = ws_tx.lock().await.send(Message::Close(Some(frame))).await;
 		}
 	}
 
 	// Cleanup
 	app.broadcast.unregister_user(tn_id, &user_id, &connection_id).await;
 	heartbeat_task.abort();
+	ws_recv_task.abort();
+	message_task.abort();
 
 	// Presence (Contract 11): persist last_seen_at only when the tenant's last
 	// ws-bus connection closes. "Online now" is read from the in-memory registry;

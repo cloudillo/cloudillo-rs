@@ -51,22 +51,11 @@ pub async fn get_container_content(
 		return Err(Error::NotFound);
 	}
 
-	// The guest context stands in for an unauthenticated reader.
 	let (auth_ctx, subject_id_tag) = if let Some(auth_ctx) = maybe_auth {
 		let id_tag = auth_ctx.id_tag.clone();
 		(auth_ctx, id_tag)
 	} else {
-		let guest_ctx = AuthCtx {
-			tn_id,
-			id_tag: "guest".into(),
-			roles: vec![].into(),
-			scope: None,
-			anonymous: true,
-			hat: None,
-			exp: None,
-			auth_time: None,
-		};
-		(guest_ctx, "guest".into())
+		(AuthCtx::guest(tn_id), "".into())
 	};
 
 	// A published package's content id also names its action-managed entries: resolve over all
@@ -114,7 +103,7 @@ pub async fn get_container_content(
 			tags: file.tags.clone().unwrap_or_default(),
 			visibility,
 			access_level,
-			// The helper answers the synthetic "guest" context above without a query.
+			// The helper answers the anonymous context above without a query.
 			is_follower: rel.follower,
 			connected: rel.connected,
 		};
@@ -262,21 +251,27 @@ pub struct AppInfo {
 	#[serde(rename = "publisherIdTag")]
 	pub publisher_tag: Box<str>,
 	pub version: Box<str>,
-	pub action_id: Box<str>,
-	pub file_id: Box<str>,
+	/// Admin-level callers only (with `file_id` and `capabilities`).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub action_id: Option<Box<str>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub file_id: Option<Box<str>>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub capabilities: Option<Vec<Box<str>>>,
 }
 
 /// List/search available apps
 ///
-/// `GET /api/apps`
+/// `GET /api/apps` — authenticated callers; the tenant itself and unscoped leaders also get
+/// `actionId`, `fileId` and `capabilities`, everyone else only name, publisher and version.
 pub async fn list_apps(
 	State(app): State<App>,
 	tn_id: TnId,
-	OptionalAuth(_auth): OptionalAuth,
+	Auth(auth): Auth,
+	IdTag(tenant_id_tag): IdTag,
 	Query(opts): Query<ListAppsQuery>,
 ) -> ClResult<Json<ApiResponse<Vec<AppInfo>>>> {
+	let admin = abac::is_tenant_self(&auth, &tenant_id_tag) || abac::is_unscoped_leader(&auth);
 	let apps = app.meta_adapter.list_installed_apps(tn_id, opts.q.as_deref()).await?;
 
 	let result: Vec<AppInfo> = apps
@@ -285,9 +280,9 @@ pub async fn list_apps(
 			name: a.app_name,
 			publisher_tag: a.publisher_tag,
 			version: a.version,
-			action_id: a.action_id,
-			file_id: a.file_id,
-			capabilities: a.capabilities,
+			action_id: admin.then_some(a.action_id),
+			file_id: admin.then_some(a.file_id),
+			capabilities: if admin { a.capabilities } else { None },
 		})
 		.collect();
 

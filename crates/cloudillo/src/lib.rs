@@ -35,6 +35,7 @@ pub use cloudillo_types::utils;
 // Re-export additional cloudillo-types modules used by adapters
 pub use cloudillo_types::action_types;
 pub use cloudillo_types::hasher;
+pub use cloudillo_types::run_tool;
 pub use cloudillo_types::worker;
 
 // Feature crate re-exports

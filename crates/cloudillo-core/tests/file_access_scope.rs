@@ -28,9 +28,13 @@ use tempfile::TempDir;
 async fn create_test_adapter() -> (MetaAdapterSqlite, TempDir) {
 	let temp_dir = TempDir::new().expect("Failed to create temp directory");
 	let worker_pool = Arc::new(WorkerPool::new(1, 1, 1));
-	let adapter = MetaAdapterSqlite::new(worker_pool, temp_dir.path())
-		.await
-		.expect("Failed to create adapter");
+	let adapter = MetaAdapterSqlite::new(
+		worker_pool,
+		temp_dir.path(),
+		std::sync::Arc::new(cloudillo_types::secret_box::SecretBox::disabled()),
+	)
+	.await
+	.expect("Failed to create adapter");
 	(adapter, temp_dir)
 }
 

@@ -704,7 +704,8 @@ pub async fn mint_subjects(
 }
 
 /// Exchange edges (mint cells only): a scoped bearer's bare refresh, a ref off its tenant or
-/// deleted, `refresh=true`, odd `scope=` values, a hat with a scope, a key off its tenant.
+/// deleted, `refresh=true` with and without its live token, odd `scope=` values, a hat with a
+/// scope, a key off its tenant.
 async fn edge_mints(
 	m: &mut Minter<'_>,
 	hatted: &RemoteId,
@@ -734,9 +735,12 @@ async fn edge_mints(
 		resource_id: Some("zqm".into()),
 		access_level: Some('R'),
 		params: None,
+		created_by: None,
 	};
 	meta.create_ref(m.t.alice.tn_id, "zqref-alice-gone", &opts).await.unwrap();
-	meta.delete_ref(m.t.alice.tn_id, "zqref-alice-gone").await.unwrap();
+	meta.delete_ref(m.t.alice.tn_id, &cloudillo::hasher::ref_hash("zqref-alice-gone"))
+		.await
+		.unwrap();
 	m.post("ref-deleted@alice", ALICE, &format!("{uri}?refId=zqref-alice-gone"), None)
 		.await;
 	m.post("ref-refresh@alice", ALICE, &format!("{uri}?refId=zqref-alice-r&refresh=true"), None)
@@ -748,6 +752,15 @@ async fn edge_mints(
 		.await;
 	m.post("ref-once@alice", ALICE, &format!("{uri}?refId=zqref-alice-once"), None)
 		.await;
+	// `refresh=true` is free only with a live token minted from that same ref: a spent
+	// single-use link keeps refreshing with its token, and without it is a spent redemption.
+	meta.create_ref(m.t.alice.tn_id, "zqref-alice-spent", &once).await.unwrap();
+	let spent = m
+		.post("ref-spent@alice", ALICE, &format!("{uri}?refId=zqref-alice-spent"), None)
+		.await;
+	let refresh = format!("{uri}?refId=zqref-alice-spent&refresh=true");
+	m.post("ref-spent-refresh-live@alice", ALICE, &refresh, spent.as_deref()).await;
+	m.post("ref-spent-refresh@alice", ALICE, &refresh, None).await;
 	m.post("scope-foreign-ask@alice", ALICE, &format!("{uri}?scope=foo:bar"), owner)
 		.await;
 	m.post("scope-carddav@alice", ALICE, &format!("{uri}?scope=carddav:read"), owner)

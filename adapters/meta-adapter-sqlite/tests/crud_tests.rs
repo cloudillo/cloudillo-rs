@@ -25,9 +25,7 @@ async fn create_test_adapter() -> (MetaAdapterSqlite, TempDir) {
 	// Create a simple worker pool for the adapter
 	let worker_pool = Arc::new(WorkerPool::new(1, 1, 1));
 
-	let adapter = MetaAdapterSqlite::new(worker_pool, temp_dir.path())
-		.await
-		.expect("Failed to create adapter");
+	let adapter = common::new_adapter(worker_pool, temp_dir.path()).await;
 
 	(adapter, temp_dir)
 }
@@ -1824,11 +1822,12 @@ async fn test_reader_state() {
 	assert_eq!(unread("P:MSG", "bob").await, Some(2));
 
 	// Forward-only read_at; an advance recomputes unread itself.
-	assert!(
+	assert_eq!(
 		adapter
 			.patch_reader_state(tn_id, "P:MSG", "bob", &read_at(10), true)
 			.await
-			.unwrap() == Some(Timestamp(10))
+			.unwrap(),
+		Some(Timestamp(10))
 	);
 	let rs = adapter.get_reader_state(tn_id, "P:MSG", "bob").await.unwrap().unwrap();
 	assert_eq!((rs.read_at, rs.unread), (Some(ApiTime(10)), Some(1)));

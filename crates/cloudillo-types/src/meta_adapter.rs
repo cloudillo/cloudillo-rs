@@ -159,12 +159,23 @@ pub const PASSWORD_REF_TYPE: &str = "password";
 pub const WELCOME_REF_TYPE: &str = "welcome";
 /// Activates an identity at the IdP — power over the tenant account, not over its membership.
 pub const IDP_ACTIVATION_REF_TYPE: &str = "idp.activation";
+/// Types whose code is kept sealed (`refs.sealed_code`) so an authorised viewer can copy the
+/// link again; every other type stores only `ref_hash(code)`.
+pub const RECOPYABLE_REF_TYPES: &[&str] =
+	&[SHARE_FILE_REF_TYPE, REGISTER_REF_TYPE, PROFILE_INVITE_REF_TYPE];
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefData {
+	/// `cloudillo_types::hasher::ref_hash(code)` — never the code itself
 	pub ref_id: Box<str>,
+	/// The unsealed code; `Some` only for [`RECOPYABLE_REF_TYPES`]. Never serialized: the caller
+	/// decides who may see it.
+	#[serde(skip)]
+	pub code: Option<Box<str>>,
+	/// id_tag of the creator; `None` for refs created before meta DB migration v72
+	pub created_by: Option<Box<str>>,
 	pub r#type: Box<str>,
 	pub description: Option<Box<str>>,
 	pub created_at: ApiTime,
@@ -188,8 +199,9 @@ pub struct ListRefsOptions {
 	pub resource_id: Option<String>,
 	/// Page size; `None` = every row (internal callers that must see all of them)
 	pub limit: Option<u32>,
-	/// Keyset cursor: only refs sorting after this `ref_id` in `(created_at, ref_id)` DESC order
-	pub after: Option<String>,
+	/// Cursor `(created_at, n)`: refs with `created_at <= created_at` in `(created_at, ref_id)`
+	/// DESC order, skipping the first `n` (those at exactly `created_at` already returned)
+	pub after: Option<(i64, u32)>,
 }
 
 #[derive(Default)]
@@ -205,6 +217,8 @@ pub struct CreateRefOptions {
 	pub access_level: Option<char>,
 	/// Launch params as serialized query string (e.g., "mode=present")
 	pub params: Option<String>,
+	/// id_tag of the creator (informational: a ref belongs to its resource, not to its creator)
+	pub created_by: Option<String>,
 }
 
 /// Options for updating an existing reference via PATCH semantics.
@@ -3270,17 +3284,21 @@ pub trait MetaAdapter: Debug + Send + Sync {
 
 	// Reference / Bookmark Management
 	//********************************
+	// Every `ref_id` parameter is `hasher::ref_hash(code)`; only `create_ref` sees the code.
+	// Returned `RefData` carries the unsealed `code` for `RECOPYABLE_REF_TYPES` only.
+
 	/// List all references for a tenant
 	async fn list_refs(&self, tn_id: TnId, opts: &ListRefsOptions) -> ClResult<Vec<RefData>>;
 
-	/// Get a specific reference by ID
+	/// Get a specific reference by its hash
 	async fn get_ref(&self, tn_id: TnId, ref_id: &str) -> ClResult<Option<RefData>>;
 
-	/// Create a new reference
+	/// Create a new reference: stores `ref_hash(code)` as `ref_id`, seals `code` for
+	/// `RECOPYABLE_REF_TYPES`, records `opts.created_by`
 	async fn create_ref(
 		&self,
 		tn_id: TnId,
-		ref_id: &str,
+		code: &str,
 		opts: &CreateRefOptions,
 	) -> ClResult<RefData>;
 
@@ -3302,6 +3320,10 @@ pub trait MetaAdapter: Debug + Send + Sync {
 		ref_id: &str,
 		expected_types: &[&str],
 	) -> ClResult<(TnId, Box<str>, RefData)>;
+
+	/// Give back one use taken by `use_ref` (atomic `count + 1`; unlimited refs stay unlimited).
+	/// For callers that consumed a ref up front and then failed before committing.
+	async fn release_ref(&self, ref_id: &str) -> ClResult<()>;
 
 	/// Validate a reference without consuming it - checks type, expiration, counter
 	/// Returns (TnId, id_tag, RefData) of the tenant that owns this ref if valid

@@ -33,9 +33,9 @@
 //! | `/api/files/{id}/shares`              | `shares()` ᴱ | `shares()` ᴱ | | | |
 //! | `/api/files/{id}/shares/{shareId}`    | | | | `shares()` ᴱ | `shares()` ᴱ |
 //! | `/api/shares`                         | `shares()` ᴱ | | | | |
-//! | `/api/tags`                           | `tags()` ᴱ | | | | |
+//! | `/api/tags`                           | `auth_read()` ᴱ | | | | |
 //! | `/api/trash/empty`                    | | `trash()` ᶜ | | | |
-//! | `/api/apps`                           | `list_public()` ᴳ | | | | |
+//! | `/api/apps`                           | `auth_read()` ᴱ | | | | |
 //! | `/api/apps/install`                   | | `app_management()` ᴸ | | | |
 //! | `/api/apps/installed`                 | `app_management()` ᴸ | | | | |
 //! | `/api/apps/@{publisher}/{name}`       | | | | | `app_management()` ᴸ |
@@ -157,9 +157,12 @@ pub(crate) fn shares() -> Router<App> {
 		)
 }
 
-/// Tag listing — authentication only, scoped to the caller's tenant.
-pub(crate) fn tags() -> Router<App> {
-	Router::new().route("/api/tags", get(tag::list_tags))
+/// Tag listing and app discovery — authentication only (`require_auth`); the handlers check
+/// the caller's standing on the tenant.
+pub(crate) fn auth_read() -> Router<App> {
+	Router::new()
+		.route("/api/tags", get(tag::list_tags))
+		.route("/api/apps", get(apkg::list_apps))
 }
 
 /// File reads, gated by `check_perm_file("read")` with a guest (OptionalAuth)
@@ -177,7 +180,7 @@ pub(crate) fn read() -> Router<App> {
 		.route("/api/files/{id}", get(handler::get_file_variant_file_id))
 }
 
-/// Unauthenticated listing / app discovery / container content. Visibility is
+/// Unauthenticated listing / container content. Visibility is
 /// checked inside the handlers; mounted under the `"general"` rate-limit bucket.
 pub(crate) fn list_public() -> Router<App> {
 	Router::new()
@@ -186,7 +189,6 @@ pub(crate) fn list_public() -> Router<App> {
 		// (`get_file_changes`).
 		// Name predates rule 5's retirement; kept stable (scope.rs and the matrix key on it).
 		.route("/api/file-changes", get(handler::get_file_changes))
-		.route("/api/apps", get(apkg::list_apps))
 		.route("/api/files/{id}/content/{*path}", get(apkg::get_container_content))
 }
 

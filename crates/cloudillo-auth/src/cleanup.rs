@@ -99,6 +99,8 @@ impl Task<App> for AuthCleanupTask {
 				info!("Cleaned up {} expired MFA login/enroll entries", count);
 			}
 		}
+		// Governor maps keep a key per IP and per federated identity ever seen
+		app.rate_limiter.retain_recent();
 		if let Ok(fails) = app.ext::<crate::audit::LoginFails>() {
 			let count = crate::audit::prune_login_fails(fails);
 			if count > 0 {

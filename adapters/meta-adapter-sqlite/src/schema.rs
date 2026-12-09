@@ -6,6 +6,7 @@
 //! This module handles creating tables, indexes, and running migrations
 //! to ensure the database schema is up to date.
 
+use cloudillo_types::hasher::ref_hash;
 use cloudillo_types::prelude::*;
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 
@@ -483,7 +484,7 @@ const CALENDAR_ALARM_INDEX_DDL: &str = "CREATE INDEX IF NOT EXISTS idx_cobj_next
 /// Initialize the database schema with all required tables and indexes
 pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 	// Current schema version - update this when adding new migrations
-	const CURRENT_DB_VERSION: i64 = 71;
+	const CURRENT_DB_VERSION: i64 = 73;
 
 	let mut tx = db.begin().await?;
 
@@ -850,6 +851,8 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			resource_id text,
 			access_level char(1),
 			params text,
+			sealed_code text,
+			created_by text,
 			created_at INTEGER DEFAULT (unixepoch()),
 			updated_at INTEGER DEFAULT (unixepoch()),
 			PRIMARY KEY(tn_id, ref_id)
@@ -3509,6 +3512,52 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 		set_db_version(&mut tx, 71).await?;
 	}
 
+	// Migration v72: `refs.ref_id` becomes `ref_hash(code)`, and so does the `subject_id`
+	// of `'L'` share entries. Re-copyable types keep the code in `sealed_code` — plaintext here,
+	// sealed by `reference::seal_codes` at startup once a key exists. `created_by` is new (NULL
+	// for old rows). Gated on the column, not just the version: a test that rewinds db_version
+	// over the current schema must not hash the hashes again.
+	if version < 72 {
+		// Frozen copy of `RECOPYABLE_REF_TYPES` as of v72
+		const RECOPYABLE: [&str; 3] = ["share.file", "register", "profile.invite"];
+		if !has_column(&mut tx, "refs", "sealed_code").await? {
+			add_column_if_missing(&mut tx, "refs", "sealed_code", "text").await?;
+			add_column_if_missing(&mut tx, "refs", "created_by", "text").await?;
+			let refs: Vec<(String, String)> =
+				sqlx::query_as("SELECT ref_id, type FROM refs").fetch_all(&mut *tx).await?;
+			for (code, typ) in &refs {
+				let sealed = RECOPYABLE.contains(&typ.as_str()).then_some(code.as_str());
+				sqlx::query("UPDATE refs SET ref_id = ?, sealed_code = ? WHERE ref_id = ?")
+					.bind(&*ref_hash(code))
+					.bind(sealed)
+					.bind(code)
+					.execute(&mut *tx)
+					.await?;
+			}
+			let links: Vec<(i64, String)> =
+				sqlx::query_as("SELECT id, subject_id FROM share_entries WHERE subject_type = 'L'")
+					.fetch_all(&mut *tx)
+					.await?;
+			for (id, code) in &links {
+				sqlx::query("UPDATE share_entries SET subject_id = ? WHERE id = ?")
+					.bind(&*ref_hash(code))
+					.bind(id)
+					.execute(&mut *tx)
+					.await?;
+			}
+		}
+		set_db_version(&mut tx, 72).await?;
+	}
+
+	// Migration v73: a `'U'` share entry for the reserved subject `guest` granted every
+	// anonymous caller; creating one is refused now, drop the leftovers.
+	if version < 73 {
+		sqlx::query("DELETE FROM share_entries WHERE subject_type = 'U' AND subject_id = 'guest'")
+			.execute(&mut *tx)
+			.await?;
+		set_db_version(&mut tx, 73).await?;
+	}
+
 	// Unversioned and idempotent: a DB that reached v58 on a pre-rename build still has
 	// `f_id`. e_id = old f_id, so the rename is the whole rekey; SQLite rewrites the PK and
 	// the `file_user_data_*_at` trigger bodies along with it.
@@ -3911,6 +3960,81 @@ mod tests {
 				(2, "notify.email.social".into(), "false".into()),
 			]
 		);
+	}
+
+	// v72 rehashes ref ids and 'L' share subjects, keeps re-copyable codes; a rewind is a no-op.
+	#[tokio::test]
+	async fn v72_hashes_ref_ids_and_link_subjects() {
+		use cloudillo_types::hasher::ref_hash;
+		let db = SqlitePoolOptions::new()
+			.max_connections(1)
+			.connect("sqlite::memory:")
+			.await
+			.expect("connect");
+		super::init_db(&db).await.expect("init");
+		for sql in [
+			"ALTER TABLE refs DROP COLUMN sealed_code",
+			"ALTER TABLE refs DROP COLUMN created_by",
+			"INSERT INTO refs (tn_id, ref_id, type) VALUES (1, 'codeA', 'share.file'), \
+			 (1, 'codeB', 'password')",
+			"INSERT INTO share_entries (tn_id, resource_type, resource_id, subject_type, \
+			 subject_id, permission, created_by) VALUES (1, 'F', 'e1', 'L', 'codeA', 'R', 'me'), \
+			 (1, 'F', 'e1', 'U', 'bob', 'R', 'me')",
+			"UPDATE vars SET value = '71' WHERE key = 'db_version'",
+		] {
+			sqlx::query(sql).execute(&db).await.expect("seed");
+		}
+		super::init_db(&db).await.expect("migrate");
+		// Rewind over the current schema: must not hash again
+		sqlx::query("UPDATE vars SET value = '71' WHERE key = 'db_version'")
+			.execute(&db)
+			.await
+			.expect("rewind");
+		super::init_db(&db).await.expect("replay");
+
+		let refs: Vec<(String, Option<String>)> =
+			sqlx::query_as("SELECT ref_id, sealed_code FROM refs ORDER BY type DESC")
+				.fetch_all(&db)
+				.await
+				.expect("refs");
+		assert_eq!(
+			refs,
+			vec![
+				(ref_hash("codeA").into(), Some("codeA".into())),
+				(ref_hash("codeB").into(), None),
+			]
+		);
+		let subjects: Vec<String> =
+			sqlx::query_scalar("SELECT subject_id FROM share_entries ORDER BY subject_type")
+				.fetch_all(&db)
+				.await
+				.expect("subjects");
+		assert_eq!(subjects, vec![ref_hash("codeA").into_string(), "bob".into()]);
+	}
+
+	// v73 drops `'U'` share entries for the reserved subject `guest`, nothing else.
+	#[tokio::test]
+	async fn v73_drops_guest_user_shares() {
+		let db = SqlitePoolOptions::new()
+			.max_connections(1)
+			.connect("sqlite::memory:")
+			.await
+			.expect("connect");
+		super::init_db(&db).await.expect("init");
+		for sql in [
+			"INSERT INTO share_entries (tn_id, resource_type, resource_id, subject_type, \
+			 subject_id, permission, created_by) VALUES (1, 'F', 'e1', 'U', 'guest', 'R', 'me'), \
+			 (1, 'F', 'e1', 'U', 'bob', 'R', 'me')",
+			"UPDATE vars SET value = '72' WHERE key = 'db_version'",
+		] {
+			sqlx::query(sql).execute(&db).await.expect("seed");
+		}
+		super::init_db(&db).await.expect("migrate");
+		let subjects: Vec<String> = sqlx::query_scalar("SELECT subject_id FROM share_entries")
+			.fetch_all(&db)
+			.await
+			.expect("subjects");
+		assert_eq!(subjects, vec!["bob".to_string()]);
 	}
 }
 

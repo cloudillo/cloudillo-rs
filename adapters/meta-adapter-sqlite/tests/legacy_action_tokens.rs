@@ -8,7 +8,8 @@
 //! reads it — aborted schema init. See `schema.rs` next to that index.
 #![allow(clippy::panic, clippy::expect_used, clippy::unwrap_used)]
 
-use cloudillo_meta_adapter_sqlite::MetaAdapterSqlite;
+mod common;
+
 use cloudillo_types::worker::WorkerPool;
 use sqlx::{Row, sqlite::SqlitePoolOptions};
 use std::sync::Arc;
@@ -53,9 +54,7 @@ async fn test_legacy_action_tokens_gets_created_at() {
 	}
 
 	let worker_pool = Arc::new(WorkerPool::new(1, 1, 1));
-	MetaAdapterSqlite::new(worker_pool, temp_dir.path())
-		.await
-		.expect("Schema init must repair the legacy action_tokens table");
+	common::new_adapter(worker_pool, temp_dir.path()).await;
 
 	let pool = SqlitePoolOptions::new()
 		.connect(&db_url)

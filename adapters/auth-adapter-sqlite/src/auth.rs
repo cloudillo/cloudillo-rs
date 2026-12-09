@@ -138,12 +138,35 @@ pub(crate) async fn check_tenant_password(
 	match res {
 		Err(_) => Err(Error::PermissionDenied),
 		Ok(row) => {
-			let _tn_id: TnId = row.try_get("tn_id").map(TnId).db()?;
+			let tn_id: TnId = row.try_get("tn_id").map(TnId).db()?;
 			assert_tenant_row_active(&row)?;
 			let password_hash: Box<str> = row.try_get("password").db()?;
 			let db_roles: Option<&str> = row.try_get("roles").db()?;
 
+			let needs_rehash = crypto::password_needs_rehash(&password_hash);
+			let old_hash = needs_rehash.then(|| password_hash.clone());
 			crypto::check_password(worker, password, password_hash).await?;
+
+			// Transparent upgrade to the current bcrypt cost; a failure here never blocks login.
+			// Conditional on the old hash: a password change during the bcrypt run must win.
+			if let Some(old_hash) = old_hash {
+				match crypto::generate_password_hash(worker, password).await {
+					Ok(new_hash) => {
+						if let Err(e) = sqlx::query(
+							"UPDATE tenants SET password=?1 WHERE tn_id=?2 AND password=?3",
+						)
+						.bind(new_hash.as_ref())
+						.bind(tn_id.0)
+						.bind(old_hash.as_ref())
+						.execute(db)
+						.await
+						{
+							warn!("password rehash failed for tn_id={}: {}", tn_id.0, e);
+						}
+					}
+					Err(e) => warn!("password rehash failed for tn_id={}: {}", tn_id.0, e),
+				}
+			}
 
 			let roles_str = build_tenant_owner_roles(db_roles);
 			let access_token = AccessToken {
@@ -291,6 +314,38 @@ pub(crate) async fn set_totp_last_step(db: &SqlitePool, tn_id: TnId, step: i64) 
 	.await
 	.db()?;
 	Ok(res.rows_affected() > 0)
+}
+
+/// Read the tenant's session cutoff (`None` = none set, or no such tenant)
+pub(crate) async fn get_sessions_valid_after(
+	db: &SqlitePool,
+	tn_id: TnId,
+) -> ClResult<Option<Timestamp>> {
+	let at: Option<Option<i64>> =
+		sqlx::query_scalar("SELECT sessions_valid_after FROM tenants WHERE tn_id = ?1")
+			.bind(tn_id.0)
+			.fetch_optional(db)
+			.await
+			.db()?;
+	Ok(at.flatten().map(Timestamp))
+}
+
+/// Set the tenant's session cutoff
+pub(crate) async fn set_sessions_valid_after(
+	db: &SqlitePool,
+	tn_id: TnId,
+	at: Timestamp,
+) -> ClResult<()> {
+	let res = sqlx::query("UPDATE tenants SET sessions_valid_after = ?2 WHERE tn_id = ?1")
+		.bind(tn_id.0)
+		.bind(at.0)
+		.execute(db)
+		.await
+		.db()?;
+	if res.rows_affected() == 0 {
+		return Err(Error::NotFound);
+	}
+	Ok(())
 }
 
 /// Create a login session and return auth token
@@ -698,5 +753,59 @@ mod tests {
 
 		adapter.set_tenant_expiry(tn_id, Some(Timestamp::from_now(3600))).await.unwrap();
 		adapter.check_tenant_password(id_tag, "correct horse").await.unwrap();
+	}
+
+	/// A cost-10 hash is upgraded to the current cost on the next successful login.
+	#[tokio::test]
+	async fn login_rehashes_low_cost_password() {
+		use cloudillo_types::auth_adapter::{AuthAdapter, CreateTenantData};
+
+		let tmp = tempfile::TempDir::new().unwrap();
+		let adapter = crate::AuthAdapterSqlite::new(Arc::new(WorkerPool::new(1, 1, 1)), tmp.path())
+			.await
+			.unwrap();
+		let id_tag = "bob.example";
+		let data = CreateTenantData {
+			vfy_code: None,
+			email: Some("bob@example.com"),
+			password: Some("placeholder"),
+			roles: None,
+		};
+		let tn_id = adapter.create_tenant(id_tag, data).await.unwrap();
+		let old = bcrypt::hash("correct horse", 10).unwrap();
+		sqlx::query("UPDATE tenants SET password=?1 WHERE tn_id=?2")
+			.bind(&old)
+			.bind(tn_id.0)
+			.execute(&adapter.db)
+			.await
+			.unwrap();
+
+		assert!(adapter.check_tenant_password(id_tag, "wrong").await.is_err());
+		let stored: String = sqlx::query_scalar("SELECT password FROM tenants WHERE tn_id=?1")
+			.bind(tn_id.0)
+			.fetch_one(&adapter.db)
+			.await
+			.unwrap();
+		assert_eq!(stored, old, "failed login must not rehash");
+
+		adapter.check_tenant_password(id_tag, "correct horse").await.unwrap();
+		let stored: String = sqlx::query_scalar("SELECT password FROM tenants WHERE tn_id=?1")
+			.bind(tn_id.0)
+			.fetch_one(&adapter.db)
+			.await
+			.unwrap();
+		assert!(stored.starts_with("$2b$12$"), "stored hash not upgraded: {stored}");
+		assert!(!crypto::password_needs_rehash(&stored));
+		adapter.check_tenant_password(id_tag, "correct horse").await.unwrap();
+	}
+
+	#[test]
+	fn api_key_hash_is_sha256_hex_and_rejects_legacy_bcrypt() {
+		let h = crypto::hash_api_key("cl_abc");
+		assert_eq!(h.len(), 64);
+		assert!(crypto::verify_api_key("cl_abc", &h));
+		assert!(!crypto::verify_api_key("cl_abd", &h));
+		let legacy = bcrypt::hash("cl_abc", 4).unwrap();
+		assert!(!crypto::verify_api_key("cl_abc", &legacy));
 	}
 }

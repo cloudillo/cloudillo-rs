@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: Szilárd Hajba
 // SPDX-License-Identifier: MPL-2.0
 
-use std::{fmt::Debug, path::Path, sync::Arc};
+use std::{
+	collections::HashMap,
+	fmt::Debug,
+	path::Path,
+	sync::{Arc, PoisonError, RwLock},
+};
 
 use async_trait::async_trait;
 use jsonwebtoken::DecodingKey;
@@ -42,6 +47,10 @@ pub struct AuthAdapterSqlite {
 	jwt_secret_str: String,
 	jwt_secret: DecodingKey,
 	secret_box: Arc<SecretBox>,
+	/// `tenants.sessions_valid_after` per tenant, read through on a miss (`None` = no cutoff).
+	/// The auth middleware reads it on every owner request.
+	// unbounded, one entry per tenant seen; an LRU if tenant counts grow large
+	session_cutoffs: RwLock<HashMap<TnId, Option<Timestamp>>>,
 }
 
 /// `(table, column)` of each secret column: the first two parts of its AAD (`secret_box::aad`)
@@ -209,7 +218,14 @@ impl AuthAdapterSqlite {
 		let jwt_secret_str = auth::ensure_jwt_secret(&db, &secret_box).await?;
 		let jwt_secret = DecodingKey::from_secret(jwt_secret_str.as_bytes());
 
-		Ok(Self { db, worker, jwt_secret_str, jwt_secret, secret_box })
+		Ok(Self {
+			db,
+			worker,
+			jwt_secret_str,
+			jwt_secret,
+			secret_box,
+			session_cutoffs: RwLock::default(),
+		})
 	}
 }
 
@@ -463,6 +479,39 @@ impl AuthAdapter for AuthAdapterSqlite {
 
 	async fn delete_api_key(&self, tn_id: TnId, key_id: i64) -> ClResult<()> {
 		api_key::delete_api_key(&self.db, tn_id, key_id).await
+	}
+
+	async fn set_api_key_kind(&self, tn_id: TnId, key_id: i64, kind: &str) -> ClResult<()> {
+		api_key::set_api_key_kind(&self.db, tn_id, key_id, kind).await
+	}
+
+	async fn delete_remembered_api_keys(&self, tn_id: TnId) -> ClResult<u64> {
+		api_key::delete_remembered_api_keys(&self.db, tn_id).await
+	}
+
+	async fn get_sessions_valid_after(&self, tn_id: TnId) -> ClResult<Option<Timestamp>> {
+		let cached = self
+			.session_cutoffs
+			.read()
+			.unwrap_or_else(PoisonError::into_inner)
+			.get(&tn_id)
+			.copied();
+		if let Some(at) = cached {
+			return Ok(at);
+		}
+		let at = auth::get_sessions_valid_after(&self.db, tn_id).await?;
+		// `or_insert`: a `set` that landed while this read ran wins over the read
+		let mut cache = self.session_cutoffs.write().unwrap_or_else(PoisonError::into_inner);
+		Ok(*cache.entry(tn_id).or_insert(at))
+	}
+
+	async fn set_sessions_valid_after(&self, tn_id: TnId, at: Timestamp) -> ClResult<()> {
+		auth::set_sessions_valid_after(&self.db, tn_id, at).await?;
+		self.session_cutoffs
+			.write()
+			.unwrap_or_else(PoisonError::into_inner)
+			.insert(tn_id, Some(at));
+		Ok(())
 	}
 
 	async fn cleanup_expired_api_keys(&self) -> ClResult<u32> {

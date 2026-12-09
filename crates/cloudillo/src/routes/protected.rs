@@ -27,10 +27,17 @@
 //!   **above** the boundary unless it is a deliberate, reviewed addition to the
 //!   scope-agnostic tier. [`tests::no_unguarded_route_after_the_require_auth_boundary`]
 //!   pins that nothing else appears below it.
-//! - That group is also the only rate-limited one here: it is the only route
-//!   reachable by a credential we did not issue to its holder (a share-link token
-//!   handed to a third party), so it gets the `"general"` bucket every public
-//!   route already uses.
+//! - Everything above the boundary shares one per-identity bucket
+//!   ([`RateLimitLayer::per_identity`], keyed by `id_tag`, plus the IP ban and a
+//!   per-IP `"authed"` ceiling; anonymous share-link tokens fall back to the
+//!   per-IP `"general"` bucket). It is the `route_layer`
+//!   attached immediately before `require_auth`, so it sits *inside* it (it reads
+//!   the `Auth` that `require_auth` inserts) and covers exactly the routes
+//!   `require_auth` covers. Keep the two adjacent; nothing goes between them.
+//! - The group below the boundary gets the per-IP `"general"` bucket instead,
+//!   outermost: it is the only route reachable by a credential we did not issue
+//!   to its holder (a share-link token handed to a third party), so it is
+//!   throttled before authentication, like every public route.
 //! - Every per-group guard uses plain `.layer()` and is attached **before** the
 //!   merge, so it ends up *inside* `require_auth`. `require_leader`,
 //!   `require_admin` and `check_perm_profile` extract `Auth` non-optionally and
@@ -174,7 +181,7 @@ pub(super) fn init(app: App) -> Router<App> {
 		// Auth only — handler self-enforces ownership
 		.merge(tables::file::shares())
 		// Auth only — handler self-enforces ownership
-		.merge(tables::file::tags())
+		.merge(tables::file::auth_read())
 		// Auth only — handler self-enforces ownership. `tables::search::search()`
 		// accepts guests and lives in `routes/public.rs`; a file-scoped token may
 		// reach `/api/search` (see `scope::scope_permits`) but never
@@ -184,6 +191,8 @@ pub(super) fn init(app: App) -> Router<App> {
 		// Auth only — handler self-enforces ownership
 		.merge(tables::idp::management())
 		.merge(tables::idp::api_keys())
+		// Inner to `require_auth` (attached before it), so it sees `Auth`.
+		.route_layer(RateLimitLayer::per_identity(limiter.clone(), mode))
 		.route_layer(middleware::from_fn_with_state(app.clone(), require_auth))
 		// Merged AFTER the `require_auth` route_layer, so these routes get
 		// `require_auth_public_data` INSTEAD of it — `route_layer` only wraps routes

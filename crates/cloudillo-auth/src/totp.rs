@@ -126,6 +126,11 @@ pub struct MfaStore {
 }
 
 impl MfaStore {
+	/// Drop every pending login of `tn_id` (a password change or sign out everywhere).
+	pub(crate) fn drop_tenant(&self, tn_id: TnId) {
+		self.logins.retain(|_, p| p.tn_id != tn_id);
+	}
+
 	/// Remove expired entries.
 	pub fn cleanup_expired(&self) -> usize {
 		let now = Instant::now();
@@ -242,8 +247,19 @@ pub(crate) enum CodeCheck {
 	Wrong,
 }
 
+/// Failed TOTP codes per account after which every code check locks, within [`MFA_FAILS`]' hour.
+pub(crate) const MFA_LOCK_THRESHOLD: usize = 10;
+/// Failed TOTP codes per tenant (key: tn_id), sliding hour, shared by the login MFA step and
+/// [`spend_code`]. In-memory, lost on restart.
+pub(crate) static MFA_FAILS: std::sync::LazyLock<cloudillo_core::alert::WindowCounter> =
+	std::sync::LazyLock::new(|| {
+		cloudillo_core::alert::WindowCounter::new(std::time::Duration::from_hours(1))
+	});
+
 /// Spend `code` for an enrolled account. Refusals are penalized (the per-IP ban caps
-/// guessing); the caller audits.
+/// guessing) and counted on the account lock ([`MFA_FAILS`]), which refuses with 429 once
+/// over [`MFA_LOCK_THRESHOLD`]: a reset link from rotating IPs must not out-guess it. The
+/// caller audits.
 pub(crate) async fn spend_code(
 	app: &App,
 	addr: &SocketAddr,
@@ -252,15 +268,27 @@ pub(crate) async fn spend_code(
 	last_step: Option<i64>,
 	code: &str,
 ) -> ClResult<CodeCheck> {
+	let lock_key = tn_id.0.to_string();
+	// Reserve a failure slot up front (parallel guesses cannot pass the lock); refunded below
+	if let Err(wait) = MFA_FAILS.hit(&lock_key, MFA_LOCK_THRESHOLD) {
+		return Err(Error::RateLimited { level: "account", retry_after_secs: wait.as_secs() });
+	}
 	// Spend the step (compare-and-set) so a code seen once cannot be used twice
 	let spent = match verify(secret, code, Timestamp::now().0, last_step) {
-		Some(step) => app.auth_adapter.set_totp_last_step(tn_id, step).await?,
+		Some(step) => match app.auth_adapter.set_totp_last_step(tn_id, step).await {
+			Ok(spent) => spent,
+			Err(e) => {
+				MFA_FAILS.unhit(&lock_key);
+				return Err(e);
+			}
+		},
 		None => false,
 	};
 	if !spent {
 		penalize(app, addr);
 		return Ok(CodeCheck::Wrong);
 	}
+	MFA_FAILS.unhit(&lock_key);
 	Ok(CodeCheck::Ok)
 }
 
@@ -321,10 +349,23 @@ pub(crate) async fn check_login_code(
 /// Tell the owner that an authenticator was linked, by a forced enrollment at login or by
 /// `/api/auth/totp/confirm`. Never fails the caller: errors are logged.
 pub(crate) async fn notify_mfa_enrolled(app: &App, tn_id: TnId, id_tag: &str, addr: &SocketAddr) {
+	notify_credential_added(app, tn_id, id_tag, addr, "mfa_enrolled").await;
+}
+
+/// Email the owner that a login credential was added to the account from `addr`, with
+/// `template` (vars `identity_tag`, `idTag`, `instance_name`, `ip`; dashed, it prefixes the
+/// mail's dedup key). Never fails the caller.
+pub(crate) async fn notify_credential_added(
+	app: &App,
+	tn_id: TnId,
+	id_tag: &str,
+	addr: &SocketAddr,
+	template: &str,
+) {
 	let email = match app.auth_adapter.read_tenant(id_tag).await {
 		Ok(t) => t.email,
 		Err(e) => {
-			warn!(?tn_id, error = %e, "Failed to read tenant for MFA enrollment email");
+			warn!(?tn_id, template, error = %e, "Failed to read tenant for credential email");
 			return;
 		}
 	};
@@ -338,7 +379,7 @@ pub(crate) async fn notify_mfa_enrolled(app: &App, tn_id: TnId, id_tag: &str, ad
 	let params = EmailTaskParams {
 		to: email.to_string(),
 		subject: None,
-		template_name: "mfa_enrolled".to_string(),
+		template_name: template.to_string(),
 		template_vars: serde_json::json!({
 			"identity_tag": user_name,
 			"idTag": id_tag,
@@ -346,7 +387,12 @@ pub(crate) async fn notify_mfa_enrolled(app: &App, tn_id: TnId, id_tag: &str, ad
 			"ip": addr.ip().to_string(),
 		}),
 		lang,
-		custom_key: Some(format!("mfa-enrolled:{}:{}", tn_id.0, Timestamp::now().0)),
+		custom_key: Some(format!(
+			"{}:{}:{}",
+			template.replace('_', "-"),
+			tn_id.0,
+			Timestamp::now().0
+		)),
 		from_name_override: Some(format!("Cloudillo | {}", id_tag.to_uppercase())),
 		delay_seconds: None,
 		notify_guard: None,
@@ -354,7 +400,7 @@ pub(crate) async fn notify_mfa_enrolled(app: &App, tn_id: TnId, id_tag: &str, ad
 	if let Err(e) =
 		EmailModule::schedule_email_task(&app.scheduler, &app.settings, tn_id, params).await
 	{
-		warn!(?tn_id, error = %e, "Failed to schedule MFA enrollment email");
+		warn!(?tn_id, template, error = %e, "Failed to schedule credential email");
 	}
 }
 

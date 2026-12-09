@@ -133,18 +133,19 @@ async fn clamp_unscoped_expiry(
 	Ok(Some(requested.map_or(max, |t| t.min(max))))
 }
 
-/// Re-authenticate before minting an unscoped key. An unscoped key logs in as the owner and
-/// counts as a fresh login on each use, so a session age check is not enough: the key itself,
-/// or a session exchanged from it, would mint its successor forever. Only an interactive
-/// session (`exp` set; API-key, IdP-key and DAV contexts have none) with a fresh proof passes.
-async fn require_reauth(
+/// Re-authenticate before minting an owner credential (an unscoped key, a passkey). An unscoped
+/// key logs in as the owner and counts as a fresh login on each use, so a session age check is
+/// not enough: the key itself, or a session exchanged from it, would mint its successor forever.
+/// Only an interactive session (`exp` set; API-key, IdP-key and DAV contexts have none) with a
+/// fresh proof passes.
+pub(crate) async fn require_reauth(
 	app: &App,
 	addr: &SocketAddr,
 	auth: &AuthCtx,
 	reauth: Option<&Reauth>,
 ) -> ClResult<()> {
 	if auth.exp.is_none() {
-		warn!(subject = %auth.id_tag, "unscoped API key refused - not an interactive session");
+		warn!(subject = %auth.id_tag, "owner credential refused - not an interactive session");
 		return Err(Error::PermissionDenied);
 	}
 	match reauth {
@@ -156,7 +157,7 @@ async fn require_reauth(
 			crate::webauthn::verify_reauth(app, addr, auth.tn_id, &auth.id_tag, assertion).await
 		}
 		_ => {
-			warn!(subject = %auth.id_tag, "unscoped API key refused - no re-authentication");
+			warn!(subject = %auth.id_tag, "owner credential refused - no re-authentication");
 			Err(Error::PermissionDenied)
 		}
 	}
@@ -186,6 +187,13 @@ pub(crate) async fn mint_remember_key(
 			expires_at: clamp_unscoped_expiry(app, tn_id, now, None).await?,
 		};
 		let created = app.auth_adapter.create_api_key(tn_id, opts).await?;
+		// Marked so a password change/reset or "sign out everywhere" deletes it. Unmarked it
+		// would be an owner key surviving those, so it must not outlive a failed mark.
+		let kind = cloudillo_types::auth_adapter::API_KEY_KIND_REMEMBER;
+		if let Err(e) = app.auth_adapter.set_api_key_kind(tn_id, created.info.key_id, kind).await {
+			let _ = app.auth_adapter.delete_api_key(tn_id, created.info.key_id).await;
+			return Err(e);
+		}
 		let details = serde_json::json!({
 			"keyId": created.info.key_id,
 			"keyPrefix": &*created.info.key_prefix,

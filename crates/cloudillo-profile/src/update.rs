@@ -502,9 +502,18 @@ pub async fn patch_profile_relationship(
 pub async fn post_profile_refresh(
 	State(app): State<App>,
 	Auth(auth): Auth,
+	IdTag(tenant_id_tag): IdTag,
 	Path(id_tag): Path<String>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<ProfileView>>)> {
 	let tn_id = auth.tn_id;
+
+	// The tenant itself or a community moderator+, like `patch_profile_admin`. Checked first,
+	// so a stranger learns nothing about which profiles are tracked.
+	if !cloudillo_core::abac::is_tenant_self(&auth, &tenant_id_tag)
+		&& !cloudillo_core::abac::is_unscoped_moderator(&auth)
+	{
+		return Err(Error::PermissionDenied);
+	}
 
 	// Only refresh a profile the caller already tracks (a real relationship),
 	// so this can't be used to force arbitrary remote fetches.

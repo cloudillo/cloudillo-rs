@@ -12,7 +12,9 @@ use serde::Deserialize;
 
 use crate::perm::ResolvedEntry;
 use crate::prelude::*;
-use cloudillo_core::extract::Auth;
+use cloudillo_core::abac;
+use cloudillo_core::extract::{Auth, IdTag};
+use cloudillo_core::roles::{FOLLOWER_LEVEL, highest_role_level};
 use cloudillo_types::meta_adapter::FileView;
 use cloudillo_types::types::ApiResponse;
 
@@ -34,10 +36,16 @@ pub struct ListTagsQuery {
 pub async fn list_tags(
 	State(app): State<App>,
 	Auth(auth): Auth,
+	IdTag(tenant_id_tag): IdTag,
 	Query(q): Query<ListTagsQuery>,
 ) -> ClResult<Json<ApiResponse<Vec<TagInfo>>>> {
-	// TODO: tag visibility — derived from file visibility or user-set per tag; today every tag
-	// name/count is listed to any authenticated caller.
+	// The tenant itself or an unscoped holder of a real community role (above follower).
+	// TODO: per-tag visibility — today every tag name/count is listed to those callers.
+	let allowed = abac::is_tenant_self(&auth, &tenant_id_tag)
+		|| (auth.scope.is_none() && highest_role_level(&auth.roles) > FOLLOWER_LEVEL);
+	if !allowed {
+		return Err(Error::PermissionDenied);
+	}
 	let with_counts = cloudillo_types::meta_adapter::includes(q.include.as_deref(), "counts");
 	let tags = app
 		.meta_adapter

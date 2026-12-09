@@ -42,7 +42,6 @@ pub struct IdpRegResponse {
 	pub success: bool,
 	pub message: String,
 	pub identity_status: String,
-	pub activation_ref: Option<String>,
 	pub api_key: Option<String>,
 }
 
@@ -327,7 +326,6 @@ pub async fn process_registration(
 			success: false,
 			message: "Registrar quota exceeded".to_string(),
 			identity_status: "quota_exceeded".to_string(),
-			activation_ref: None,
 			api_key: None,
 		};
 
@@ -460,7 +458,6 @@ pub async fn process_registration(
 		success: true,
 		message,
 		identity_status: identity.status.to_string(),
-		activation_ref: Some(activation_ref.clone()),
 		api_key: Some(created_key.plaintext_key.clone()), // Only shown once!
 	};
 
@@ -548,13 +545,14 @@ mod tests {
 			success: true,
 			message: "Test message".to_string(),
 			identity_status: "pending".to_string(),
-			activation_ref: Some("ref123".to_string()),
 			api_key: Some("key123".to_string()),
 		};
 
 		let json = serde_json::to_value(&response).unwrap();
 		assert!(json["success"].as_bool().unwrap());
 		assert_eq!(json["message"].as_str().unwrap(), "Test message");
+		// The activation code goes by email only, never back to the registering node.
+		assert!(json.get("activationRef").is_none());
 	}
 }
 

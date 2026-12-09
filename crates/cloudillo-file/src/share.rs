@@ -174,6 +174,16 @@ pub async fn create_share(
 	if input.subject_id.is_empty() {
 		return Err(Error::ValidationError("subjectId cannot be empty".into()));
 	}
+	// A user subject must be a real id tag: anonymous callers must never match a share entry.
+	if input.subject_type == 'U' {
+		let canonical = cloudillo_types::validation::canonicalize_id_tag(&input.subject_id)
+			.map_err(|_| Error::ValidationError("subjectId must be a valid id tag".into()))?
+			.into_owned();
+		if canonical == "guest" {
+			return Err(Error::ValidationError("subjectId must be a valid id tag".into()));
+		}
+		input.subject_id = canonical;
+	}
 
 	// For file subjects, validate and strip tenant prefix (e.g. "host:fileId" → "fileId")
 	if input.subject_type == 'F'
@@ -198,6 +208,10 @@ pub async fn create_share(
 			file_access::resolve_placement(&app, tn_id, &input.subject_id, &ctx, AccessLevel::Read)
 				.await?;
 		input.subject_id = subject.file_view.entry_id.into();
+	}
+	// A link subject is stored as `ref_hash(code)`, never the code (meta DB v72).
+	if input.subject_type == 'L' {
+		input.subject_id = cloudillo_types::hasher::ref_hash(&input.subject_id).into();
 	}
 	let entry_id = &authority.access.file_view.entry_id;
 
@@ -555,12 +569,15 @@ pub async fn list_shares_by_subject(
 		}
 	}
 
+	// Link subjects are stored hashed; the caller presents the code.
+	let link_hash =
+		(query.subject_type == Some('L')).then(|| cloudillo_types::hasher::ref_hash(subject_id));
 	let mut entries = app
 		.meta_adapter
 		.list_share_entries_by_subject(
 			tn_id,
 			query.subject_type,
-			file_entry_id.as_deref().unwrap_or(subject_id),
+			file_entry_id.as_deref().or(link_hash.as_deref()).unwrap_or(subject_id),
 			Some(limit + 1),
 			after_id,
 		)

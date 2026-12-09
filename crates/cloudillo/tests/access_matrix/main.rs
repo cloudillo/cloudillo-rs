@@ -121,6 +121,11 @@ async fn seed_issuer(
 	id
 }
 
+/// `/api/refs/{ref_hash(code)}`: refs are addressed by hash, never by link code.
+pub(crate) fn ref_url(code: &str) -> String {
+	format!("/api/refs/{}", cloudillo::hasher::ref_hash(code))
+}
+
 fn inbox_cells() -> Vec<(Op, InboxCell)> {
 	all_ops()
 		.into_iter()
@@ -229,6 +234,7 @@ async fn management() {
 		resource_id: None,
 		access_level: None,
 		params: None,
+		created_by: None,
 	};
 	fx.app
 		.meta_adapter
@@ -1504,7 +1510,7 @@ async fn revoked_share_link_stops_working() {
 	let (st, b) = read().await;
 	assert!(st.is_success(), "the link reads its file: {st} {b}");
 	let owner = fx.subject("owner@alice");
-	let r = req(ALICE, Method::DELETE, "/api/refs/zqref-gf4-revoke", bearer(owner), Body::empty());
+	let r = req(ALICE, Method::DELETE, &ref_url("zqref-gf4-revoke"), bearer(owner), Body::empty());
 	let (st, b) = call(&fx.api, r).await;
 	assert!(st.is_success(), "owner revokes the link: {st} {b}");
 	let (st, b) = read().await;
@@ -1514,7 +1520,7 @@ async fn revoked_share_link_stops_working() {
 	let read = || call(&fx.api, req(ALICE, Method::GET, &meta, Some(&tok), Body::empty()));
 	assert!(read().await.0.is_success(), "the W link reads its file");
 	let down = Body::from(r#"{"accessLevel":"read"}"#);
-	let r = req(ALICE, Method::PATCH, "/api/refs/zqref-gf4-down", bearer(owner), down);
+	let r = req(ALICE, Method::PATCH, &ref_url("zqref-gf4-down"), bearer(owner), down);
 	let (st, b) = call(&fx.api, r).await;
 	assert!(st.is_success(), "owner downgrades the link: {st} {b}");
 	let (st, b) = read().await;
@@ -1526,7 +1532,11 @@ async fn revoked_share_link_stops_working() {
 	assert!(read().await.0.is_success(), "the R link reads its file");
 	let past = Timestamp(Timestamp::now().0 - 3600);
 	let opts = UpdateRefOptions { expires_at: Patch::Value(past), ..Default::default() };
-	fx.app.meta_adapter.update_ref(alice, "zqref-gf4-exp", &opts).await.unwrap();
+	fx.app
+		.meta_adapter
+		.update_ref(alice, &cloudillo::hasher::ref_hash("zqref-gf4-exp"), &opts)
+		.await
+		.unwrap();
 	let (st, b) = read().await;
 	assert_eq!(st, StatusCode::UNAUTHORIZED, "an expired link's token still works: {b}");
 }
@@ -1560,6 +1570,7 @@ async fn share_link_sees_only_its_entry() {
 			resource_id: Some(public.to_string()),
 			access_level: Some('R'),
 			params: None,
+			created_by: None,
 		},
 	)
 	.await
@@ -4386,6 +4397,7 @@ async fn link_token(
 				resource_id: Some(entry.to_string()),
 				access_level: Some(access),
 				params: None,
+				created_by: None,
 			},
 		)
 		.await
@@ -4442,6 +4454,149 @@ async fn seed_part(
 		meta.finalize_file(tn, f_id, file_id).await.unwrap();
 	}
 	created.entry_id
+}
+
+/// A file embedded in a shared document is reached through the document's link only while
+/// the document is live: trashing the document (the part itself stays active) cuts it off.
+#[tokio::test]
+async fn doc_link_embedded_part_under_trashed_root() {
+	use cloudillo::meta_adapter::FileStatus;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let owner = fx.subject("owner@alice");
+	let doc_json = serde_json::json!({
+		"fileType": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-u1-doc"
+	});
+	let r = req(ALICE, Method::POST, "/api/files", bearer(owner), Body::from(doc_json.to_string()));
+	let (st, body) = call(&fx.api, r).await;
+	assert!(st.is_success(), "doc: {st} {body}");
+	let doc_entry = find_str(&body, "id").expect("doc id");
+	let doc = find_str(&body, "contentId").expect("doc contentId");
+	let part =
+		seed_part(fx, alice, "b1~zqm-u1-bytes", Some(&doc), None, "zqm-u1-part", "f1~zqm-u1-p")
+			.await;
+	let token = link_token(fx, alice, ALICE, "zqref-u1-r", &doc_entry, 'R').await;
+	let read_part = || async {
+		let uri = format!("/api/files/{part}/metadata");
+		call(&fx.api, req(ALICE, Method::GET, &uri, Some(&token), Body::empty())).await
+	};
+	let (st, body) = read_part().await;
+	assert!(st.is_success(), "link reads the embedded part: {st} {body}");
+
+	let uri = format!("/api/files/{doc_entry}");
+	let (st, body) =
+		call(&fx.api, req(ALICE, Method::DELETE, &uri, bearer(owner), Body::empty())).await;
+	assert!(st.is_success(), "trash doc: {st} {body}");
+	let part_view = fx.app.meta_adapter.read_file(alice, &part).await.unwrap().expect("part");
+	assert!(matches!(part_view.status, FileStatus::Active), "the part was trashed along");
+	let (st, body) = read_part().await;
+	assert!(!st.is_success(), "link reads a part of its trashed document: {st} {body}");
+}
+
+/// A share to the reserved subject `guest`, or to a subject that is no id tag, is refused;
+/// a leftover `'U'`/`guest` row grants an anonymous caller nothing.
+#[tokio::test]
+async fn share_to_guest_subject() {
+	use cloudillo::meta_adapter::CreateShareEntry;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let file = alice_file(fx, "tenant-blob-d-active").entry_id.clone();
+	let owner = fx.subject("owner@alice");
+	let shares = format!("/api/files/{file}/shares");
+	for subject in ["guest", "GUEST", "not an id tag", "a/b"] {
+		let body =
+			format!(r#"{{"subjectType":"user","subjectId":"{subject}","permission":"read"}}"#);
+		let r = req(ALICE, Method::POST, &shares, bearer(owner), Body::from(body));
+		let (st, b) = call(&fx.api, r).await;
+		assert!(st.is_client_error(), "share to {subject:?}: {st} {b}");
+	}
+	let meta = format!("/api/files/{file}/metadata");
+	let anon =
+		|| async { call(&fx.api, req(ALICE, Method::GET, &meta, None, Body::empty())).await };
+	let (st, _) = anon().await;
+	assert!(!st.is_success(), "anonymous reads the private file without a share: {st}");
+	let entry = CreateShareEntry {
+		subject_type: 'U',
+		subject_id: "guest".into(),
+		permission: 'R',
+		expires_at: None,
+	};
+	let row = fx
+		.app
+		.meta_adapter
+		.create_share_entry(alice, 'F', &file, ALICE, &entry)
+		.await
+		.unwrap();
+	let (st, b) = anon().await;
+	fx.app.meta_adapter.delete_share_entry(alice, row.id).await.unwrap();
+	assert!(!st.is_success(), "a guest share row let an anonymous caller read: {st} {b}");
+}
+
+/// A link's stored id is its code's hash, and the hash is no code: presenting it fails at
+/// `POST /api/auth/access-token` and at `GET /api/refs/{code}`, where the code works.
+#[tokio::test]
+async fn ref_hash_is_not_a_code() {
+	use cloudillo::meta_adapter::{CreateRefOptions, SHARE_FILE_REF_TYPE};
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let file = alice_file(fx, "tenant-blob-d-active").entry_id.clone();
+	let opts = CreateRefOptions {
+		typ: SHARE_FILE_REF_TYPE.into(),
+		resource_id: Some(file.clone()),
+		access_level: Some('R'),
+		..Default::default()
+	};
+	fx.app.meta_adapter.create_ref(alice, "zqref-st01", &opts).await.unwrap();
+	let hash = cloudillo::hasher::ref_hash("zqref-st01");
+	let get = |id: String| async move {
+		let uri = format!("/api/refs/{id}");
+		call(&fx.api, req(ALICE, Method::GET, &uri, None, Body::empty())).await
+	};
+	let (st, b) = get("zqref-st01".into()).await;
+	assert!(st.is_success(), "the code looks up its ref: {st} {b}");
+	let (st, b) = get(hash.to_string()).await;
+	assert!(!st.is_success(), "the hash looks up the ref: {st} {b}");
+	let mint = |id: &str| post_q(ALICE, &format!("/api/auth/access-token?refId={id}"), None);
+	let (st, b) = call(&fx.api, mint("zqref-st01")).await;
+	assert!(st.is_success(), "the code mints: {st} {b}");
+	let (st, b) = call(&fx.api, mint(&hash)).await;
+	assert!(!st.is_success(), "the hash mints a link token: {st} {b}");
+}
+
+/// `refresh=true` is free only with a live token minted from the same ref. A token from
+/// another ref, or the owner's unscoped session, makes it a counted redemption.
+#[tokio::test]
+async fn link_refresh_needs_same_ref_token() {
+	use cloudillo::meta_adapter::{CreateRefOptions, SHARE_FILE_REF_TYPE};
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let file = alice_file(fx, "tenant-blob-d-active").entry_id.clone();
+	let opts = CreateRefOptions {
+		typ: SHARE_FILE_REF_TYPE.into(),
+		resource_id: Some(file.clone()),
+		access_level: Some('R'),
+		count: Some(5),
+		..Default::default()
+	};
+	fx.app.meta_adapter.create_ref(alice, "zqref-sj01", &opts).await.unwrap();
+	let other = link_token(fx, alice, ALICE, "zqref-sj01-other", &file, 'R').await;
+	let hash = cloudillo::hasher::ref_hash("zqref-sj01");
+	let count =
+		|| async { fx.app.meta_adapter.get_ref(alice, &hash).await.unwrap().expect("ref").count };
+	let uri = "/api/auth/access-token?refId=zqref-sj01&refresh=true";
+	let owner = bearer(fx.subject("owner@alice"));
+	let mut left = count().await;
+	for (what, tok) in [("another ref's token", Some(other.as_str())), ("owner session", owner)] {
+		let (st, b) = call(&fx.api, post_q(ALICE, uri, tok)).await;
+		assert!(st.is_success(), "{what} refresh: {st} {b}");
+		let now = count().await;
+		assert_eq!(now, left.map(|c| c - 1), "{what}: refresh did not use up a count");
+		left = now;
+	}
 }
 
 /// A document link reaches its own tree, in the document's own drive, and nothing else. The
@@ -7400,7 +7555,9 @@ async fn access_token_post_only_body_only() {
 	}
 	let (st, b) = mint(Method::POST, query_uri, "{}".into()).await;
 	assert!(!st.is_success(), "a refId in the query minted: {st} {b}");
-	let kept = meta.validate_ref(ref_id, &[SHARE_FILE_REF_TYPE]).await;
+	let kept = meta
+		.validate_ref(&cloudillo::hasher::ref_hash(ref_id), &[SHARE_FILE_REF_TYPE])
+		.await;
 	assert!(kept.is_ok(), "a GET or a query POST used up the one-use link");
 	let body = format!(r#"{{"refId":"{ref_id}"}}"#);
 	let uri = "/api/auth/access-token".to_owned();

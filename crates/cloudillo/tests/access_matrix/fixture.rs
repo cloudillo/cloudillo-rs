@@ -376,7 +376,15 @@ async fn build() -> Fixture {
 	let dir = tmp.path();
 	let worker = Arc::new(worker::WorkerPool::new(1, 2, 1));
 	let auth = Arc::new(AuthAdapterSqlite::new(worker.clone(), &dir.join("auth")).await.unwrap());
-	let meta = Arc::new(MetaAdapterSqlite::new(worker.clone(), &dir.join("meta")).await.unwrap());
+	let meta = Arc::new(
+		MetaAdapterSqlite::new(
+			worker.clone(),
+			&dir.join("meta"),
+			std::sync::Arc::new(cloudillo_types::secret_box::SecretBox::disabled()),
+		)
+		.await
+		.unwrap(),
+	);
 	let blob = Arc::new(BlobAdapterFs::new(dir.join("blob").into()).await.unwrap());
 	let crdt = Arc::new(
 		CrdtAdapterRedb::new(dir.join("crdt"), true, CrdtConfig::default())

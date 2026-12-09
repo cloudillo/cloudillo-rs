@@ -104,6 +104,8 @@ struct Reserved {
 
 impl Reserved {
 	/// Reserve `n` bytes, or `None` if that would pass [`DOC_BROADCAST_BUDGET`].
+	// `try_update` needs a newer Rust than MSRV 1.89; switch when MSRV is bumped
+	#[allow(deprecated)]
 	fn take(inflight: &Arc<AtomicUsize>, n: usize) -> Option<Self> {
 		inflight
 			.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
@@ -285,10 +287,8 @@ static CRDT_DOCS: std::sync::LazyLock<CrdtDocRegistry> =
 /// signed-in reader is read-only but not anonymous), and it is what decides whose
 /// identity gets stamped onto relayed awareness — see [`stamp_awareness_identity`].
 ///
-/// SECURITY TODO: Access level is checked once at connection time but not re-validated.
-/// If a user's access is revoked (e.g., FSHR action deleted), they keep their original
-/// access level until reconnection. Consider adding periodic re-validation (every 30s
-/// or 100 messages) to enforce access revocation mid-session.
+/// `liveness` closes the socket when the token expires or its 60s access re-check fails
+/// (see [`cloudillo_core::middleware::WsLiveness::lost`]).
 pub async fn handle_crdt_connection(
 	ws: WebSocket,
 	id_tag: Option<String>,
@@ -296,6 +296,7 @@ pub async fn handle_crdt_connection(
 	app: App,
 	tn_id: TnId,
 	read_only: bool,
+	liveness: cloudillo_core::middleware::WsLiveness,
 ) {
 	let user_id = id_tag.as_deref().unwrap_or_default().to_owned();
 	// Generate unique connection ID
@@ -395,6 +396,12 @@ pub async fn handle_crdt_connection(
 		_ = &mut ws_recv_task => Ended::Client,
 		_ = &mut sync_task => Ended::Sync,
 		_ = &mut awareness_task => Ended::Awareness,
+		(code, reason) = liveness.lost() => {
+			info!("CRDT connection revoked ({}: {}): {}", code, reason, conn.user_id());
+			let frame = CloseFrame { code, reason: reason.into() };
+			let _ = ws_tx.lock().await.send(Message::Close(Some(frame))).await;
+			Ended::Revoked
+		}
 	};
 	debug!("CRDT connection ending ({:?})", ended);
 
@@ -446,6 +453,8 @@ enum Ended {
 	Client,
 	Sync,
 	Awareness,
+	/// Token expired or the periodic access re-check failed; the close frame is already sent.
+	Revoked,
 }
 
 /// Wait between retries of a failed forced compaction.

@@ -7,7 +7,9 @@ use sqlx::SqlitePool;
 use std::sync::Arc;
 
 use cloudillo_types::{
-	auth_adapter::{ApiKeyInfo, ApiKeyValidation, CreateApiKeyOptions, CreatedApiKey},
+	auth_adapter::{
+		API_KEY_KIND_REMEMBER, ApiKeyInfo, ApiKeyValidation, CreateApiKeyOptions, CreatedApiKey,
+	},
 	prelude::*,
 	types::ApiTime,
 	worker::WorkerPool,
@@ -35,7 +37,7 @@ type ApiKeyInfoRow = (i64, String, Option<String>, Option<String>, Option<i64>, 
 /// Create a new API key for a tenant
 pub async fn create_api_key(
 	db: &SqlitePool,
-	worker: &Arc<WorkerPool>,
+	_worker: &Arc<WorkerPool>,
 	tn_id: TnId,
 	opts: CreateApiKeyOptions<'_>,
 ) -> ClResult<CreatedApiKey> {
@@ -43,7 +45,7 @@ pub async fn create_api_key(
 	let (plaintext_key, key_prefix) = crypto::generate_api_key();
 
 	// Hash the key for storage
-	let key_hash = crypto::hash_api_key(worker, &plaintext_key).await?;
+	let key_hash = crypto::hash_api_key(&plaintext_key);
 
 	// Insert into database
 	let key_id = sqlx::query_scalar::<_, i64>(
@@ -73,7 +75,7 @@ pub async fn create_api_key(
 /// Validate an API key and return associated tenant info
 pub async fn validate_api_key(
 	db: &SqlitePool,
-	worker: &Arc<WorkerPool>,
+	_worker: &Arc<WorkerPool>,
 	key: &str,
 ) -> ClResult<ApiKeyValidation> {
 	// Extract prefix from the key (cl_ + first 8 chars of random part)
@@ -82,10 +84,7 @@ pub async fn validate_api_key(
 	}
 
 	let prefix_len = crypto::API_KEY_PREFIX.len() + 8;
-	if key.len() < prefix_len {
-		return Err(Error::Unauthorized);
-	}
-	let key_prefix = &key[..prefix_len];
+	let key_prefix = key.get(..prefix_len).ok_or(Error::Unauthorized)?;
 
 	// Find API keys with matching prefix
 	let candidates: Vec<ApiKeyCandidateRow> = sqlx::query_as(
@@ -138,8 +137,8 @@ pub async fn validate_api_key(
 			}
 		}
 
-		// Verify the key hash (expensive check)
-		if crypto::verify_api_key(worker, key, key_hash.into()).await.is_ok() {
+		// Verify the key hash (SHA-256; legacy bcrypt hashes never match)
+		if crypto::verify_api_key(key, &key_hash) {
 			// Key is valid - update last_used_at
 			let _ = sqlx::query("UPDATE api_keys SET last_used_at = unixepoch() WHERE key_id = ?")
 				.bind(key_id)
@@ -301,6 +300,43 @@ pub async fn delete_api_key(db: &SqlitePool, tn_id: TnId, key_id: i64) -> ClResu
 	}
 
 	Ok(())
+}
+
+/// Set an API key's kind (`'user'` / `'remember'`)
+pub async fn set_api_key_kind(
+	db: &SqlitePool,
+	tn_id: TnId,
+	key_id: i64,
+	kind: &str,
+) -> ClResult<()> {
+	let result = sqlx::query("UPDATE api_keys SET kind = ? WHERE tn_id = ? AND key_id = ?")
+		.bind(kind)
+		.bind(tn_id.0)
+		.bind(key_id)
+		.execute(db)
+		.await
+		.map_err(|e| {
+			error!("Failed to set API key kind: {}", e);
+			Error::DbError
+		})?;
+	if result.rows_affected() == 0 {
+		return Err(Error::NotFound);
+	}
+	Ok(())
+}
+
+/// Delete a tenant's remembered-device keys
+pub async fn delete_remembered_api_keys(db: &SqlitePool, tn_id: TnId) -> ClResult<u64> {
+	let result = sqlx::query("DELETE FROM api_keys WHERE tn_id = ? AND kind = ?")
+		.bind(tn_id.0)
+		.bind(API_KEY_KIND_REMEMBER)
+		.execute(db)
+		.await
+		.map_err(|e| {
+			error!("Failed to delete remembered API keys: {}", e);
+			Error::DbError
+		})?;
+	Ok(result.rows_affected())
 }
 
 /// Cleanup expired API keys

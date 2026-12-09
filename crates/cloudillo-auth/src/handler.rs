@@ -7,6 +7,7 @@ use axum::{
 	http::{HeaderMap, StatusCode},
 };
 use cloudillo_types::extract::{JsonBody, Query};
+use cloudillo_types::hasher::{ref_hash, ref_log_id};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_with::skip_serializing_none;
@@ -27,8 +28,7 @@ use cloudillo_types::{
 	action_types::{ACCESS_TOKEN_EXPIRY, CreateAction},
 	auth_adapter::{self, ActionToken, ListTenantsOptions},
 	meta_adapter::{
-		self, ListRefsOptions, PASSWORD_REF_TYPE, ProfileStatus, ProfileType, SHARE_FILE_REF_TYPE,
-		WELCOME_REF_TYPE,
+		self, PASSWORD_REF_TYPE, ProfileStatus, ProfileType, SHARE_FILE_REF_TYPE, WELCOME_REF_TYPE,
 	},
 	roles::{check_hat_aprv, hat_peer, map_hat_role, parse_hat_roles},
 	types::{AccessLevel, ApiResponse, ScopeSet, TokenScope, scope_for_log},
@@ -226,7 +226,10 @@ pub struct LoginMfaReq {
 /// Second step of a password login: trade `{mfaToken, code}` for the session `Login`.
 /// The token is single use; a wrong code re-parks it, up to 5 attempts in its 5 min TTL.
 /// 403 = wrong code, the token is still live; 410 = the token is gone (unknown, expired,
-/// or out of attempts), the user must enter the password again.
+/// or out of attempts), the user must enter the password again; 429 `E-RATE-LIMITED`
+/// (`details.level = "account"`) = [`totp::MFA_LOCK_THRESHOLD`] wrong codes on this account in
+/// the last hour, the token is dropped. The owner alert comes from the failed-login alert that
+/// every wrong code already feeds (`record_auth_fail`).
 pub async fn post_login_mfa(
 	State(app): State<App>,
 	ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -239,10 +242,17 @@ pub async fn post_login_mfa(
 		return Err(Error::Gone);
 	};
 	let (tn_id, id_tag) = (pending.tn_id, pending.id_tag.clone());
+	let lock_key = tn_id.0.to_string();
+	// Reserve a failure slot up front (parallel guesses cannot pass the lock); refunded below
+	if let Err(wait) = totp::MFA_FAILS.hit(&lock_key, totp::MFA_LOCK_THRESHOLD) {
+		warn!(?tn_id, id_tag = %id_tag, "MFA step locked - too many failed codes");
+		return Err(Error::RateLimited { level: "account", retry_after_secs: wait.as_secs() });
+	}
 	// A DB error re-parks the token (using up one attempt) instead of dropping the login
 	let ok = match totp::check_login_code(&app, &pending, &req.code).await {
 		Ok(ok) => ok,
 		Err(e) => {
+			totp::MFA_FAILS.unhit(&lock_key);
 			let _ = store.retry_login(req.mfa_token, pending);
 			return Err(e);
 		}
@@ -256,6 +266,7 @@ pub async fn post_login_mfa(
 		tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 		return Err(if live { Error::PermissionDenied } else { Error::Gone });
 	}
+	totp::MFA_FAILS.unhit(&lock_key);
 	if pending.enroll_secret.is_some() {
 		record_auth(
 			&app,
@@ -357,15 +368,29 @@ pub struct LogoutReq {
 	/// Optional API key to delete on logout (for "stay logged in" cleanup)
 	#[serde(rename = "apiKey")]
 	api_key: Option<String>,
+	/// Sign out everywhere: end every session of the account (see [`cut_sessions`]). Only the
+	/// account itself may ask.
+	#[serde(default)]
+	everywhere: bool,
 }
 
 /// POST /auth/logout - Invalidate current access token
 pub async fn post_logout(
 	State(app): State<App>,
 	ConnectInfo(addr): ConnectInfo<SocketAddr>,
+	IdTag(host_id_tag): IdTag,
 	Auth(auth): Auth,
 	JsonBody(req): JsonBody<LogoutReq>,
 ) -> ClResult<StatusCode> {
+	if req.everywhere {
+		if !cloudillo_core::abac::is_tenant_account(&auth, &host_id_tag) {
+			warn!(subject = %auth.id_tag, "sign out everywhere denied - not the account");
+			return Err(Error::PermissionDenied);
+		}
+		cut_sessions(&app, auth.tn_id).await?;
+		info!("User {} signed out everywhere", auth.id_tag);
+	}
+
 	// Note: Token invalidation could be implemented with a token blacklist table
 	// For now, tokens remain valid until expiration (short-lived access tokens)
 
@@ -406,14 +431,23 @@ pub struct PasswordReq {
 	current_password: String,
 	#[serde(rename = "newPassword")]
 	new_password: String,
+	/// This device holds a remembered-device key: the change deletes it, so mint it a new one
+	/// (`apiKey` in the response). Same rules as `remember` on login.
+	#[serde(default)]
+	remember: Option<bool>,
+	#[serde(rename = "deviceName")]
+	device_name: Option<String>,
 }
 
+/// Changes the password, ends every older session ([`cut_sessions`]) and returns a fresh login
+/// for this device (`token`, plus `apiKey` when `remember`).
 pub async fn post_password(
 	State(app): State<App>,
 	ConnectInfo(addr): ConnectInfo<SocketAddr>,
+	IdTag(host_id_tag): IdTag,
 	Auth(auth): Auth,
 	JsonBody(req): JsonBody<PasswordReq>,
-) -> ClResult<StatusCode> {
+) -> ClResult<(StatusCode, Json<ApiResponse<Login>>)> {
 	// Validate new password strength
 	if req.new_password.trim().is_empty() {
 		return Err(Error::ValidationError("Password cannot be empty or only whitespace".into()));
@@ -432,7 +466,9 @@ pub async fn post_password(
 	let (pw, event) = (&req.current_password, "auth.password.change");
 	verify_own_password(&app, &addr, &auth, pw, event, serde_json::Value::Null).await?;
 
-	// Update to new password
+	// Cut before the change too: a cut that fails must not leave a new password with live
+	// sessions. The cut after closes the window between the two.
+	cut_sessions(&app, auth.tn_id).await?;
 	app.auth_adapter.update_tenant_password(&auth.id_tag, &req.new_password).await?;
 	record_auth(
 		&app,
@@ -446,15 +482,38 @@ pub async fn post_password(
 	.await;
 
 	info!("User {} successfully changed their password", auth.id_tag);
+	cut_sessions(&app, auth.tn_id).await?;
 
-	Ok(StatusCode::NO_CONTENT)
+	// Minted after the cutoff, with `auth_time = now`, so this device stays logged in
+	let login = app
+		.auth_adapter
+		.create_tenant_login(&auth.id_tag, &host_id_tag, Timestamp::now())
+		.await?;
+	let (_status, Json(mut login_data)) = return_login(&app, login).await?;
+	if req.remember == Some(true) {
+		let name = req.device_name.as_deref();
+		login_data.api_key =
+			crate::api_key::mint_remember_key(&app, &addr, auth.tn_id, &auth.id_tag, name).await;
+	}
+	Ok((StatusCode::OK, Json(ApiResponse::new(login_data))))
+}
+
+/// End every owner session that began before now (`sessions_valid_after`, enforced by the
+/// auth middleware), drop pending MFA logins (they would mint a session newer than the cutoff)
+/// and delete the remembered-device keys. User-created API keys survive.
+async fn cut_sessions(app: &App, tn_id: TnId) -> ClResult<()> {
+	app.ext::<totp::MfaStore>()?.drop_tenant(tn_id);
+	app.auth_adapter.set_sessions_valid_after(tn_id, Timestamp::now()).await?;
+	app.auth_adapter.delete_remembered_api_keys(tn_id).await?;
+	Ok(())
 }
 
 /// # POST /api/auth/access-token
 /// Gets an access token. Every credential rides in the JSON body; the body may be omitted
 /// (no `Content-Type`) for the bare session mode. Modes:
 /// 1. `token` (action token to exchange)
-/// 2. `refId` (share link to exchange for a scoped token; consumes a use unless `refresh`)
+/// 2. `refId` (share link to exchange for a scoped token; consumes a use unless `refresh` with a
+///    live Bearer token scoped to the same ref)
 /// 3. `apiKey` (API key to exchange for an access token)
 /// 4. `via` (cross-document link: get token for target file via source file; bearer session)
 /// 5. none of the above (re-mint from the `Authorization` bearer session, optional `scope`)
@@ -468,7 +527,8 @@ pub struct AccessTokenReq {
 	/// API key to exchange for an access token
 	#[serde(rename = "apiKey")]
 	api_key: Option<String>,
-	/// If true with refId, use validate_ref instead of use_ref (for token refresh)
+	/// If true with refId and the request carries a live Bearer token scoped to the same ref,
+	/// re-mint without consuming a use; otherwise this is a normal (counted) redemption
 	refresh: Option<bool>,
 	/// Source file_id for cross-document link access (requires scope param with target file)
 	via: Option<String>,
@@ -1192,8 +1252,10 @@ pub async fn post_access_token(
 		}
 		let response = ApiResponse::new(body);
 		Ok((StatusCode::OK, Json(response)))
-	} else if let Some(ref_id) = query.ref_id {
-		// Exchange share link ref for scoped access token (no auth required)
+	} else if let Some(code) = query.ref_id {
+		// Exchange share link ref for scoped access token (no auth required). The request
+		// carries the link code; refs are stored and scoped by its hash.
+		let ref_id = ref_hash(&code);
 		let is_refresh = query.refresh.unwrap_or(false);
 		debug!("Exchanging share-link ref for scoped access token (refresh={})", is_refresh);
 
@@ -1205,26 +1267,53 @@ pub async fn post_access_token(
 				_ => Error::ValidationError("Invalid share link".into()),
 			}
 		};
-		// Validate, bind to this tenant, and only then consume (initial access decrements the
-		// counter; a refresh does not), so a wrong-host request cannot burn the ref.
-		let (ref_tn_id, _ref_id_tag, ref_data) = app
-			.meta_adapter
-			.validate_ref(&ref_id, &[SHARE_FILE_REF_TYPE])
-			.await
-			.map_err(link_err)?;
-		if ref_tn_id != tn_id {
-			warn!(
-				"Ref tenant mismatch: ref belongs to {:?} but request is for {:?}",
-				ref_tn_id, tn_id
-			);
-			return Err(Error::PermissionDenied);
-		}
-		if !is_refresh {
+		// A refresh is free only for the holder of a live token minted from this same ref (the
+		// middleware has already refused an expired token or a revoked ref). It checks the ref's
+		// tenant, type and expiry but not its count, so a spent single-use link keeps refreshing
+		// while its token lives. Anything else redeems the link and consumes a use.
+		let live_refresh = is_refresh
+			&& maybe_auth.as_ref().is_some_and(|a| {
+				a.tn_id == tn_id
+					&& matches!(
+						a.scope.as_deref().and_then(cloudillo_types::types::delegated_scope),
+						Some(cloudillo_types::types::TokenScope::File { ref_id: Some(ref r), .. })
+							if r.as_str() == &*ref_id
+					)
+			});
+		let ref_data = if live_refresh {
+			let ref_data = app
+				.meta_adapter
+				.get_ref(tn_id, &ref_id)
+				.await?
+				.ok_or_else(|| link_err(Error::NotFound))?;
+			if ref_data.r#type.as_ref() != SHARE_FILE_REF_TYPE {
+				return Err(Error::ValidationError("Invalid share link".into()));
+			}
+			if ref_data.expires_at.is_some_and(|e| e.0 <= Timestamp::now().0) {
+				return Err(Error::RefExpired);
+			}
+			ref_data
+		} else {
+			// Validate, bind to this tenant, and only then consume, so a wrong-host request
+			// cannot burn the ref.
+			let (ref_tn_id, _ref_id_tag, ref_data) = app
+				.meta_adapter
+				.validate_ref(&ref_id, &[SHARE_FILE_REF_TYPE])
+				.await
+				.map_err(link_err)?;
+			if ref_tn_id != tn_id {
+				warn!(
+					"Ref tenant mismatch: ref belongs to {:?} but request is for {:?}",
+					ref_tn_id, tn_id
+				);
+				return Err(Error::PermissionDenied);
+			}
 			app.meta_adapter
 				.use_ref(&ref_id, &[SHARE_FILE_REF_TYPE])
 				.await
 				.map_err(link_err)?;
-		}
+			ref_data
+		};
 
 		// Extract resource_id (file_id) and access_level
 		let file_id = ref_data
@@ -1236,9 +1325,10 @@ pub async fn post_access_token(
 
 		// Scope format: "file:{file_id}:{R|C|W}". `from_perm_char` never returns `None`, so
 		// `to_scope_char`'s `None` arm is unreachable; deny rather than mint an unsupported scope.
-		// The token's own claim adds `:{ref_id}`, so the middleware can refuse it once the ref is
-		// revoked; the client is shown the plain scope. Accepted: the claim is readable by whoever
-		// holds the token (app iframes included), and the holder already knows the link.
+		// The token's own claim adds `:{ref_hash(code)}`, so the middleware can refuse it once the
+		// ref is revoked; the client is shown the plain scope. The claim is readable by whoever
+		// holds the token (app iframes included), so it carries the hash, never the code: the hash
+		// cannot be redeemed as a link.
 		let scope_char = access_level.to_scope_char().ok_or(Error::PermissionDenied)?;
 		let scope = format!("file:{}:{}", file_id, scope_char);
 		let token_scope = format!("{}:{}", scope, ref_id);
@@ -1835,6 +1925,12 @@ pub struct SetPasswordReq {
 	/// TOTP code; required when the account has MFA set up
 	#[serde(default)]
 	code: Option<String>,
+	/// This device holds a remembered-device key; see [`PasswordReq`]. On the MFA step it is
+	/// sent again to `/api/auth/login/mfa`.
+	#[serde(default)]
+	remember: Option<bool>,
+	#[serde(rename = "deviceName")]
+	device_name: Option<String>,
 }
 
 pub async fn post_set_password(
@@ -1852,15 +1948,18 @@ pub async fn post_set_password(
 		return Err(Error::ValidationError("Password must be at least 8 characters".into()));
 	}
 
+	// The request carries the link code; refs are keyed by its hash.
+	let ref_hash = ref_hash(&req.ref_id);
+
 	// Validate the ref non-destructively first so we can refuse to consume
 	// the counter when the IDP-activation gate is still engaged. The user
 	// will retry from the same welcome link after activating their identity.
-	let (tn_id, id_tag, ref_data) = app
+	let (tn_id, id_tag, _) = app
 		.meta_adapter
-		.validate_ref(&req.ref_id, &[WELCOME_REF_TYPE, PASSWORD_REF_TYPE])
+		.validate_ref(&ref_hash, &[WELCOME_REF_TYPE, PASSWORD_REF_TYPE])
 		.await
 		.map_err(|e| {
-			warn!("Failed to validate ref {}: {}", req.ref_id, e);
+			warn!(ref_hash = %ref_log_id(&ref_hash), error = %e, "Failed to validate ref");
 			match e {
 				Error::NotFound => Error::ValidationError("Invalid or expired reference".into()),
 				Error::ValidationError(_) | Error::RefExpired | Error::RefUsed => e,
@@ -1937,26 +2036,27 @@ pub async fn post_set_password(
 		"Setting password via reference"
 	);
 
-	// Consume the ref now that we're committed to the success path — but ONLY
-	// for `password` (reset) refs, which must stay strictly single-use. A
-	// `welcome` ref is deliberately left intact here so the reversible
-	// onboarding wizard can re-enter the flow from the same link (resume on
-	// reopen) and commit only at the end. The welcome ref is consumed later by
-	// the authenticated POST /api/onboarding/complete endpoint. Re-posting here
-	// with a still-valid welcome ref simply re-sets the password (idempotent).
-	if &*ref_data.r#type == PASSWORD_REF_TYPE {
-		app.meta_adapter.use_ref(&req.ref_id, &[PASSWORD_REF_TYPE]).await.map_err(|e| {
-			warn!("Failed to use ref {}: {}", req.ref_id, e);
+	// Consume the ref now that we're committed to the success path. Both types are single-use
+	// here: a reopened `welcome` link gets 410 E-REF-USED from `validate_ref` above, and the shell
+	// sends the user to login (onboarding resumes from `ui.onboarding`). Unlimited (NULL count)
+	// refs stay usable.
+	app.meta_adapter
+		.use_ref(&ref_hash, &[WELCOME_REF_TYPE, PASSWORD_REF_TYPE])
+		.await
+		.map_err(|e| {
+			warn!(ref_hash = %ref_log_id(&ref_hash), error = %e, "Failed to use ref");
 			match e {
 				Error::NotFound => Error::ValidationError("Invalid or expired reference".into()),
 				Error::ValidationError(_) | Error::RefExpired | Error::RefUsed => e,
 				_ => Error::ValidationError("Invalid reference".into()),
 			}
 		})?;
-	}
 
-	// Update the password
+	// Cut on both sides of the change, as in `post_password`
+	cut_sessions(&app, tn_id).await?;
 	app.auth_adapter.update_tenant_password(&id_tag, &req.new_password).await?;
+	// Before the MFA step below too: `post_login_mfa` mints its session with `auth_time = now`
+	cut_sessions(&app, tn_id).await?;
 
 	info!(
 		tn_id = ?tn_id,
@@ -1982,25 +2082,25 @@ pub async fn post_set_password(
 		.await?;
 
 	// Return login info using the existing return_login helper
-	let (_status, Json(login_data)) = return_login(&app, auth).await?;
+	let (_status, Json(mut login_data)) = return_login(&app, auth).await?;
+	// `cut_sessions` above dropped this device's remembered key too: hand it a new one
+	if req.remember == Some(true) {
+		let name = req.device_name.as_deref();
+		login_data.api_key =
+			crate::api_key::mint_remember_key(&app, &addr, tn_id, &id_tag, name).await;
+	}
 	let response = ApiResponse::new(LoginRes::Login(login_data));
 
 	Ok((StatusCode::OK, Json(response)))
 }
 
 /// # POST /api/onboarding/complete
-/// Finish the reversible onboarding wizard.
+/// Finish the onboarding wizard, for the tenant account itself.
 ///
-/// `post_set_password` deliberately leaves the `welcome` ref intact so the user
-/// can re-enter the flow from the welcome link (resume on reopen) until they
-/// commit. This endpoint is the single commit point, for the tenant account itself: it
-/// validates that `refId` is a `welcome` ref belonging to this tenant and then
-/// consumes it, retiring the link. Clearing the `ui.onboarding` gate is done by
-/// the frontend via `settings.update` to avoid a double-clear race.
-///
-/// Idempotent for the client: if the ref is already consumed (e.g. a retried
-/// Finish) the lookup fails and we return success rather than an error, since
-/// "already complete" is the desired end state.
+/// `post_set_password` already consumed the `welcome` ref, so this endpoint consumes nothing: it
+/// checks that `refId` is a welcome ref of this tenant (403 otherwise) and returns 204, also on a
+/// retried Finish. Clearing the `ui.onboarding` gate is done by the frontend via
+/// `settings.update` to avoid a double-clear race.
 #[derive(Deserialize)]
 pub struct CompleteOnboardingReq {
 	#[serde(rename = "refId")]
@@ -2018,33 +2118,27 @@ pub async fn post_complete_onboarding(
 		warn!(caller = %auth.id_tag, "complete-onboarding: not the account itself");
 		return Err(Error::PermissionDenied);
 	}
-	// Validate the ref is a welcome ref and belongs to the caller. We validate
-	// first (non-destructive) so an unrelated/already-consumed ref can't be
-	// used to tamper, and so we can treat "already gone" as success below.
-	match app.meta_adapter.validate_ref(&req.ref_id, &[WELCOME_REF_TYPE]).await {
-		Ok((tn_id, _id_tag, _ref_data)) => {
-			if tn_id != auth.tn_id {
-				warn!(
-					caller = %auth.id_tag,
-					"complete-onboarding: welcome ref belongs to a different tenant"
-				);
-				return Err(Error::PermissionDenied);
-			}
-			// Consume the welcome ref, retiring the onboarding link.
-			if let Err(e) = app.meta_adapter.use_ref(&req.ref_id, &[WELCOME_REF_TYPE]).await {
-				warn!(id_tag = %auth.id_tag, "complete-onboarding: failed to consume welcome ref: {}", e);
-			} else {
-				info!(id_tag = %auth.id_tag, "Onboarding completed");
-			}
+	// Tenant-scoped lookup, so a used ref still proves ownership and a foreign one is not found.
+	// `refId` is the link code from the welcome URL; refs are keyed by its hash.
+	let ref_hash = ref_hash(&req.ref_id);
+	match app.meta_adapter.get_ref(auth.tn_id, &ref_hash).await? {
+		Some(r) if &*r.r#type == WELCOME_REF_TYPE => {
+			info!(id_tag = %auth.id_tag, "Onboarding completed");
 		}
-		Err(Error::NotFound | Error::ValidationError(_) | Error::RefExpired | Error::RefUsed) => {
-			// Ref already consumed/expired — onboarding is effectively complete.
-			info!(
-				id_tag = %auth.id_tag,
-				"complete-onboarding: welcome ref already retired; treating as complete"
-			);
+		_ => {
+			warn!(caller = %auth.id_tag, "complete-onboarding: not a welcome ref of this tenant");
+			return Err(Error::PermissionDenied);
 		}
-		Err(e) => return Err(e),
+	}
+
+	// Close the onboarding passkey exemption (`webauthn::in_onboarding`): drop every welcome ref.
+	// A retried Finish then finds no ref and gets 403; the shell only logs that.
+	let opts = meta_adapter::ListRefsOptions {
+		typ: Some(WELCOME_REF_TYPE.to_string()),
+		..Default::default()
+	};
+	for r in app.meta_adapter.list_refs(auth.tn_id, &opts).await? {
+		app.meta_adapter.delete_ref(auth.tn_id, &r.ref_id).await?;
 	}
 
 	Ok(StatusCode::NO_CONTENT)
@@ -2062,6 +2156,17 @@ pub struct ForgotPasswordReq {
 pub struct ForgotPasswordRes {
 	message: String,
 }
+
+/// Password-reset requests, sliding hour, keyed `"<tn_id>:<ip>"`.
+static RESET_HOURLY: std::sync::LazyLock<cloudillo_core::alert::WindowCounter> =
+	std::sync::LazyLock::new(|| {
+		cloudillo_core::alert::WindowCounter::new(std::time::Duration::from_hours(1))
+	});
+/// Password-reset requests, sliding day, keyed `"<tn_id>:<ip>"` and `"<tn_id>"`.
+static RESET_DAILY: std::sync::LazyLock<cloudillo_core::alert::WindowCounter> =
+	std::sync::LazyLock::new(|| {
+		cloudillo_core::alert::WindowCounter::new(std::time::Duration::from_hours(24))
+	});
 
 pub async fn post_forgot_password(
 	State(app): State<App>,
@@ -2116,32 +2221,20 @@ pub async fn post_forgot_password(
 	let tn_id = tenant.tn_id;
 	let id_tag = tenant.id_tag.to_string();
 
-	// Rate limiting: check recent password reset refs for this tenant
-	// Allow max 3 per hour, 5 per day
-	let opts = ListRefsOptions {
-		typ: Some(PASSWORD_REF_TYPE.to_string()),
-		filter: Some("all".to_string()),
-		resource_id: None,
-		..Default::default() // unbounded: the rate limit counts every recent ref
-	};
-	let recent_refs = app.meta_adapter.list_refs(tn_id, &opts).await.unwrap_or_default();
+	// Quota, in memory (lost on restart): per (tenant, client IP) 3/hour and 5/day, per
+	// tenant 20/day, so one outsider cannot use up the owner's quota.
+	let ip_key = format!("{}:{}", tn_id.0, addr.ip());
+	let tn_key = tn_id.0.to_string();
+	// A refused request may leave an earlier quota's hit counted: fine for an abuse quota.
+	if RESET_HOURLY.hit(&ip_key, 3).is_err()
+		|| RESET_DAILY.hit(&ip_key, 5).is_err()
+		|| RESET_DAILY.hit(&tn_key, 20).is_err()
+	{
+		info!(tn_id = ?tn_id, id_tag = %id_tag, ip = %addr.ip(), "Password reset rate limited");
+		return Ok((StatusCode::OK, Json(success_response())));
+	}
 
 	let now = Timestamp::now().0;
-	let one_hour_ago = now - 3600;
-	let one_day_ago = now - 86400;
-
-	let hourly_count = recent_refs.iter().filter(|r| r.created_at.0 > one_hour_ago).count();
-	let daily_count = recent_refs.iter().filter(|r| r.created_at.0 > one_day_ago).count();
-
-	if hourly_count >= 3 {
-		info!(tn_id = ?tn_id, id_tag = %id_tag, "Password reset rate limited (hourly)");
-		return Ok((StatusCode::OK, Json(success_response())));
-	}
-
-	if daily_count >= 5 {
-		info!(tn_id = ?tn_id, id_tag = %id_tag, "Password reset rate limited (daily)");
-		return Ok((StatusCode::OK, Json(success_response())));
-	}
 
 	// Get tenant meta data for the name
 	let user_name = app
@@ -2172,6 +2265,21 @@ pub async fn post_forgot_password(
 			return Ok((StatusCode::OK, Json(success_response())));
 		}
 	};
+
+	// A new code replaces the previous one only when the same IP asked for both: refs store
+	// no IP, and invalidating unconditionally would let an outsider kill the owner's link.
+	// The swap stores the hash, the refs key, so the code never sits in memory.
+	let new_ref_hash = ref_hash(&ref_id);
+	if let Some(prev) = cloudillo_core::alert::swap_last_reset(tn_id, addr.ip(), &new_ref_hash)
+		&& let Err(e) = app.meta_adapter.delete_ref(tn_id, &prev).await
+	{
+		warn!(
+			tn_id = ?tn_id,
+			ref_hash = %ref_log_id(&prev),
+			error = ?e,
+			"Failed to invalidate previous password reset ref"
+		);
+	}
 
 	// Get tenant's preferred language
 	let lang = get_tenant_lang(&app.settings, tn_id).await;
@@ -2205,7 +2313,7 @@ pub async fn post_forgot_password(
 		info!(
 			tn_id = ?tn_id,
 			id_tag = %id_tag,
-			ref_id = %ref_id,
+			ref_hash = %ref_log_id(&new_ref_hash),
 			"Password reset email scheduled"
 		);
 	}

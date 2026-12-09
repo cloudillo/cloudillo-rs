@@ -11,6 +11,8 @@
 //! as a `409`, not an opaque `500`.
 #![allow(clippy::panic, clippy::expect_used, clippy::unwrap_used)]
 
+mod common;
+
 use std::sync::Arc;
 
 use cloudillo_meta_adapter_sqlite::MetaAdapterSqlite;
@@ -24,9 +26,7 @@ use tempfile::TempDir;
 
 async fn create_test_adapter(dir: &TempDir) -> MetaAdapterSqlite {
 	let worker_pool = Arc::new(WorkerPool::new(1, 1, 1));
-	MetaAdapterSqlite::new(worker_pool, dir.path())
-		.await
-		.expect("Failed to create adapter")
+	common::new_adapter(worker_pool, dir.path()).await
 }
 
 /// A raw connection to the same `meta.db`, so a test can put the database into a

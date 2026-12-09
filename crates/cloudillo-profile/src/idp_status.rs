@@ -310,6 +310,8 @@ pub async fn get_ref_idp_status(
 	IdTag(host_id_tag): IdTag,
 	Path(ref_id): Path<String>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<MeIdpStatusResponse>>)> {
+	// The path carries the link code; refs are keyed by its hash.
+	let ref_id = cloudillo_types::hasher::ref_hash(&ref_id);
 	let (tn_id, id_tag, _ref_data) =
 		app.meta_adapter.validate_ref(&ref_id, &["welcome", "password"]).await.map_err(
 			|e| match e {
@@ -352,6 +354,8 @@ pub async fn post_ref_resend_activation(
 	// also be trusted to trigger an activation resend, and conversely a
 	// holder of a `password` ref hitting the resend endpoint via the welcome
 	// page UI should not get a confusing 400.
+	// The path carries the link code; refs are keyed by its hash.
+	let ref_id = cloudillo_types::hasher::ref_hash(&ref_id);
 	let (tn_id, id_tag, _ref_data) =
 		app.meta_adapter.validate_ref(&ref_id, &["welcome", "password"]).await.map_err(
 			|e| match e {

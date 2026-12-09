@@ -13,8 +13,10 @@ use axum::{
 	middleware::Next,
 };
 use cloudillo_types::auth_adapter::AuthCtx;
-use cloudillo_types::types::{ScopeSet, TokenScope, delegated_scope, scope_for_log};
+use cloudillo_types::types::{AccessLevel, ScopeSet, TokenScope, delegated_scope, scope_for_log};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Tenant API key prefix (validated by auth adapter)
 const TENANT_API_KEY_PREFIX: &str = "cl_";
@@ -245,7 +247,10 @@ async fn authenticate(
 		if let Some(token) = auth_header.strip_prefix("Bearer ") {
 			token.trim().to_string()
 		} else {
-			warn!("Authorization header present but doesn't start with 'Bearer ': {}", auth_header);
+			warn!(
+				header_len = auth_header.len(),
+				"Authorization header present but doesn't start with 'Bearer '"
+			);
 			return Err(Error::PermissionDenied);
 		}
 	} else {
@@ -333,6 +338,7 @@ async fn authenticate(
 		}
 	};
 	share_link_live(&state, &claims).await?;
+	session_live(&state, &claims, &id_tag.0).await?;
 
 	// Enforce scope restrictions centrally and fail-closed: a scope string the
 	// matcher doesn't recognise grants nothing anywhere (see `crate::scope`).
@@ -434,15 +440,23 @@ pub async fn require_auth_public_data(
 	authenticate(state, req, next, ScopeGate::Skip).await
 }
 
-/// A share-link token (a `file:` scope carrying its ref id) lives only as long as its ref: gone,
-/// expired, or downgraded below the token's level is `Unauthorized`.
+/// The `(file_id, ref_id, access)` of a share-link token: a `file:` scope carrying a ref id.
+fn share_link_scope(auth: &AuthCtx) -> Option<(String, String, AccessLevel)> {
+	match auth.scope.as_deref().and_then(delegated_scope)? {
+		TokenScope::File { file_id, ref_id: Some(ref_id), access } => {
+			Some((file_id, ref_id, access))
+		}
+		_ => None,
+	}
+}
+
+/// A share-link token (a `file:` scope carrying its ref id, `ref_hash(code)`, never the code)
+/// lives only as long as its ref: gone, expired, or downgraded below the token's level is
+/// `Unauthorized`. The scope's hash is the refs key, so it goes to `get_ref` unchanged.
 // One PK lookup per link request; LRU by ref_id invalidated on ref PATCH/DELETE if it shows
 // in profiles.
 async fn share_link_live(app: &App, auth: &AuthCtx) -> ClResult<()> {
-	use cloudillo_types::types::AccessLevel;
-	let Some(TokenScope::File { file_id, ref_id: Some(ref_id), access }) =
-		auth.scope.as_deref().and_then(delegated_scope)
-	else {
+	let Some((file_id, ref_id, access)) = share_link_scope(auth) else {
 		return Ok(());
 	};
 	let now = Timestamp::now();
@@ -458,6 +472,85 @@ async fn share_link_live(app: &App, auth: &AuthCtx) -> ClResult<()> {
 			"Share-link token refused: its ref is gone, expired or downgraded"
 		);
 		Err(Error::Unauthorized)
+	}
+}
+
+/// A token naming the tenant itself — an owner session, or a scoped token minted from one
+/// (iframe/app `file:` tokens copy the session's `auth_time`) — that began before the tenant's
+/// `sessions_valid_after` (set by password change/reset and "sign out everywhere") is
+/// `Unauthorized`. Strict, in whole seconds: a token minted in the cutoff's second survives.
+/// Share links (bound to their ref by [`share_link_live`]), federated visitors and API keys
+/// (`auth_time` = now) are never cut.
+async fn session_live(app: &App, auth: &AuthCtx, tenant: &str) -> ClResult<()> {
+	if auth.id_tag.as_ref() != tenant || share_link_scope(auth).is_some() {
+		return Ok(());
+	}
+	let Some(cutoff) = app.auth_adapter.get_sessions_valid_after(auth.tn_id).await? else {
+		return Ok(());
+	};
+	if auth.auth_time.unwrap_or(Timestamp(0)).0 < cutoff.0 {
+		warn!(tn_id = %auth.tn_id.0, "Session refused: it began before sessions_valid_after");
+		return Err(Error::Unauthorized);
+	}
+	Ok(())
+}
+
+/// The connect-time token checks ([`share_link_live`], [`session_live`]) again, for the
+/// periodic re-check of an open CRDT/RTDB socket. `Unauthorized` means close 4401.
+pub async fn ws_auth_live(app: &App, auth: &AuthCtx, tenant: &str) -> ClResult<()> {
+	share_link_live(app, auth).await?;
+	session_live(app, auth, tenant).await
+}
+
+/// How often an open CRDT/RTDB socket re-runs its access decision ([`WsLiveness::lost`]).
+const WS_RECHECK: Duration = Duration::from_mins(1);
+
+/// An open socket's current access level, or the close `(code, reason)` it must end with.
+pub type WsRecheck = Arc<
+	dyn Fn() -> futures::future::BoxFuture<'static, Result<AccessLevel, (u16, &'static str)>>
+		+ Send
+		+ Sync,
+>;
+
+/// What an open CRDT/RTDB socket must keep proving after connect: its token has not expired,
+/// and every [`WS_RECHECK`] the connect-time access decision (re-run by `recheck`) still holds.
+pub struct WsLiveness {
+	/// The level granted at connect; a lower re-checked level is a downgrade.
+	pub level: AccessLevel,
+	/// The token's `exp`; `None` (guests, API keys) arms no timer.
+	pub exp: Option<Timestamp>,
+	pub recheck: WsRecheck,
+}
+
+impl WsLiveness {
+	/// Resolves with the close `(code, reason)` once the socket must end: 4401 at `exp` or on a
+	/// downgrade (the client renews and reconnects at its new level), else the recheck's own
+	/// code (4403/4404 terminal, 4500 retried). Never resolves while the socket stays valid.
+	pub async fn lost(&self) -> (u16, &'static str) {
+		let expiry = async {
+			match self.exp {
+				Some(exp) => {
+					let secs = u64::try_from(exp.0.saturating_sub(Timestamp::now().0)).unwrap_or(0);
+					tokio::time::sleep(Duration::from_secs(secs)).await;
+				}
+				None => std::future::pending::<()>().await,
+			}
+		};
+		tokio::pin!(expiry);
+		let mut tick = tokio::time::interval(WS_RECHECK);
+		tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+		// The first tick is immediate, and connect has only just checked.
+		tick.tick().await;
+		loop {
+			tokio::select! {
+				() = &mut expiry => return (4401, "Token expired"),
+				_ = tick.tick() => match (self.recheck)().await {
+					Ok(level) if level >= self.level => {}
+					Ok(_) => return (4401, "Access downgraded"),
+					Err(close) => return close,
+				},
+			}
+		}
 	}
 }
 
@@ -571,6 +664,7 @@ pub async fn optional_auth(
 				match claims_result {
 					Ok(Ok(claims)) => {
 						share_link_live(&state, &claims).await?;
+						session_live(&state, &claims, &id_tag.0).await?;
 						// Same fail-closed decision as `require_auth`, but a denial
 						// here degrades to unauthenticated rather than 403.
 						let allowed = crate::scope::scope_permits(

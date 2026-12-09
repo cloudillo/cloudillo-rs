@@ -149,10 +149,13 @@ pub async fn verify_register_data(
 				Err(e) => return Err(e),
 			}
 
-			// Check if app_domain certificate already exists
-			if let Some(_app_domain) = app_domain {
-				// Note: This would need a method to check cert by domain in auth adapter
-				// For now, we'll skip this check
+			// An app domain already serving another tenant's certificate is taken
+			if let Some(app_domain) = app_domain {
+				match app.auth_adapter.read_cert_by_domain(app_domain).await {
+					Ok(_) => response.app_domain_error = "used".to_string(),
+					Err(Error::NotFound) => {}
+					Err(e) => return Err(e),
+				}
 			}
 
 			// DNS speaks A-labels; the id_tag we hold is the canonical U-label.
@@ -300,7 +303,9 @@ pub async fn post_verify_profile(
 			Error::ValidationError("Token required for unauthenticated requests".into())
 		})?;
 		// Validate the ref without consuming it
-		app.meta_adapter.validate_ref(token, &[REGISTER_REF_TYPE]).await?;
+		app.meta_adapter
+			.validate_ref(&cloudillo_types::hasher::ref_hash(token), &[REGISTER_REF_TYPE])
+			.await?;
 	}
 
 	// Get identity providers list (use TnId(1) for base tenant settings)
@@ -379,7 +384,7 @@ pub(crate) async fn send_welcome_email(
 		.as_ref()
 		.ok_or_else(|| Error::ConfigError("BASE_ID_TAG not configured".into()))?;
 
-	let (_ref_id, welcome_link) = cloudillo_ref::service::create_ref_internal(
+	let (_code, welcome_link) = cloudillo_ref::service::create_ref_internal(
 		app,
 		params.tn_id,
 		cloudillo_ref::service::CreateRefInternalParams {
@@ -593,11 +598,7 @@ async fn handle_idp_registration(
 		return Err(Error::ValidationError(idp_reg_result.message));
 	}
 
-	info!(
-		id_tag = %id_tag_lower,
-		activation_ref = ?idp_reg_result.activation_ref,
-		"IDP registration successful, creating local tenant"
-	);
+	info!(id_tag = %id_tag_lower, "IDP registration successful, creating local tenant");
 
 	// IMPORTANT: Create tenant first to get the tn_id, then create the welcome ref
 	// We need to do this in two steps because create_ref_internal needs the tn_id
@@ -979,11 +980,13 @@ pub async fn post_register(
 	if req.id_tag.is_empty() || req.token.is_empty() || req.email.is_empty() {
 		return Err(Error::ValidationError("id_tag, token, and email are required".into()));
 	}
-
-	// Validate the registration token (ref) and capture the ref owner (the
-	// inviter) plus its params (the operator's auto-connect/auto-join intent).
-	let (inviter_tn_id, inviter_id_tag, ref_data) =
-		app.meta_adapter.validate_ref(&req.token, &[REGISTER_REF_TYPE]).await?;
+	// Shape check only (one '@', non-empty local part, dotted domain, no whitespace).
+	if req.email.matches('@').count() != 1
+		|| req.email.chars().any(char::is_whitespace)
+		|| cloudillo_types::utils::mask_email(&req.email).is_none()
+	{
+		return Err(Error::ValidationError("invalid email address".into()));
+	}
 
 	// The canonical (UTS #46 U-label) form every other boundary stores and compares —
 	// not a naive lowercase, or an IDN identity could never be registered. This is also
@@ -991,6 +994,14 @@ pub async fn post_register(
 	let id_tag_lower = cloudillo_types::validation::canonicalize_id_tag(&req.id_tag)
 		.map_err(|_| Error::ValidationError(format!("invalid id_tag: {}", req.id_tag)))?
 		.into_owned();
+
+	// Consume the registration token (ref) up front (one code, at most one tenant) and
+	// capture the ref owner (the inviter) plus its params (the operator's auto-connect/auto-join
+	// intent). Every failure below re-credits it (`release_ref` in the `Err` arm). `token` is the
+	// link code; refs are keyed by its hash.
+	let token_hash = cloudillo_types::hasher::ref_hash(&req.token);
+	let (inviter_tn_id, inviter_id_tag, ref_data) =
+		app.meta_adapter.use_ref(&token_hash, &[REGISTER_REF_TYPE]).await?;
 	let app_domain = req.app_domain.map(|d| d.to_lowercase());
 
 	// Get identity providers list (use TnId(1) as default for global settings)
@@ -1026,18 +1037,11 @@ pub async fn post_register(
 		.await
 	};
 
-	// If registration succeeded, consume the token, then wire up invitation
-	// effects off the request path.
+	// On success wire up invitation effects off the request path; on any failure give the token
+	// back, even after this request created the tenant: the retry resumes the half-built tenant
+	// (`create_complete_tenant`). Accepted: a retry with another id tag gets a second tenant.
 	match result {
 		Ok(new_tn_id) => {
-			if let Err(e) = app.meta_adapter.use_ref(&req.token, &[REGISTER_REF_TYPE]).await {
-				warn!(
-					error = %e,
-					"Failed to consume registration token after successful registration"
-				);
-				// Continue anyway - registration already succeeded
-			}
-
 			// Apply invitation effects (CONN/INVTs + follow seeds) in the
 			// background so they don't block the registration response. The
 			// welcome email is delayed by `welcome_delay_seconds`, which gives
@@ -1066,7 +1070,16 @@ pub async fn post_register(
 				Json(ApiResponse::new(RegisterResponse { id_tag: id_tag_lower })),
 			))
 		}
-		Err(e) => Err(e),
+		Err(e) => {
+			if let Err(re) = app.meta_adapter.release_ref(&token_hash).await {
+				warn!(
+					ref_hash = %cloudillo_types::hasher::ref_log_id(&token_hash),
+					error = %re,
+					"Failed to re-credit registration token"
+				);
+			}
+			Err(e)
+		}
 	}
 }
 

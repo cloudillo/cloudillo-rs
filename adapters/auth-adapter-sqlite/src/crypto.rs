@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const TOKEN_EXPIRE: u64 = 8; /* hours */
-const BCRYPT_COST: u32 = 10;
+const BCRYPT_COST: u32 = 12;
 
 use p384::SecretKey;
 use p384::elliptic_curve::Generate;
@@ -45,6 +45,13 @@ pub async fn check_password(
 	worker
 		.try_run_immed(move || check_password_sync(&password, &password_hash))
 		.await
+}
+
+/// A verified password hash stored at a lower bcrypt cost than [`BCRYPT_COST`] (or unparsable).
+pub fn password_needs_rehash(password_hash: &str) -> bool {
+	!password_hash
+		.parse::<bcrypt::HashParts>()
+		.is_ok_and(|p| p.get_cost() >= BCRYPT_COST)
 }
 
 fn generate_access_token_sync(
@@ -163,18 +170,26 @@ pub fn generate_api_key() -> (String, String) {
 	(full_key, key_prefix)
 }
 
-/// Hash an API key for storage (using bcrypt like passwords)
-pub async fn hash_api_key(worker: &worker::WorkerPool, key: &str) -> ClResult<Box<str>> {
-	generate_password_hash(worker, key).await
+/// Hash an API key for storage: SHA-256, hex. The key is 256 random bits, so no slow hash or salt.
+pub fn hash_api_key(key: &str) -> Box<str> {
+	use sha2::{Digest, Sha256};
+	use std::fmt::Write;
+
+	Sha256::digest(key.as_bytes())
+		.iter()
+		.fold(String::with_capacity(64), |mut s, b| {
+			let _ = write!(s, "{b:02x}");
+			s
+		})
+		.into()
 }
 
-/// Verify an API key against its hash
-pub async fn verify_api_key(
-	worker: &worker::WorkerPool,
-	key: &str,
-	key_hash: Box<str>,
-) -> ClResult<()> {
-	check_password(worker, key, key_hash).await
+/// Verify an API key against its stored hash in constant time. A legacy bcrypt hash (`$2…`)
+/// never matches: such keys are invalid and must be re-created.
+pub fn verify_api_key(key: &str, key_hash: &str) -> bool {
+	let a = hash_api_key(key);
+	let (a, b) = (a.as_bytes(), key_hash.as_bytes());
+	a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn generate_action_token_sync(action_data: &ActionToken, private_key: &str) -> ClResult<Box<str>> {

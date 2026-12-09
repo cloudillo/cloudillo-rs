@@ -54,9 +54,32 @@ pub fn hash(prefix: &str, data: &[u8]) -> Box<str> {
 	hash_v1(prefix, data)
 }
 
-/// Stable, non-invertible stand-in for a share-link `ref_id` shown to someone who may not use it.
+/// Stable stand-in for a share-link's stored [`ref_hash`] shown to someone who may not use it: a
+/// hash of that hash, not reversible to it. For API responses only; logs use [`ref_log_id`], so
+/// one ref has one log form.
 pub fn ref_surrogate(ref_id: &str) -> Box<str> {
 	hash("r", ref_id.as_bytes())
+}
+
+/// Stored form of a ref code: lowercase hex SHA-256. `refs.ref_id` and the `subject_id` of `'L'`
+/// share entries hold this, never the code itself. Persisted as a key (meta DB migration v72),
+/// so the format must never change.
+pub fn ref_hash(code: &str) -> Box<str> {
+	use std::fmt::Write;
+
+	Sha256::digest(code.as_bytes())
+		.iter()
+		.fold(String::with_capacity(64), |mut s, b| {
+			let _ = write!(s, "{b:02x}");
+			s
+		})
+		.into()
+}
+
+/// Log form of a ref: the first 8 chars of the stored `ref_hash`. 32 bits of the key is enough
+/// to tell refs apart in logs and cannot be redeemed.
+pub fn ref_log_id(ref_id: &str) -> &str {
+	ref_id.get(..8).unwrap_or(ref_id)
 }
 
 /// Splits a content id `{letters}{digits}~{hash}` (e.g. `b1~abc`) into `(prefix, version, hash)`.
@@ -88,6 +111,14 @@ mod tests {
 		for bad in ["b~abc", "1~abc", "b1~", "b1abc", "b1x~abc", "", "~"] {
 			assert_eq!(parse_content_id(bad), None, "{bad}");
 		}
+	}
+
+	#[test]
+	fn ref_hash_is_sha256_hex() {
+		assert_eq!(
+			&*ref_hash("abc"),
+			"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+		);
 	}
 }
 

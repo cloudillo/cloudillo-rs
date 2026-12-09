@@ -70,6 +70,13 @@ pub struct RateLimitConfig {
 	pub search: EndpointCategoryConfig,
 	/// WebSocket endpoints
 	pub websocket: EndpointCategoryConfig,
+	/// Per-IP ceiling for authenticated traffic: bounds made-up-identity floods and enforces
+	/// bans; sized for several heavy users behind one NAT
+	pub authed: EndpointCategoryConfig,
+	/// Per authenticated identity (`id_tag`), over every route behind `require_auth`.
+	/// Anonymous credentials (share links) fall back to the per-IP `general` bucket;
+	/// authenticated requests are also checked against `authed` per IP.
+	pub identity: RateLimitTierConfig,
 	/// Maximum number of IPs to track (memory limit)
 	pub max_tracked_ips: usize,
 	/// How long to retain entries after last access
@@ -143,6 +150,18 @@ impl Default for RateLimitConfig {
 				ipv6_subnet: RateLimitTierConfig::new(100, 200, 1000, 500),
 				ipv6_provider: RateLimitTierConfig::new(100, 200, 1000, 500),
 			},
+			authed: EndpointCategoryConfig {
+				name: "authed",
+				// 3x the `identity` long-term rate: about three busy users per address.
+				ipv4_individual: RateLimitTierConfig::new(600, 1000, 60_000, 6_000),
+				ipv4_network: RateLimitTierConfig::new(1500, 2500, 200_000, 20_000),
+				ipv6_subnet: RateLimitTierConfig::new(600, 1000, 60_000, 6_000),
+				ipv6_provider: RateLimitTierConfig::new(1500, 2500, 200_000, 20_000),
+			},
+			// Identity: one bucket per person across all their devices and tabs, so the
+			// short-term tier matches `general` and the long-term one is 4x its per-IP
+			// value (≈5.5 req/s sustained) to cover a busy multi-app session.
+			identity: RateLimitTierConfig::new(300, 500, 20_000, 2_000),
 			max_tracked_ips: 100_000,
 			entry_ttl: Duration::from_hours(1),
 		}

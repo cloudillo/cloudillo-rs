@@ -63,6 +63,7 @@ use cloudillo_types::{
 		UpsertProfileFields, UpsertResult, UpsertSite,
 	},
 	prelude::*,
+	secret_box::SecretBox,
 	snapshot::SnapshotPart,
 	worker::WorkerPool,
 };
@@ -75,10 +76,16 @@ pub struct MetaAdapterSqlite {
 	dbr: SqlitePool,
 	#[allow(dead_code)]
 	worker: Arc<WorkerPool>,
+	/// Seals `refs.sealed_code` (disabled box: plaintext, `ALLOW_PLAINTEXT_SECRETS=1` only)
+	secret_box: Arc<SecretBox>,
 }
 
 impl MetaAdapterSqlite {
-	pub async fn new(worker: Arc<WorkerPool>, path: impl AsRef<Path>) -> ClResult<Self> {
+	pub async fn new(
+		worker: Arc<WorkerPool>,
+		path: impl AsRef<Path>,
+		secret_box: Arc<SecretBox>,
+	) -> ClResult<Self> {
 		let db_path = path.as_ref().join("meta.db");
 		fs::create_dir_all(&path)
 			.await
@@ -107,6 +114,8 @@ impl MetaAdapterSqlite {
 			.await
 			.inspect_err(|err| println!("DbError: {:#?}", err))
 			.or(Err(Error::DbError))?;
+		// Before any read: an enabled box refuses to decrypt a still-plaintext code
+		reference::seal_codes(&db, &secret_box).await?;
 
 		// Debug PRAGMA compiler_options
 		let res = sqlx::query("PRAGMA compile_options")
@@ -125,7 +134,7 @@ impl MetaAdapterSqlite {
 		println!("MAX_ATTACHED: {:?}", max_attached);
 		//println!("PRAGMA compile_options: {:#?}", res.iter().map(|row| row.get::<&str, _>(0)).filter(|s| s.starts_with("MAX_ATTACHED=")).collect::<Vec<_>>());
 
-		Ok(Self { db, dbr, worker })
+		Ok(Self { db, dbr, worker, secret_box })
 	}
 }
 
@@ -832,20 +841,20 @@ impl MetaAdapter for MetaAdapterSqlite {
 	//********************************
 
 	async fn list_refs(&self, tn_id: TnId, opts: &ListRefsOptions) -> ClResult<Vec<RefData>> {
-		reference::list(&self.dbr, tn_id, opts).await
+		reference::list(&self.dbr, &self.secret_box, tn_id, opts).await
 	}
 
 	async fn get_ref(&self, tn_id: TnId, ref_id: &str) -> ClResult<Option<RefData>> {
-		reference::get(&self.dbr, tn_id, ref_id).await
+		reference::get(&self.dbr, &self.secret_box, tn_id, ref_id).await
 	}
 
 	async fn create_ref(
 		&self,
 		tn_id: TnId,
-		ref_id: &str,
+		code: &str,
 		opts: &CreateRefOptions,
 	) -> ClResult<RefData> {
-		reference::create(&self.db, tn_id, ref_id, opts).await
+		reference::create(&self.db, &self.secret_box, tn_id, code, opts).await
 	}
 
 	async fn delete_ref(&self, tn_id: TnId, ref_id: &str) -> ClResult<()> {
@@ -858,7 +867,7 @@ impl MetaAdapter for MetaAdapterSqlite {
 		ref_id: &str,
 		opts: &UpdateRefOptions,
 	) -> ClResult<RefData> {
-		reference::update(&self.db, tn_id, ref_id, opts).await
+		reference::update(&self.db, &self.secret_box, tn_id, ref_id, opts).await
 	}
 
 	async fn use_ref(
@@ -866,7 +875,11 @@ impl MetaAdapter for MetaAdapterSqlite {
 		ref_id: &str,
 		expected_types: &[&str],
 	) -> ClResult<(TnId, Box<str>, RefData)> {
-		reference::use_ref(&self.db, ref_id, expected_types).await
+		reference::use_ref(&self.db, &self.secret_box, ref_id, expected_types).await
+	}
+
+	async fn release_ref(&self, ref_id: &str) -> ClResult<()> {
+		reference::release_ref(&self.db, ref_id).await
 	}
 
 	async fn validate_ref(
@@ -874,7 +887,7 @@ impl MetaAdapter for MetaAdapterSqlite {
 		ref_id: &str,
 		expected_types: &[&str],
 	) -> ClResult<(TnId, Box<str>, RefData)> {
-		reference::validate_ref(&self.dbr, ref_id, expected_types).await
+		reference::validate_ref(&self.dbr, &self.secret_box, ref_id, expected_types).await
 	}
 
 	// Tag Management

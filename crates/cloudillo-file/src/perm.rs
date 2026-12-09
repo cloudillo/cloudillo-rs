@@ -86,19 +86,7 @@ async fn check_file_permission(
 
 	// Create auth context or guest context if not authenticated
 	let authenticated = maybe_auth_ctx.is_some();
-	let auth_ctx = maybe_auth_ctx.unwrap_or_else(|| {
-		// For unauthenticated requests, create a guest context
-		AuthCtx {
-			tn_id,
-			id_tag: "guest".into(),
-			roles: vec![].into(),
-			scope: None,
-			anonymous: true,
-			hat: None,
-			exp: None,
-			auth_time: None,
-		}
-	});
+	let auth_ctx = maybe_auth_ctx.unwrap_or_else(|| AuthCtx::guest(tn_id));
 
 	// `?action=<id>`: the syncing audience names the action that attaches the file.
 	let via_action = req.uri().query().and_then(|q| {

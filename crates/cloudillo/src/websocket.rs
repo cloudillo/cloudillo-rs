@@ -16,7 +16,7 @@ use axum::{
 	response::Response,
 };
 use cloudillo_types::extract::Query;
-use futures::{SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use tokio::sync::broadcast::error::RecvError;
@@ -27,6 +27,7 @@ use cloudillo_core::OptionalAuth;
 use cloudillo_core::audit;
 use cloudillo_core::extract::IdTag;
 use cloudillo_core::file_access::{self, FileAccessError};
+use cloudillo_core::middleware::{WsLiveness, WsRecheck, ws_auth_live};
 use cloudillo_core::ws_bus::{self, BusMessage};
 use cloudillo_types::auth_adapter::{AuditCategory, AuditEvent, AuthCtx};
 use cloudillo_types::meta_adapter::{CreateFile, FileStatus};
@@ -89,7 +90,7 @@ fn limit_ws(ws: WebSocketUpgrade) -> WebSocketUpgrade {
 }
 
 /// Query parameters for WebSocket file access endpoints
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AccessQuery {
 	/// Requested access mode: "read", "comment" or "write"
@@ -139,29 +140,9 @@ async fn close_with_error(mut socket: WebSocket, code: u16, reason: &'static str
 	let _ = socket.close().await;
 }
 
-/// Create WebSocket close response for file access errors
-fn ws_close_for_error(ws: WebSocketUpgrade, error: &FileAccessError) -> Response {
-	match error {
-		FileAccessError::NotFound => {
-			ws.on_upgrade(|socket| close_with_error(socket, 4404, "File not found"))
-		}
-		FileAccessError::AccessDenied => {
-			ws.on_upgrade(|socket| close_with_error(socket, 4403, "Access denied"))
-		}
-		FileAccessError::InternalError(_) => {
-			ws.on_upgrade(|socket| close_with_error(socket, 4500, "Internal error"))
-		}
-	}
-}
-
 /// Create WebSocket close response for unauthenticated requests
 fn ws_close_unauthenticated(ws: WebSocketUpgrade) -> Response {
 	ws.on_upgrade(|socket| close_with_error(socket, 4401, "Unauthorized - authentication required"))
-}
-
-/// Create WebSocket close response for insufficient write permission
-fn ws_close_write_denied(ws: WebSocketUpgrade) -> Response {
-	ws.on_upgrade(|socket| close_with_error(socket, 4403, "Write access denied"))
 }
 
 /// Determine final access level based on query parameter and computed access
@@ -345,16 +326,6 @@ pub async fn ensure_meta_file(
 	}
 }
 
-/// Create WebSocket close response for invalid store ID
-fn ws_close_invalid_store(ws: WebSocketUpgrade) -> Response {
-	ws.on_upgrade(|socket| close_with_error(socket, 4400, "Invalid store ID"))
-}
-
-/// Create WebSocket close response for store type mismatch
-fn ws_close_type_mismatch(ws: WebSocketUpgrade) -> Response {
-	ws.on_upgrade(|socket| close_with_error(socket, 4409, "Store type mismatch"))
-}
-
 /// Which file WebSocket endpoint is asking
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsKind {
@@ -398,13 +369,67 @@ impl From<WsDeny> for cloudillo_types::error::Error {
 	}
 }
 
-fn ws_close_for_deny(ws: WebSocketUpgrade, deny: &WsDeny) -> Response {
+/// The close `(code, reason)` for a refusal, at connect and on a live socket's re-check alike.
+fn deny_close(deny: &WsDeny) -> (u16, &'static str) {
 	match deny {
-		WsDeny::Access(e) => ws_close_for_error(ws, e),
-		WsDeny::WriteDenied => ws_close_write_denied(ws),
-		WsDeny::TypeMismatch => ws_close_type_mismatch(ws),
-		WsDeny::InvalidStore => ws_close_invalid_store(ws),
+		WsDeny::Access(FileAccessError::NotFound) => (4404, "File not found"),
+		WsDeny::Access(FileAccessError::AccessDenied) => (4403, "Access denied"),
+		WsDeny::Access(FileAccessError::InternalError(_)) => (4500, "Internal error"),
+		WsDeny::WriteDenied => (4403, "Write access denied"),
+		WsDeny::TypeMismatch => (4409, "Store type mismatch"),
+		WsDeny::InvalidStore => (4400, "Invalid store ID"),
 	}
+}
+
+fn ws_close_for_deny(ws: WebSocketUpgrade, deny: &WsDeny) -> Response {
+	let (code, reason) = deny_close(deny);
+	ws.on_upgrade(move |socket| close_with_error(socket, code, reason))
+}
+
+/// The 60s re-check of an open CRDT/RTDB socket ([`WsLiveness`]): `auth`'s token liveness
+/// (share-link ref, session cutoff — 4401), then [`ws_file_access`] on the path's original
+/// `file_id` with the connect-time query, so the level compares like for like. Guests re-run
+/// only the file check.
+fn ws_recheck(
+	app: &crate::app::App,
+	tn_id: crate::types::TnId,
+	tenant_id_tag: &str,
+	auth: Option<&AuthCtx>,
+	file_id: &str,
+	query: &AccessQuery,
+	kind: WsKind,
+) -> WsRecheck {
+	let ctx = std::sync::Arc::new((
+		app.clone(),
+		tenant_id_tag.to_owned(),
+		auth.cloned(),
+		file_id.to_owned(),
+		query.clone(),
+	));
+	std::sync::Arc::new(move || {
+		let ctx = ctx.clone();
+		async move {
+			let (app, tenant, auth, file_id, query) = &*ctx;
+			if let Some(auth) = auth {
+				match ws_auth_live(app, auth, tenant).await {
+					Ok(()) => {}
+					Err(cloudillo_types::error::Error::Unauthorized) => {
+						return Err((4401, "Session no longer valid"));
+					}
+					Err(_) => return Err((4500, "Internal error")),
+				}
+			}
+			ws_file_access(app, tn_id, tenant, auth.as_ref(), file_id, query, kind)
+				.await
+				.map(|(level, _)| level)
+				.map_err(|deny| match deny {
+					// An explicit `access=write` connect lost write: reconnect at the lower level
+					WsDeny::WriteDenied => (4401, "Write access revoked"),
+					deny => deny_close(&deny),
+				})
+		}
+		.boxed()
+	})
 }
 
 /// Lazily creates an `s~` store row ahead of [`ws_file_access`], but only for a caller who may
@@ -526,13 +551,40 @@ pub async fn get_ws_bus(
 	};
 	if !ws_bus_admission(&auth_ctx, &tenant_id_tag) {
 		warn!(subject = %auth_ctx.id_tag, "Bus WebSocket rejected - not the tenant account");
-		return ws_close_for_error(ws, &FileAccessError::AccessDenied);
+		return ws_close_for_deny(ws, &WsDeny::Access(FileAccessError::AccessDenied));
 	}
 
 	let user_id = auth_ctx.id_tag.to_string();
 	let tn_id = auth_ctx.tn_id;
 	debug!("Bus WebSocket authenticated: user_id={}, tn_id={}", user_id, tn_id.0);
-	ws.on_upgrade(move |socket| ws_bus::handle_bus_connection(socket, user_id, tn_id, app))
+	let liveness = WsLiveness {
+		level: AccessLevel::Write,
+		exp: auth_ctx.exp,
+		recheck: ws_bus_recheck(&app, &auth_ctx, &tenant_id_tag),
+	};
+	ws.on_upgrade(move |socket| {
+		ws_bus::handle_bus_connection(socket, user_id, tn_id, app, liveness)
+	})
+}
+
+/// The bus's [`WsLiveness`] re-check: only token liveness ([`ws_auth_live`]); the level is
+/// fixed, as admission has no file to re-check.
+pub fn ws_bus_recheck(app: &crate::app::App, auth: &AuthCtx, tenant_id_tag: &str) -> WsRecheck {
+	let ctx = std::sync::Arc::new((app.clone(), auth.clone(), tenant_id_tag.to_owned()));
+	std::sync::Arc::new(move || {
+		let ctx = ctx.clone();
+		async move {
+			let (app, auth, tenant) = &*ctx;
+			match ws_auth_live(app, auth, tenant).await {
+				Ok(()) => Ok(AccessLevel::Write),
+				Err(cloudillo_types::error::Error::Unauthorized) => {
+					Err((4401, "Session no longer valid"))
+				}
+				Err(_) => Err((4500, "Internal error")),
+			}
+		}
+		.boxed()
+	})
 }
 
 /// Who may open `/ws/file-changes`: an API key (no `exp`) of the host tenant whose scope has a
@@ -567,7 +619,7 @@ pub async fn get_ws_file_changes(
 	};
 	if !ws_file_changes_admission(&auth_ctx, &tenant_id_tag) {
 		warn!(subject = %auth_ctx.id_tag, "File-changes WebSocket rejected - not a scoped tenant key");
-		return ws_close_for_error(ws, &FileAccessError::AccessDenied);
+		return ws_close_for_deny(ws, &WsDeny::Access(FileAccessError::AccessDenied));
 	}
 
 	// The raw key, the same way `authenticate` reads it, for the periodic revocation recheck.
@@ -760,6 +812,19 @@ pub async fn get_ws_rtdb(
 			return ws_close_for_deny(ws, &deny);
 		}
 	};
+	let liveness = WsLiveness {
+		level: access_level,
+		exp: auth.as_ref().and_then(|a| a.exp),
+		recheck: ws_recheck(
+			&app,
+			crate::types::TnId(tn_id),
+			&tenant_id_tag,
+			auth.as_ref(),
+			&file_id,
+			&query,
+			kind,
+		),
+	};
 
 	// Auto-create meta database for authenticated users, once access is granted.
 	// Meta DBs ({parent_content_id}~meta) store comments and metadata
@@ -768,7 +833,7 @@ pub async fn get_ws_rtdb(
 		&& let Err(e) =
 			ensure_meta_file(&app, crate::types::TnId(tn_id), &content_id, parent_id).await
 	{
-		return ws_close_for_error(ws, &e);
+		return ws_close_for_deny(ws, &WsDeny::Access(e));
 	}
 	info!(
 		"RTDB WebSocket ({}): user={}, file={}",
@@ -801,6 +866,7 @@ pub async fn get_ws_rtdb(
 			user_tn_id,
 			access_level,
 			presence_enabled,
+			liveness,
 		)
 	})
 }
@@ -873,6 +939,19 @@ pub async fn get_ws_crdt(
 			return ws_close_for_deny(ws, &deny);
 		}
 	};
+	let liveness = WsLiveness {
+		level: access_level,
+		exp: auth.as_ref().and_then(|a| a.exp),
+		recheck: ws_recheck(
+			&app,
+			crate::types::TnId(tn_id),
+			&tenant_id_tag,
+			auth.as_ref(),
+			&doc_id,
+			&query,
+			kind,
+		),
+	};
 	// CRDT: only Write-or-better can edit; Comment (and a guest's Read) is read-only
 	let read_only = !access_level.can_write();
 	info!(
@@ -900,6 +979,7 @@ pub async fn get_ws_crdt(
 			// The request tenant: the middleware refuses tokens issued for another one.
 			crate::types::TnId(tn_id),
 			read_only,
+			liveness,
 		)
 	})
 }
@@ -913,6 +993,7 @@ enum UpdateBody {
 /// Read a `crdt-update` body against its `Content-Length`: 411 without one, 413 over
 /// `LARGE_HTTP_MAX`, 400 if the body is shorter or longer. Over `LARGE_UPDATE_BYTES` it is
 /// spooled to `tmp_dir` with no permit, so a slow upload holds only its own user's slot.
+#[allow(clippy::result_large_err)] // axum early-return `Response`, error path only
 async fn read_update_body(
 	app: &crate::app::App,
 	headers: &HeaderMap,
@@ -956,6 +1037,7 @@ async fn read_update_body(
 
 /// Bring an [`UpdateBody`] into memory. A spooled one first waits (without bound) for a
 /// large-apply permit, which bounds how many large updates sit in memory at once.
+#[allow(clippy::result_large_err)] // axum early-return `Response`, error path only
 async fn load_update_body(
 	body: UpdateBody,
 ) -> Result<(axum::body::Bytes, Option<tokio::sync::SemaphorePermit<'static>>), Response> {

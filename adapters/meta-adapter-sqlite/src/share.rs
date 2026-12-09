@@ -17,10 +17,11 @@ use crate::utils::{Db, push_patch};
 ///
 /// The column is polymorphic and only `subject_type = 'U'` (user — see
 /// `cloudillo_file::share`) holds an id_tag, stored canonical so it lines up with
-/// `profiles.id_tag`. `'L'` (share-link token) and `'F'` (a `f1~…` file_id) are
-/// case-sensitive opaque values a blanket normalisation would corrupt, so they pass
-/// through untouched. The invariant is established on write only — there is no backfill
-/// — so every reader and writer of this column must apply the same `subject_type` gate.
+/// `profiles.id_tag`. `'L'` (share link: `hasher::ref_hash(code)` since meta DB v72, the
+/// caller hashes — never the code) and `'F'` (a `f1~…` file_id) are case-sensitive
+/// opaque values a blanket normalisation would corrupt, so they pass through untouched. The
+/// invariant is established on write only — there is no backfill — so every reader and writer
+/// of this column must apply the same `subject_type` gate.
 fn subject_id_needle(subject_type: char, subject_id: &str) -> std::borrow::Cow<'_, str> {
 	if subject_type == 'U' {
 		normalize_id_tag(subject_id)

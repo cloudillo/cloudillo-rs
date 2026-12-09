@@ -103,7 +103,7 @@ fn all_api_tables() -> axum::Router<crate::prelude::App> {
 		.merge(file::app_management())
 		.merge(file::user_data())
 		.merge(file::shares())
-		.merge(file::tags())
+		.merge(file::auth_read())
 		.merge(file::read())
 		.merge(file::list_public())
 		.merge(file::data_export())

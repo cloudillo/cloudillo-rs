@@ -7,6 +7,7 @@
 //! Supports hierarchical address levels with dual-tier (short + long term) limits.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,15 +32,16 @@ use super::pow::PowCounterStore;
 use crate::prelude::*;
 
 /// Type alias for a keyed rate limiter
-type KeyedLimiter = RateLimiter<AddressKey, DashMapStateStore<AddressKey>, DefaultClock>;
+type KeyedLimiter<K> = RateLimiter<K, DashMapStateStore<K>, DefaultClock>;
 
-/// Holds both short-term and long-term limiters for an address level
-struct TierLimiters {
-	short_term: Arc<KeyedLimiter>,
-	long_term: Arc<KeyedLimiter>,
+/// Holds both short-term and long-term limiters for an address level (or, for the
+/// identity bucket, keyed by `id_tag`)
+struct TierLimiters<K: Clone + Hash + Eq = AddressKey> {
+	short_term: Arc<KeyedLimiter<K>>,
+	long_term: Arc<KeyedLimiter<K>>,
 }
 
-impl TierLimiters {
+impl<K: Clone + Hash + Eq> TierLimiters<K> {
 	// SAFETY: 1 is non-zero
 	const ONE: NonZeroU32 = match NonZeroU32::new(1) {
 		Some(v) => v,
@@ -65,7 +67,7 @@ impl TierLimiters {
 	}
 
 	/// Check if both short and long term limits allow the request
-	fn check(&self, key: &AddressKey) -> Result<(), Duration> {
+	fn check(&self, key: &K) -> Result<(), Duration> {
 		// Check short-term first
 		if let Err(not_until) = self.short_term.check_key(key) {
 			return Err(not_until.wait_time_from(DefaultClock::default().now()));
@@ -77,6 +79,14 @@ impl TierLimiters {
 		}
 
 		Ok(())
+	}
+
+	/// Drop keys whose buckets have refilled (indistinguishable from a fresh key).
+	fn retain_recent(&self) {
+		for l in [&self.short_term, &self.long_term] {
+			l.retain_recent();
+			l.shrink_to_fit();
+		}
 	}
 }
 
@@ -142,6 +152,11 @@ pub struct RateLimitManager {
 	ban_hook: OnceLock<BanHook>,
 	/// Per-category limiters
 	categories: HashMap<String, CategoryLimiters>,
+	/// Per authenticated identity, keyed by `id_tag`. Pruned with the per-IP maps by
+	/// [`RateLimitManager::retain_recent`].
+	// pruned only by the daily auth cleanup task; a flood of minted identities grows
+	// the map until then. Prune more often if that shows up.
+	identity: TierLimiters<Box<str>>,
 	/// Global ban list
 	bans: RwLock<LruCache<AddressKey, BanEntry>>,
 	/// Penalty tracking per address
@@ -170,6 +185,7 @@ impl RateLimitManager {
 
 		// Initialize category limiters
 		categories.insert("auth".to_string(), CategoryLimiters::new(&config.auth));
+		categories.insert("authed".to_string(), CategoryLimiters::new(&config.authed));
 		categories.insert("dav".to_string(), CategoryLimiters::new(&config.dav));
 		categories.insert("federation".to_string(), CategoryLimiters::new(&config.federation));
 		categories.insert("general".to_string(), CategoryLimiters::new(&config.general));
@@ -184,12 +200,23 @@ impl RateLimitManager {
 		Self {
 			ban_hook: OnceLock::new(),
 			categories,
+			identity: TierLimiters::new(&config.identity),
 			bans: RwLock::new(LruCache::new(ban_cap)),
 			penalties: RwLock::new(LruCache::new(penalty_cap)),
 			pow_store: PowCounterStore::new(PowConfig::default()),
 			total_limited: AtomicU64::new(0),
 			total_bans: AtomicU64::new(0),
 		}
+	}
+
+	/// Drop refilled keys from every governor map (per-IP tiers and the identity bucket).
+	pub fn retain_recent(&self) {
+		for c in self.categories.values() {
+			for t in [&c.ipv4_individual, &c.ipv4_network, &c.ipv6_subnet, &c.ipv6_provider] {
+				t.retain_recent();
+			}
+		}
+		self.identity.retain_recent();
 	}
 
 	/// Create with custom PoW config
@@ -236,6 +263,18 @@ impl RateLimitManager {
 			return Err(e);
 		}
 
+		Ok(())
+	}
+
+	/// Check the per-identity bucket for an authenticated, non-anonymous caller.
+	///
+	/// Keyed by `id_tag` alone, so one person gets one bucket on this node however
+	/// many tenants they visit. No ban gate: bans are per address.
+	pub fn check_identity(&self, id_tag: &str) -> Result<(), RateLimitError> {
+		if let Err(retry_after) = self.identity.check(&Box::from(id_tag)) {
+			self.total_limited.fetch_add(1, Ordering::Relaxed);
+			return Err(RateLimitError::RateLimited { level: "identity", retry_after });
+		}
 		Ok(())
 	}
 
@@ -481,6 +520,24 @@ mod tests {
 		// `/api/auth/login/qr/{sessionId}` names this one.
 		assert!(manager.categories.contains_key("qr_poll"));
 		assert!(manager.categories.contains_key("websocket"));
+		// `RateLimitLayer::per_identity` names this one for authenticated requests.
+		assert!(manager.categories.contains_key("authed"));
+	}
+
+	#[test]
+	fn test_identity_bucket_is_per_id_tag() {
+		let config = RateLimitConfig {
+			identity: RateLimitTierConfig::new(1, 2, 1000, 100),
+			..RateLimitConfig::default()
+		};
+		let manager = RateLimitManager::new(&config);
+
+		assert!(manager.check_identity("alice.example").is_ok());
+		assert!(manager.check_identity("alice.example").is_ok());
+		let err = manager.check_identity("alice.example").unwrap_err();
+		assert!(matches!(err, RateLimitError::RateLimited { level: "identity", .. }));
+		// Another identity has its own bucket
+		assert!(manager.check_identity("bob.example").is_ok());
 	}
 
 	#[test]

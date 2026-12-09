@@ -905,8 +905,8 @@ async fn identity_level(
 }
 
 /// The scope rung: what a `file:{file_id}:{R|C|W}` scope grants on `file`. `None` on a mismatch,
-/// an `ApkgPublish` or `RemoteFile` scope, or an unparseable one — the caller then falls to the
-/// visibility rung.
+/// an `ApkgPublish` or `RemoteFile` scope, an unparseable one, or a scope root that is not live
+/// (`live_scope_root`) — the caller then falls to the visibility rung.
 ///
 /// Matches, in order: the scoped file itself; a child in its document tree (`root_id`); a file
 /// linked from it by an `'F'` share entry, capped at that entry; a descendant of a scoped folder.
@@ -916,10 +916,10 @@ async fn scope_grant(
 	file: &FileRef<'_>,
 	scope: &str,
 ) -> Option<AccessLevel> {
-	let token_scope = delegated_scope(scope)?;
-	let (scope_file_id, access) = token_scope.file_grant()?;
+	// A trashed or inactive scope root grants nothing, not even to files embedded in it.
+	// A read error fails closed.
+	let (scope_view, access) = live_scope_root(app, tn_id, scope).await.ok().flatten()?;
 	let entry_id = file.entry_id;
-	let scope_view = resolve_scope_entry(&app.meta_adapter, tn_id, scope_file_id).await?;
 	// Direct match, or document tree (depth-1: root_id always points to a top-level file) in the
 	// scoped entry's drive: another drive's placement of a tree part is not under this scope.
 	if *scope_view.entry_id == *entry_id
@@ -1501,7 +1501,13 @@ mod tests {
 
 		let temp = tempfile::TempDir::new().unwrap();
 		let pool = Arc::new(cloudillo_types::worker::WorkerPool::new(1, 1, 1));
-		let adapter = MetaAdapterSqlite::new(pool, temp.path()).await.unwrap();
+		let adapter = MetaAdapterSqlite::new(
+			pool,
+			temp.path(),
+			std::sync::Arc::new(cloudillo_types::secret_box::SecretBox::disabled()),
+		)
+		.await
+		.unwrap();
 		let tn_id = TnId(1);
 		adapter.create_tenant(tn_id, "owner").await.ok();
 		for (id, parent) in [("PB", None), ("PB1", Some("PB")), ("OTHER", None)] {

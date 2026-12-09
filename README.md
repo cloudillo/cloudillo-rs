@@ -61,7 +61,7 @@ cargo build
 cargo build -p cloudillo-server
 
 # Run (see Configuration below for all env vars)
-BASE_ID_TAG=dev cargo run -p cloudillo-server
+ALLOW_PLAINTEXT_SECRETS=1 BASE_ID_TAG=dev cargo run -p cloudillo-server
 
 # Optimized release build (LTO, stripped)
 cargo build --profile release-lto

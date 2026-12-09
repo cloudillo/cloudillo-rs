@@ -227,22 +227,8 @@ pub async fn get_search(
 	let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, SEARCH_MAX_LIMIT);
 	let offset = CursorData::parse_offset(q.cursor.as_deref())?.min(SEARCH_MAX_OFFSET);
 	let authenticated = maybe_auth.is_some();
-	// The same synthesis `check_file_permission` uses for unauthenticated file
-	// reads, so the `"guest"` subject the visibility derivation below tests for is
-	// the one it actually sees.
-	let auth = maybe_auth.unwrap_or_else(|| AuthCtx {
-		tn_id,
-		id_tag: "guest".into(),
-		roles: vec![].into(),
-		scope: None,
-		// A guest has no identity to assert, matching the other synthesised guest
-		// contexts. Inert here: visibility below derives from `scope` + `id_tag`, never
-		// from this flag, which must not be used for authorization.
-		anonymous: true,
-		hat: None,
-		exp: None,
-		auth_time: None,
-	});
+	// Tokenless: the `""` subject, which every guest test below treats like `"guest"`.
+	let auth = maybe_auth.unwrap_or_else(|| AuthCtx::guest(tn_id));
 	if q.q.chars().count() > MAX_QUERY_CHARS {
 		return Err(Error::ValidationError("Search query too long".into()));
 	}

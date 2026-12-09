@@ -5,13 +5,16 @@
 //!
 //! # Authorization
 //!
-//! A `refId` **is** a bearer credential: for `share.file` it is the whole share link, and for the
-//! system-issued types it is the one secret standing between a stranger and an account. So minting,
+//! A ref's code **is** a bearer credential: for `share.file` it is the whole share link, and for
+//! the system-issued types it is the one secret standing between a stranger and an account. The
+//! row stores only `ref_hash(code)` as its `ref_id` (plus a sealed copy of the code for
+//! re-copyable types), and the API's `id` is that hash: `PATCH`/`DELETE /api/refs/{id}` take it,
+//! and the code travels in the separate `code` field to authorised viewers only. So minting,
 //! enumerating and revoking refs are all share-management operations and every handler here
 //! authorizes per resource — except `get_ref`, deliberately ungated because the recovery page loads
-//! a ref before any session exists and the `ref_id` in the URL is itself the credential presented.
+//! a ref before any session exists and the code in the URL is itself the credential presented.
 //!
-//! A ref row has no creator or owner column, so "only the creator may delete" is not expressible.
+//! `created_by` is informational only, so "only the creator may delete" is not enforced.
 //! Authorization is therefore chosen by the ref's TYPE, through two tables: [`ref_create_gate`] for
 //! minting and [`ref_gate`] for listing, patching and revoking. Creation is strictly the stronger
 //! of the two — `share.file` is the only type a client may mint at all.
@@ -172,14 +175,20 @@ pub struct RefResponse {
 	pub access_level: Option<String>,
 	/// Launch params as serialized query string
 	pub params: Option<String>,
+	/// The usable code (link credential). Re-copyable types carry it from the sealed copy; a fresh
+	/// `POST /api/refs` carries it for every type. Cleared by [`RefResponse::redact`].
+	pub code: Option<String>,
+	/// id_tag of the account that minted the ref (informational)
+	pub created_by: Option<String>,
 	/// `true` when `ref_id` has been replaced by an opaque digest (caller is a share *reader* but
-	/// not a *manager*); absent means `ref_id` is the real credential. `skip_serializing_none`
-	/// only elides `Option`s, hence the explicit skip attribute.
+	/// not a *manager*, `code` then absent); absent means `ref_id` is the real hash.
+	/// `skip_serializing_none` only elides `Option`s, hence the explicit skip attribute.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub redacted: bool,
 }
 
-/// Minimal response structure for unauthenticated requests (only refId and type)
+/// Minimal response structure for unauthenticated requests (only id and type). `id` is the
+/// hash — the caller presented the code, so it learns nothing usable.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefResponseMinimal {
@@ -204,6 +213,8 @@ impl From<RefData> for RefResponse {
 				.access_level
 				.map(|c| AccessLevel::from_link_char(c).as_str().to_string()),
 			params: ref_data.params.map(|p| p.to_string()),
+			code: ref_data.code.map(String::from),
+			created_by: ref_data.created_by.map(String::from),
 			redacted: false,
 		}
 	}
@@ -217,6 +228,7 @@ impl RefResponse {
 	/// for a usable link.
 	pub fn redact(mut self) -> Self {
 		self.ref_id = cloudillo_types::hasher::ref_surrogate(&self.ref_id).into();
+		self.code = None;
 		self.redacted = true;
 		self
 	}
@@ -275,14 +287,15 @@ pub use crate::service::{CreateRefInternalParams, create_ref_internal};
 
 /// GET /api/refs - List refs for the current tenant
 ///
-/// `RefResponse` returns `ref_id` verbatim, so this endpoint hands out credentials: an unfiltered
-/// listing would enumerate every pending registration invite, password reset and activation link on
-/// the tenant. Gated on the ref's TYPE, plus — for `share.file` — on the named `resourceId`'s share
-/// set.
+/// `RefResponse` returns the unsealed `code` of re-copyable types, so this endpoint hands out
+/// credentials: an unfiltered listing would enumerate every pending registration invite, password
+/// reset and activation link on the tenant. Gated on the ref's TYPE, plus — for `share.file` — on
+/// the named `resourceId`'s share set.
 ///
-/// Within `share.file` the gate is two-tier: a *manager* receives the real `refId`, a *reader* a
-/// redacted digest (see [`RefResponse::redact`]). A reader may learn THAT a link exists and at what
-/// level — the Sharing panel needs that — but not its value, which is the power to re-share.
+/// Within `share.file` the gate is two-tier: a *manager* receives the hash `id` and the `code`, a
+/// *reader* a redacted digest and no code (see [`RefResponse::redact`]). A reader may learn THAT
+/// a link exists and at what level — the Sharing panel needs that — but not its value, which is
+/// the power to re-share.
 ///
 /// An absent `type` spans every type on the tenant, so it answers to the tenant account itself.
 /// Not an escalation — the account already owns those refIds — but a mere `leader` on a community
@@ -305,13 +318,15 @@ pub async fn list_refs(
 
 	reject_scoped(&auth)?;
 	let limit = query_params.limit.unwrap_or(100).clamp(1, 500);
+	// Cursor `{s:"ref", v:<created_at>, id:"<n>"}`: n rows at that created_at already returned.
+	// It never carries a ref id, so a shared page URL does not leak codes.
 	let after = match query_params.cursor.as_deref() {
 		None => None,
 		Some(c) => Some(
 			CursorData::decode(c)
 				.filter(|c| c.s == "ref")
-				.ok_or_else(|| Error::ValidationError("invalid cursor".into()))?
-				.id,
+				.and_then(|c| Some((c.timestamp()?, c.id.parse::<u32>().ok()?)))
+				.ok_or_else(|| Error::ValidationError("invalid cursor".into()))?,
 		),
 	};
 
@@ -348,11 +363,16 @@ pub async fn list_refs(
 	};
 
 	let mut refs = app.meta_adapter.list_refs(tn_id, &opts).await?;
-	// From the raw rows: a redacted response no longer carries the real `ref_id`.
 	let next = if refs.len() > limit as usize {
 		refs.truncate(limit as usize);
-		refs.last()
-			.map(|r| CursorData::new("ref", serde_json::Value::Null, &r.ref_id).encode())
+		refs.last().map(|last| {
+			let v = last.created_at.0;
+			let at_v = refs.iter().filter(|r| r.created_at.0 == v).count();
+			// A page entirely at `v` continues the previous page's run at the same `v`.
+			let prev = after.filter(|(a, _)| *a == v).map_or(0, |(_, n)| n as usize);
+			let n = if at_v == refs.len() { at_v + prev } else { at_v };
+			CursorData::new("ref", v.into(), &n.to_string()).encode()
+		})
 	} else {
 		None
 	};
@@ -463,7 +483,8 @@ pub async fn create_ref(
 		RefGate::Admin => require_admin(&auth, "create ref")?,
 	}
 
-	let ref_id = utils::random_id()?;
+	// The code is the credential; the adapter stores `ref_hash(code)` as the row's `ref_id`.
+	let code = utils::random_id()?;
 
 	// Convert Patch<u32> to Option<u32>:
 	// - Undefined (field omitted): default to 1 (single use)
@@ -483,9 +504,10 @@ pub async fn create_ref(
 		resource_id: stored_resource_id,
 		access_level: access_level_char,
 		params: create_req.params.clone(),
+		created_by: Some(auth.id_tag.to_string()),
 	};
 
-	let ref_data = app.meta_adapter.create_ref(tn_id, &ref_id, &opts).await.map_err(|e| {
+	let ref_data = app.meta_adapter.create_ref(tn_id, &code, &opts).await.map_err(|e| {
 		warn!("Failed to create ref: {}", e);
 		e
 	})?;
@@ -506,13 +528,15 @@ pub async fn create_ref(
 		audit::record_by(&app, ev, Some(&auth.id_tag), &addr).await;
 	}
 
-	let response_data = RefResponse::from(ref_data);
+	// The minter always gets the code back, including admin types that keep no sealed copy.
+	let response_data = RefResponse { code: Some(code), ..RefResponse::from(ref_data) };
 	let response = ApiResponse::new(response_data);
 
 	Ok((StatusCode::CREATED, Json(response)))
 }
 
-/// GET /api/refs/{id} - Get a specific ref by ID
+/// GET /api/refs/{id} - Get a specific ref by its CODE (the path segment is the credential from
+/// the link, hashed here); unlike `PATCH`/`DELETE`, which take the hash.
 ///
 /// Returns full ref details if authenticated, only refId and type if not authenticated.
 #[axum::debug_handler]
@@ -520,18 +544,19 @@ pub async fn get_ref(
 	State(app): State<App>,
 	tn_id: TnId,
 	OptionalAuth(auth): OptionalAuth,
-	Path(ref_id): Path<String>,
+	Path(code): Path<String>,
 ) -> ClResult<(StatusCode, Json<serde_json::Value>)> {
 	let is_authenticated = auth.is_some();
+	let ref_hash = cloudillo_types::hasher::ref_hash(&code);
 
 	info!(
 		tn_id = ?tn_id,
-		ref_id = %ref_id,
+		ref_hash = %cloudillo_types::hasher::ref_log_id(&ref_hash),
 		authenticated = is_authenticated,
 		"GET /api/refs/:id - Getting ref"
 	);
 
-	let ref_data = app.meta_adapter.get_ref(tn_id, &ref_id).await?.ok_or(Error::NotFound)?;
+	let ref_data = app.meta_adapter.get_ref(tn_id, &ref_hash).await?.ok_or(Error::NotFound)?;
 
 	// Return different response based on authentication
 	let response_value = if is_authenticated {
@@ -549,7 +574,7 @@ pub async fn get_ref(
 	Ok((StatusCode::OK, Json(response_value)))
 }
 
-/// DELETE /api/refs/{id} - Delete/revoke a ref
+/// DELETE /api/refs/{id} - Delete/revoke a ref; `id` is the hash (`ref_hash(code)`)
 ///
 /// Revoking is as privileged as minting: ungated, any authenticated caller could kill anyone's
 /// share link or any pending invite / password reset on the tenant. Gated on the existing ref's
@@ -564,7 +589,7 @@ pub async fn delete_ref(
 ) -> ClResult<StatusCode> {
 	info!(
 		tn_id = ?tn_id,
-		ref_id = %ref_id,
+		ref_hash = %cloudillo_types::hasher::ref_log_id(&ref_id),
 		user_id_tag = %auth.id_tag,
 		"DELETE /api/refs/:id - Deleting ref"
 	);
@@ -572,7 +597,8 @@ pub async fn delete_ref(
 	reject_scoped(&auth)?;
 
 	// The row must be read before the type gate can run, so an authenticated caller learns existence
-	// (404) before authorization (403). Accepted: `ref_id` is 142 random bits, not searchable.
+	// (404) before authorization (403). Accepted: `ref_id` is the SHA-256 of a 142-bit random
+	// code, not searchable.
 	let existing = app.meta_adapter.get_ref(tn_id, &ref_id).await?.ok_or(Error::NotFound)?;
 
 	match ref_gate(&existing.r#type) {
@@ -630,7 +656,7 @@ pub struct UpdateRefRequest {
 	pub access_level: Patch<String>,
 }
 
-/// PATCH /api/refs/{id} - Update fields of an existing ref in place.
+/// PATCH /api/refs/{id} - Update fields of an existing ref in place; `id` is the hash.
 #[axum::debug_handler]
 pub async fn update_ref(
 	State(app): State<App>,
@@ -642,7 +668,7 @@ pub async fn update_ref(
 ) -> ClResult<(StatusCode, Json<ApiResponse<RefResponse>>)> {
 	info!(
 		tn_id = ?tn_id,
-		ref_id = %ref_id,
+		ref_hash = %cloudillo_types::hasher::ref_log_id(&ref_id),
 		user_id_tag = %auth.id_tag,
 		"PATCH /api/refs/:id - Updating ref"
 	);
@@ -838,7 +864,7 @@ mod tests {
 	fn profile_invite_is_server_scoped() {
 		// Not a membership token: `cloudillo_profile::community::post_community` validates a
 		// `profile.invite` ref and then calls `create_tenant`, so the refId buys a NEW TENANT — the
-		// very thing `register` is SADM-gated to prevent. Listing returns `ref_id` verbatim, so a
+		// very thing `register` is SADM-gated to prevent. Listing returns the unsealed `code`, so a
 		// leader-level gate here would hand any community leader a tenant-creating credential.
 		assert_eq!(ref_gate("profile.invite"), RefGate::Admin);
 	}
@@ -983,6 +1009,8 @@ mod tests {
 			resource_id: Some("f1~doc".to_string()),
 			access_level: Some("read".to_string()),
 			params: None,
+			code: Some("secret-code".to_string()),
+			created_by: None,
 			redacted: false,
 		};
 
@@ -990,6 +1018,7 @@ mod tests {
 		assert!(redacted.redacted);
 		// The whole point: a reader must never receive the usable link.
 		assert_ne!(redacted.ref_id, "secret-ref-id");
+		assert_eq!(redacted.code, None);
 		// Stable for a given input, so the frontend can keep keying its rows on `refId`...
 		assert_eq!(redacted.ref_id, response("secret-ref-id").redact().ref_id);
 		// ...and distinct per input, so two links do not collapse into one row.
@@ -1009,6 +1038,8 @@ mod tests {
 		let render = |c: char| {
 			RefResponse::from(RefData {
 				ref_id: "secret-ref-id".into(),
+				code: None,
+				created_by: None,
 				r#type: SHARE_FILE_REF_TYPE.into(),
 				description: None,
 				created_at: ApiTime(0),

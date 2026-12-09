@@ -117,9 +117,12 @@ struct AccessLinks {
 #[serde(rename_all = "camelCase")]
 struct AccessLink {
 	ref_id: Box<str>,
-	/// `true` when `ref_id` is the opaque surrogate, not the bearer credential.
+	/// `true` when `ref_id` is the opaque surrogate, not the row's `ref_hash(code)`.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	redacted: bool,
+	/// The usable link code; only when not redacted.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	code: Option<Box<str>>,
 	/// `read` | `comment` | `write` (a link never carries admin).
 	access_level: &'static str,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -365,6 +368,7 @@ async fn access_for_caller(
 			// ancestor's link re-shares the whole ancestor, which this standing does not cover.
 			let real = can_manage && source.is_none();
 			AccessLink {
+				code: if real { r.code } else { None },
 				ref_id: if real { r.ref_id } else { hasher::ref_surrogate(&r.ref_id) },
 				redacted: !real,
 				access_level: AccessLevel::from_link_char(r.access_level.unwrap_or('R')).as_str(),

@@ -821,6 +821,48 @@ async fn app_uninstall() {
 	assert!(st.is_success(), "owner uninstalls: {st} {b}");
 }
 
+/// `GET /api/apps` lists names to any authenticated caller, but `actionId`, `fileId` and
+/// `capabilities` only to the tenant or a leader.
+#[tokio::test]
+async fn app_list_fields() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	let app = InstallApp {
+		app_name: "zqm-app-list".into(),
+		publisher_tag: CLUB.into(),
+		version: "1.0.0".into(),
+		action_id: "a1~zqm-apkg-zqm-app-list".into(),
+		file_id: "f1~zqm-app-list".into(),
+		blob_id: "b1~zqm-app-list".into(),
+		capabilities: Some(vec!["zqm.cap".into()]),
+	};
+	fx.app.meta_adapter.install_app(club, &app).await.unwrap();
+	let listed = |b: &Value| {
+		b["data"]
+			.as_array()
+			.and_then(|a| a.iter().find(|x| x["name"] == "zqm-app-list"))
+			.cloned()
+			.unwrap_or(Value::Null)
+	};
+	for n in ["stranger@club.test", "m-contributor@club.test", "m-moderator@club.test"] {
+		let (st, b) = send(fx, fx.subject(n), Method::GET, "/api/apps", "").await;
+		assert!(st.is_success(), "{n}: {st} {b}");
+		let a = listed(&b);
+		assert!(a.is_object(), "{n} does not see the app: {b}");
+		for k in ["actionId", "fileId", "capabilities"] {
+			assert!(a.get(k).is_none(), "{n} sees {k}: {a}");
+		}
+	}
+	let (st, b) = send(fx, fx.subject("m-leader@club.test"), Method::GET, "/api/apps", "").await;
+	assert!(st.is_success(), "leader: {st} {b}");
+	let a = listed(&b);
+	for k in ["actionId", "fileId", "capabilities"] {
+		assert!(a.get(k).is_some(), "leader misses {k}: {a}");
+	}
+	fx.app.meta_adapter.uninstall_app(club, "zqm-app-list", CLUB).await.unwrap();
+}
+
 /// An APKG declaring `requires.shell` is refused even for the owner: the node supports no shell
 /// capabilities yet, so any declared requirement is unmet. Nothing is installed.
 #[tokio::test]
@@ -995,10 +1037,199 @@ async fn admin_backup_run() {
 	assert_eq!(status_class(st), Actual::Deny, "a plain owner starts a backup: {st} {b}");
 }
 
-/// The trash owner changes its own password (and back); a member cannot. Completing onboarding
-/// consumes the tenant's own welcome ref, never another tenant's.
+/// A registration code or community invite is given back on any failure (a retry
+/// resumes a half-built tenant). The created-then-failed case needs a fault after
+/// `create_complete_tenant`, which the fixture cannot inject; a failure on a taken id tag
+/// exercises the same `Err` arm.
+#[tokio::test]
+async fn invite_kept_when_id_tag_taken() {
+	use cloudillo::hasher::ref_hash;
+	use cloudillo::meta_adapter::{CreateRefOptions, PROFILE_INVITE_REF_TYPE, REGISTER_REF_TYPE};
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let mk = |typ: &str| CreateRefOptions { typ: typ.into(), count: Some(1), ..Default::default() };
+	let meta = &fx.app.meta_adapter;
+	meta.create_ref(alice, "zqref-alice-reg-taken", &mk(REGISTER_REF_TYPE))
+		.await
+		.unwrap();
+	meta.create_ref(alice, "zqref-alice-comm-taken", &mk(PROFILE_INVITE_REF_TYPE))
+		.await
+		.unwrap();
+
+	let reg = format!(
+		r#"{{"type":"domain","idTag":"{CLUB}","email":"zqm@zqm.test","token":"zqref-alice-reg-taken"}}"#
+	);
+	let r = req(ALICE, Method::POST, "/api/registrations", None, Body::from(reg));
+	let (st, b) = call(&fx.api, r).await;
+	assert!(!st.is_success(), "registered over an existing tenant: {st} {b}");
+	let kept = meta
+		.validate_ref(&ref_hash("zqref-alice-reg-taken"), &[REGISTER_REF_TYPE])
+		.await;
+	assert!(kept.is_ok(), "a failed registration on a taken id tag burned the code: {kept:?}");
+
+	let comm =
+		format!(r#"{{"idTag":"{CLUB}","type":"domain","inviteRef":"zqref-alice-comm-taken"}}"#);
+	let (st, b) =
+		send(fx, fx.subject("owner@alice"), Method::POST, "/api/communities", &comm).await;
+	assert!(!st.is_success(), "community created over an existing tenant: {st} {b}");
+	let kept = meta
+		.validate_ref(&ref_hash("zqref-alice-comm-taken"), &[PROFILE_INVITE_REF_TYPE])
+		.await;
+	assert!(
+		kept.is_ok(),
+		"a failed community create on a taken id tag burned the invite: {kept:?}"
+	);
+}
+
+/// A targeted community invite is refused to any other creator, and the refusal gives
+/// the invite back.
+#[tokio::test]
+async fn community_invite_bound_to_target() {
+	use cloudillo::hasher::ref_hash;
+	use cloudillo::meta_adapter::{CreateRefOptions, PROFILE_INVITE_REF_TYPE};
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let opts = CreateRefOptions {
+		typ: PROFILE_INVITE_REF_TYPE.into(),
+		count: Some(1),
+		params: Some("target=zqm-invitee.test".into()),
+		..Default::default()
+	};
+	let meta = &fx.app.meta_adapter;
+	meta.create_ref(fx.tenants.alice.tn_id, "zqref-alice-comm-target", &opts)
+		.await
+		.unwrap();
+	let body = r#"{"idTag":"zqm-sj10.test","type":"domain","inviteRef":"zqref-alice-comm-target"}"#;
+	let (st, b) = send(fx, fx.subject("owner@alice"), Method::POST, "/api/communities", body).await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "a non-target used a targeted invite: {b}");
+	let kept = meta
+		.validate_ref(&ref_hash("zqref-alice-comm-target"), &[PROFILE_INVITE_REF_TYPE])
+		.await;
+	assert!(kept.is_ok(), "the refused invite was burned: {kept:?}");
+}
+
+/// An app domain whose certificate another tenant holds cannot be taken over: the cert
+/// upsert refuses it and leaves the holder's row. (Registration's `"used"` check runs inside
+/// `verify_register_data` after recursive DNS lookups the fixture cannot make; it reads the
+/// same `read_cert_by_domain` this pins.)
+#[tokio::test]
+async fn app_domain_held_by_another_tenant() {
+	use cloudillo::auth_adapter::CertData;
+	use cloudillo::error::Error;
+	use cloudillo::types::Timestamp;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let auth = &fx.app.auth_adapter;
+	let cert = |tn_id, id_tag: &str| CertData {
+		tn_id,
+		id_tag: id_tag.into(),
+		domain: "zqm-sj04-app.example".into(),
+		cert: "zqm-cert".into(),
+		key: "zqm-key".into(),
+		expires_at: Timestamp::from_now(86_400),
+		last_renewal_attempt_at: None,
+		last_renewal_error: None,
+		failure_count: 0,
+		notified_at: None,
+	};
+	auth.create_cert(&cert(fx.tenants.trash.tn_id, TRASH)).await.unwrap();
+	let taken = auth.create_cert(&cert(fx.tenants.club.tn_id, CLUB)).await;
+	assert!(matches!(taken, Err(Error::Conflict(_))), "club took trash's app domain: {taken:?}");
+	let holder = auth.read_cert_by_domain("zqm-sj04-app.example").await.unwrap();
+	assert_eq!(holder.tn_id, fx.tenants.trash.tn_id, "the holder's cert row was replaced");
+}
+
+/// Sign out everywhere: a denied caller leaves `sessions_valid_after` alone; the owner's
+/// call cuts its older sessions, the scoped `file:` tokens minted from them and, on the next
+/// re-check, an open bus socket. Share links and API keys survive.
+#[tokio::test]
+async fn sign_out_everywhere() {
+	use cloudillo::auth_adapter::{AccessToken, AuthCtx};
+	use cloudillo::types::Timestamp;
+	use cloudillo::websocket::ws_bus_recheck;
+
+	async fn mint_old(fx: &Fixture, scope: Option<&str>) -> String {
+		let claims = AccessToken {
+			iss: ALICE,
+			sub: None,
+			scope,
+			r: Some("leader"),
+			h: None,
+			exp: Timestamp::from_now(600),
+			auth_time: Some(Timestamp(Timestamp::now().0 - 10)),
+		};
+		let alice = fx.tenants.alice.tn_id;
+		fx.app
+			.auth_adapter
+			.create_access_token(alice, &claims)
+			.await
+			.unwrap()
+			.into_string()
+	}
+
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let owner_ctx = |auth_time: i64| AuthCtx {
+		tn_id: alice,
+		id_tag: ALICE.into(),
+		roles: vec![Box::from("leader")].into(),
+		scope: None,
+		anonymous: false,
+		hat: None,
+		exp: Some(Timestamp::from_now(600)),
+		auth_time: Some(Timestamp(auth_time)),
+	};
+	let cutoff = || async {
+		fx.app.auth_adapter.get_sessions_valid_after(alice).await.unwrap().map(|t| t.0)
+	};
+	let uri = "/api/auth/logout";
+	let body = r#"{"everywhere":true}"#;
+
+	let before = cutoff().await;
+	for name in ["follower@alice.test", "sharelink-r@alice", "owner-scoped-r@alice"] {
+		let (st, b) = send(fx, fx.subject(name), Method::POST, uri, body).await;
+		assert_eq!(status_class(st), Actual::Deny, "{name} signs out everywhere: {st} {b}");
+	}
+	assert_eq!(cutoff().await, before, "a denied caller moved sessions_valid_after");
+
+	let root = crate::objects::canon_root(ALICE);
+	let meta = format!("/api/files/{root}/metadata");
+	let old_session = mint_old(fx, None).await;
+	let old_scoped = mint_old(fx, Some(&format!("file:{root}:R"))).await;
+	let old_ctx = owner_ctx(Timestamp::now().0 - 10);
+	let bus_live = |ctx: AuthCtx| async move { ws_bus_recheck(&fx.app, &ctx, ALICE)().await };
+	assert!(bus_live(old_ctx.clone()).await.is_ok(), "bus refused before the cutoff");
+
+	let (st, b) = send(fx, fx.subject("owner@alice"), Method::POST, uri, body).await;
+	assert!(st.is_success(), "owner signs out everywhere: {st} {b}");
+	assert!(cutoff().await.is_some(), "sessions_valid_after not set");
+
+	for (what, tok) in [("session", &old_session), ("scoped file token", &old_scoped)] {
+		let (st, b) = call(&fx.api, req(ALICE, Method::GET, &meta, Some(tok), Body::empty())).await;
+		assert_eq!(st, StatusCode::UNAUTHORIZED, "pre-cutoff owner {what} survived: {b}");
+	}
+	for name in ["sharelink-r@alice", "apikey-file@alice"] {
+		let tok = bearer(fx.subject(name));
+		let (st, b) = call(&fx.api, req(ALICE, Method::GET, &meta, tok, Body::empty())).await;
+		assert!(st.is_success(), "{name} was cut by sign out everywhere: {st} {b}");
+	}
+	let closed = bus_live(old_ctx).await;
+	assert!(matches!(closed, Err((4401, _))), "open bus socket not closed: {closed:?}");
+	let fresh = bus_live(owner_ctx(Timestamp::now().0)).await;
+	assert!(fresh.is_ok(), "a post-cutoff bus socket was closed: {fresh:?}");
+
+	// The shared fixture's `owner@alice` session predates the cutoff: lift it for later tests.
+	fx.app.auth_adapter.set_sessions_valid_after(alice, Timestamp(0)).await.unwrap();
+}
+
+/// The trash owner changes its own password (and back); a member cannot. Setting the password
+/// from a welcome link consumes it; completing onboarding accepts only the tenant's own
+/// welcome ref and deletes the tenant's welcome refs, ending the onboarding passkey exemption.
 #[tokio::test]
 async fn password_and_onboarding() {
+	use cloudillo::auth_adapter::AccessToken;
 	use cloudillo::error::{Error, codes};
 	use cloudillo::meta_adapter::{CreateRefOptions, WELCOME_REF_TYPE};
 	use cloudillo::types::Timestamp;
@@ -1017,13 +1248,84 @@ async fn password_and_onboarding() {
 	)
 	.await;
 	assert_eq!(status_class(st), Actual::Deny, "a member changes the owner's password: {st} {b}");
-	let (st, b) = send(fx, owner, Method::POST, uri, &change(PASSWORD, "zqm-pass-9999")).await;
-	assert!(st.is_success(), "owner changes its password: {st} {b}");
-	let (st, b) = send(fx, owner, Method::POST, uri, &change("zqm-pass-9999", PASSWORD)).await;
-	assert!(st.is_success(), "owner restores its password: {st} {b}");
 
-	let welcome =
-		|| CreateRefOptions { typ: WELCOME_REF_TYPE.into(), count: Some(1), ..Default::default() };
+	// The change cuts older owner sessions and scoped tokens and returns a fresh
+	// session — plus a re-minted remembered key when the device says it holds one.
+	let trash = fx.tenants.trash.tn_id;
+	let mint = |scope: Option<&'static str>| async move {
+		let claims = AccessToken {
+			iss: TRASH,
+			sub: None,
+			scope,
+			r: if scope.is_none() { Some("leader") } else { None },
+			h: None,
+			exp: Timestamp::from_now(600),
+			auth_time: Some(Timestamp(Timestamp::now().0 - 10)),
+		};
+		let tok = fx.app.auth_adapter.create_access_token(trash, &claims).await.unwrap();
+		tok.into_string()
+	};
+	let old_owner = mint(None).await;
+	let owner_scoped = mint(Some("file:f1~zqm-trash-cut:R")).await;
+	// A remembered-device key dies with the change; a user-created key survives.
+	let key = |name: &'static str| async move {
+		let opts = cloudillo::auth_adapter::CreateApiKeyOptions {
+			name: Some(name),
+			scopes: None,
+			expires_at: None,
+		};
+		fx.app.auth_adapter.create_api_key(trash, opts).await.unwrap().info.key_id
+	};
+	let remembered = key("zqm-remembered").await;
+	let kind = cloudillo::auth_adapter::API_KEY_KIND_REMEMBER;
+	fx.app.auth_adapter.set_api_key_kind(trash, remembered, kind).await.unwrap();
+	let user_key = key("zqm-user-key").await;
+	fx.app
+		.settings
+		.set(trash, "auth.remember_days", SettingValue::Int(1), &["SADM"])
+		.await
+		.unwrap();
+	let body = r#"{"currentPassword":"PW","newPassword":"zqm-pass-9999","remember":true}"#;
+	let body = body.replace("PW", PASSWORD);
+	let (st, b) = send(fx, owner, Method::POST, uri, &body).await;
+	assert!(st.is_success(), "owner changes its password: {st} {b}");
+	let fresh = find_str(&b, "token").expect("fresh token");
+	assert!(find_str(&b, "apiKey").is_some(), "no re-minted remembered key: {b}");
+	let gone = fx.app.auth_adapter.read_api_key(trash, remembered).await;
+	assert!(gone.is_err(), "the remembered key survived the password change");
+	fx.app
+		.auth_adapter
+		.read_api_key(trash, user_key)
+		.await
+		.expect("user key survives");
+	fx.app.auth_adapter.delete_api_key(trash, user_key).await.unwrap();
+	fx.app.settings.delete(trash, "auth.remember_days").await.unwrap();
+	let file = "/api/files/f1~zqm-trash-cut/versions";
+	for (m, path) in [(Method::GET, file), (Method::POST, "/api/auth/session/renew")] {
+		let r = req(TRASH, m.clone(), path, Some(old_owner.as_str()), Body::from("{}"));
+		let (st, b) = call(&fx.api, r).await;
+		assert_eq!(st, StatusCode::UNAUTHORIZED, "pre-change owner session {m} {path}: {b}");
+	}
+	// A scoped token without a ref is the owner's own (iframe/app), so it is cut too; share
+	// links survive (`sign_out_everywhere`).
+	let (st, b) =
+		call(&fx.api, req(TRASH, Method::GET, file, Some(&owner_scoped), Body::empty())).await;
+	assert_eq!(st, StatusCode::UNAUTHORIZED, "a pre-change owner scoped token survived: {b}");
+	let r =
+		req(TRASH, Method::POST, uri, Some(&fresh), Body::from(change("zqm-pass-9999", PASSWORD)));
+	let (st, b) = call(&fx.api, r).await;
+	assert!(st.is_success(), "owner restores its password with the fresh token: {st} {b}");
+	// The shared fixture's `owner@trash` session predates the cutoff: lift it for later tests.
+	fx.app.auth_adapter.set_sessions_valid_after(trash, Timestamp(0)).await.unwrap();
+
+	// Expiring like `send_welcome_email`'s: only an unexpired welcome ref opens the onboarding
+	// passkey exemption.
+	let welcome = || CreateRefOptions {
+		typ: WELCOME_REF_TYPE.into(),
+		count: Some(1),
+		expires_at: Some(Timestamp::from_now(86_400)),
+		..Default::default()
+	};
 	let meta = &fx.app.meta_adapter;
 	meta.create_ref(fx.tenants.trash.tn_id, "zqref-trash-welcome", &welcome())
 		.await
@@ -1034,19 +1336,68 @@ async fn password_and_onboarding() {
 	let done = "/api/onboarding/complete";
 	let (st, b) = send(fx, owner, Method::POST, done, r#"{"refId":"zqref-club-onboard"}"#).await;
 	assert_eq!(st, StatusCode::FORBIDDEN, "another tenant's welcome ref: {b}");
-	let kept = meta.validate_ref("zqref-club-onboard", &[WELCOME_REF_TYPE]).await;
+	let kept = meta
+		.validate_ref(&cloudillo::hasher::ref_hash("zqref-club-onboard"), &[WELCOME_REF_TYPE])
+		.await;
 	assert!(kept.is_ok(), "the foreign welcome ref was consumed");
-	let (st, b) = send(fx, owner, Method::POST, done, r#"{"refId":"zqref-trash-welcome"}"#).await;
-	assert!(st.is_success(), "owner completes onboarding: {st} {b}");
-	let gone = meta.validate_ref("zqref-trash-welcome", &[WELCOME_REF_TYPE]).await;
-	assert!(matches!(gone, Err(Error::RefUsed)), "the welcome ref survived onboarding");
+	// The first password set from the welcome link consumes it.
+	let body = r#"{"refId":"zqref-trash-welcome","newPassword":"zqm-pass-9999"}"#;
+	let r = req(TRASH, Method::POST, "/api/auth/password/set", None, Body::from(body));
+	let (st, b) = call(&fx.api, r).await;
+	assert!(st.is_success(), "owner sets its password from the welcome link: {st} {b}");
+	let fresh = find_str(&b, "token").expect("fresh token");
+	let gone = meta
+		.validate_ref(&cloudillo::hasher::ref_hash("zqref-trash-welcome"), &[WELCOME_REF_TYPE])
+		.await;
+	assert!(matches!(gone, Err(Error::RefUsed)), "the welcome ref survived the password set");
+	let r =
+		req(TRASH, Method::POST, uri, Some(&fresh), Body::from(change("zqm-pass-9999", PASSWORD)));
+	let (st, b) = call(&fx.api, r).await;
+	assert!(st.is_success(), "owner restores its password with the fresh token: {st} {b}");
+	fx.app.auth_adapter.set_sessions_valid_after(trash, Timestamp(0)).await.unwrap();
+	// Onboarding exemption: while the (used) welcome ref is unexpired, the account's own
+	// session mints a passkey challenge without `reauth`; PATCH cannot stretch the ref.
+	// Only from a fresh session (`auth_time` within 10 minutes): an unfinished onboarding keeps
+	// its ref for 30 days.
+	let challenge = "/api/auth/passkeys/challenge";
+	let session = |age: i64| {
+		let claims = AccessToken {
+			iss: TRASH,
+			sub: None,
+			scope: None,
+			r: Some("leader"),
+			h: None,
+			exp: Timestamp::from_now(600),
+			auth_time: Some(Timestamp(Timestamp::now().0 - age)),
+		};
+		async move { fx.app.auth_adapter.create_access_token(trash, &claims).await.unwrap() }
+	};
+	let fresh = session(0).await;
+	let r = req(TRASH, Method::POST, challenge, Some(&fresh), Body::from("{}"));
+	let (st, b) = call(&fx.api, r).await;
+	assert!(st.is_success(), "onboarding owner gets a challenge without re-auth: {st} {b}");
+	let stale = session(1200).await;
+	let r = req(TRASH, Method::POST, challenge, Some(&stale), Body::from("{}"));
+	let (st, b) = call(&fx.api, r).await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "stale onboarding session skipped re-auth: {b}");
+	let patch = r#"{"expiresAt":"2099-01-01T00:00:00Z","count":5}"#;
+	let (st, b) =
+		send(fx, owner, Method::PATCH, &crate::ref_url("zqref-trash-welcome"), patch).await;
+	assert!(!st.is_success(), "owner extends its welcome ref: {st} {b}");
+	let kept = meta
+		.get_ref(trash, &cloudillo::hasher::ref_hash("zqref-trash-welcome"))
+		.await
+		.unwrap()
+		.expect("welcome ref");
+	assert_eq!(kept.count, Some(0), "PATCH changed the welcome ref's count");
 	// A used and an expired ref are told apart: 410 with `E-REF-USED` / `E-REF-EXPIRED`.
-	// Re-completing onboarding is idempotent (204), so the codes are probed on password set.
 	let expired = CreateRefOptions { expires_at: Some(Timestamp(1)), ..welcome() };
 	meta.create_ref(fx.tenants.trash.tn_id, "zqref-trash-expired", &expired)
 		.await
 		.unwrap();
-	let stale = meta.validate_ref("zqref-trash-expired", &[WELCOME_REF_TYPE]).await;
+	let stale = meta
+		.validate_ref(&cloudillo::hasher::ref_hash("zqref-trash-expired"), &[WELCOME_REF_TYPE])
+		.await;
 	assert!(matches!(stale, Err(Error::RefExpired)), "expired ref: {stale:?}");
 	for (ref_id, code) in [
 		("zqref-trash-welcome", codes::REF_USED),
@@ -1058,8 +1409,23 @@ async fn password_and_onboarding() {
 		assert_eq!(st, StatusCode::GONE, "{ref_id}: {b}");
 		assert_eq!(b["error"]["code"], code, "{ref_id}: {b}");
 	}
+	// Finish after the ref is used succeeds for the account itself and deletes its welcome refs,
+	// closing the exemption; a retried Finish finds no ref (403, the shell only logs it).
+	let (st, b) = send(fx, owner, Method::POST, done, r#"{"refId":"zqref-trash-welcome"}"#).await;
+	assert!(st.is_success(), "owner completes onboarding with its used welcome ref: {st} {b}");
+	let gone = meta
+		.get_ref(trash, &cloudillo::hasher::ref_hash("zqref-trash-welcome"))
+		.await
+		.unwrap();
+	assert!(gone.is_none(), "onboarding/complete kept the welcome ref");
+	let (st, b) = send(fx, owner, Method::POST, done, r#"{"refId":"zqref-trash-welcome"}"#).await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "retried Finish: {b}");
+	let fresh = session(0).await;
+	let r = req(TRASH, Method::POST, challenge, Some(&fresh), Body::from("{}"));
+	let (st, b) = call(&fx.api, r).await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "challenge without re-auth after onboarding: {b}");
 
-	// MG-458..460, MG-496..499: the tenant's own welcome ref is the account's to retire, not a
+	// MG-458..460, MG-496..499: the tenant's own welcome ref is the account's to finish with, not a
 	// visitor's, a link's, an `idp_` key's or a narrowed session's that names the tenant.
 	// SADM visiting another tenant (`is_tenant_self` admits it, `is_tenant_account` does not)
 	// has no fixture subject: SADM sessions here live on `admin` only.
@@ -1077,13 +1443,24 @@ async fn password_and_onboarding() {
 	] {
 		let (st, b) = send(fx, fx.subject(n), Method::POST, done, body).await;
 		assert_eq!(status_class(st), Actual::Deny, "{n} completes alice's onboarding: {st} {b}");
-		let kept = meta.validate_ref("zqref-alice-onboard", &[WELCOME_REF_TYPE]).await;
+		let kept = meta
+			.validate_ref(&cloudillo::hasher::ref_hash("zqref-alice-onboard"), &[WELCOME_REF_TYPE])
+			.await;
 		assert!(kept.is_ok(), "{n} burned alice's welcome ref");
 	}
 	let (st, b) = send(fx, fx.subject("owner@alice"), Method::POST, done, body).await;
 	assert!(st.is_success(), "alice completes onboarding: {st} {b}");
-	let gone = meta.validate_ref("zqref-alice-onboard", &[WELCOME_REF_TYPE]).await;
-	assert!(matches!(gone, Err(Error::RefUsed)), "alice's welcome ref survived onboarding");
+	let gone = meta
+		.get_ref(fx.tenants.alice.tn_id, &cloudillo::hasher::ref_hash("zqref-alice-onboard"))
+		.await
+		.unwrap();
+	assert!(gone.is_none(), "onboarding/complete kept alice's welcome ref");
+	// That also deleted the fixture's `zqref-alice-welcome` (MG-308..312 use it): re-seed it as
+	// main.rs does, with no expiry, so it never opens the passkey exemption (MG-327 stays Deny).
+	let seed = CreateRefOptions { typ: WELCOME_REF_TYPE.into(), ..Default::default() };
+	meta.create_ref(fx.tenants.alice.tn_id, "zqref-alice-welcome", &seed)
+		.await
+		.unwrap();
 }
 
 /// The account's address book, calendar and push subscription: created, edited and removed by
@@ -1170,7 +1547,12 @@ async fn idp_activate_never_burns_a_foreign_ref() {
 	let (st, b) = activate("zqref-unknown").await;
 	let unknown = !st.is_success();
 	let (st2, b2) = activate("zqref-club-activate").await;
-	let kept = meta.validate_ref("zqref-club-activate", &[IDP_ACTIVATION_REF_TYPE]).await;
+	let kept = meta
+		.validate_ref(
+			&cloudillo::hasher::ref_hash("zqref-club-activate"),
+			&[IDP_ACTIVATION_REF_TYPE],
+		)
+		.await;
 	fx.app.settings.delete(alice, "idp.enabled").await.unwrap();
 	assert!(unknown, "an unknown activation ref: {st} {b}");
 	assert_eq!(st2, StatusCode::FORBIDDEN, "another tenant's activation ref: {b2}");
@@ -1363,7 +1745,10 @@ async fn suspension_expiry_and_mfa() {
 	let kept = fx
 		.app
 		.meta_adapter
-		.validate_ref("zqref-susp-welcome", &[cloudillo::meta_adapter::WELCOME_REF_TYPE])
+		.validate_ref(
+			&cloudillo::hasher::ref_hash("zqref-susp-welcome"),
+			&[cloudillo::meta_adapter::WELCOME_REF_TYPE],
+		)
 		.await;
 	assert!(kept.is_ok(), "set-password without code burned the ref");
 	let (st, b) = new_login().await;
@@ -1371,11 +1756,19 @@ async fn suspension_expiry_and_mfa() {
 	let (st, b) = set(Some(wrong)).await;
 	assert_eq!(status_class(st), Actual::Deny, "set-password with wrong code: {st} {b}");
 	let next = totp::code_at_time(&secret, now + 30).unwrap();
+	// A login with the old password parked at the MFA step before the reset
+	let pending = mfa_step().await;
 	let (st, b) = set(Some(&next)).await;
-	assert!(find_str(&b, "token").is_some(), "set-password with code: {st} {b}");
+	let set_session =
+		find_str(&b, "token").unwrap_or_else(|| panic!("set-password with code: {st} {b}"));
+	// ...is dropped by it (410), never finished into a session newer than the cutoff
+	let (st, b) = mfa_code(pending, wrong.into()).await;
+	assert_eq!(st.as_u16(), 410, "a pre-reset MFA login survived the reset: {b}");
 
-	// Per-token cap: 5 wrong codes spend the token (410); there is no per-account lockout (the
-	// per-IP ban caps guessing), so a fresh token still takes a correct code.
+	// Per-token cap: 5 wrong codes spend the token (410), and a fresh token still takes a correct
+	// code. Per-account lock: 10 failed codes in an hour, counted across tokens and
+	// paths (the wrong login code, the wrong set-password code and the replayed code above
+	// count), lock every code check with 429, even for a correct code.
 	fx.app.auth_adapter.clear_totp(tn).await.unwrap();
 	fx.app.auth_adapter.enroll_totp(tn, &secret, 0).await.unwrap();
 	let new_step = || async {
@@ -1394,6 +1787,44 @@ async fn suspension_expiry_and_mfa() {
 	let code = totp::code_at_time(&secret, Timestamp::now().0).unwrap();
 	let (st, b) = mfa_code(new_step().await, code).await;
 	assert!(find_str(&b, "token").is_some(), "correct code after a spent token: {st} {b}");
+	// 8 failed codes so far (1 wrong + 1 set-password + 1 replayed + 5 wrong); 2 more lock
+	let tok = new_step().await;
+	for i in 9..=10 {
+		let (st, b) = mfa_code(tok.clone(), wrong.into()).await;
+		assert_eq!(st.as_u16(), 403, "wrong MFA code #{i}: {st} {b}");
+	}
+	let code = totp::code_at_time(&secret, Timestamp::now().0).unwrap();
+	let (st, b) = mfa_code(new_step().await, code).await;
+	assert_eq!(st.as_u16(), 429, "MFA step after 10 wrong codes: {st} {b}");
+	// The lock holds on the other code paths too: a reset link (from any IP) and the session's
+	// own TOTP removal. A refused set-password keeps its link.
+	let pw_ref = cloudillo::meta_adapter::CreateRefOptions {
+		typ: cloudillo::meta_adapter::PASSWORD_REF_TYPE.into(),
+		count: Some(1),
+		..Default::default()
+	};
+	fx.app.meta_adapter.create_ref(tn, "zqref-susp-pw", &pw_ref).await.unwrap();
+	let code = totp::code_at_time(&secret, Timestamp::now().0).unwrap();
+	let body =
+		format!(r#"{{"refId":"zqref-susp-pw","newPassword":"zqm-new-1111","code":"{code}"}}"#);
+	let (st, b) = post("/api/auth/password/set", body).await;
+	assert_eq!(st.as_u16(), 429, "set-password past the TOTP lock: {b}");
+	assert_eq!(b["error"]["details"]["level"], "account", "not the account lock: {b}");
+	let kept = fx
+		.app
+		.meta_adapter
+		.validate_ref(
+			&cloudillo::hasher::ref_hash("zqref-susp-pw"),
+			&[cloudillo::meta_adapter::PASSWORD_REF_TYPE],
+		)
+		.await;
+	assert!(kept.is_ok(), "a locked set-password burned the link");
+	let body = format!(r#"{{"code":"{code}"}}"#);
+	let r = req(susp, Method::DELETE, "/api/auth/totp", Some(&set_session), Body::from(body));
+	let (st, b) = call(&fx.api, r).await;
+	assert_eq!(st.as_u16(), 429, "TOTP removal past the lock: {b}");
+	assert_eq!(b["error"]["details"]["level"], "account", "not the account lock: {b}");
+	assert!(fx.app.auth_adapter.get_totp(tn).await.unwrap().is_some(), "TOTP removed while locked");
 
 	// SADM reset: the new password alone logs in again.
 	let (st, b) = admin(Method::POST, "/mfa/reset", "").await;
@@ -1401,6 +1832,63 @@ async fn suspension_expiry_and_mfa() {
 	let body = format!(r#"{{"idTag":"{susp}","password":"zqm-new-0000"}}"#);
 	let (st, b) = post("/api/auth/login", body).await;
 	assert!(find_str(&b, "token").is_some(), "login after reset: {st} {b}");
+}
+
+/// Password-reset links are capped per (tenant, IP) at 3 an hour and per tenant at 20 a
+/// day; a refused request still answers 200. A new link replaces the same IP's previous one, so
+/// the test counts the distinct links ever issued.
+#[tokio::test]
+async fn password_reset_quota() {
+	use cloudillo::bootstrap::{CreateCompleteTenantOptions, create_complete_tenant};
+	use cloudillo::meta_adapter::{ListRefsOptions, PASSWORD_REF_TYPE};
+	use std::collections::HashSet;
+	use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let host = "zqm-reset-quota.test";
+	let opts = CreateCompleteTenantOptions {
+		id_tag: host,
+		email: Some("zqm-reset@zqm.test"),
+		password: Some(PASSWORD),
+		roles: None,
+		display_name: None,
+		create_acme_cert: false,
+		acme_email: None,
+		app_domain: None,
+		initial_onboarding: None,
+	};
+	let tn = create_complete_tenant(&fx.app, opts).await.unwrap();
+	let mut seen = HashSet::new();
+	let mut ask = async |net: u16| {
+		let body = Body::from(r#"{"email":"zqm-reset@zqm.test"}"#);
+		let mut r = req(host, Method::POST, "/api/auth/password/reset", None, body);
+		let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, net, 0, 0, 0, 0, 1));
+		r.extensions_mut().insert(axum::extract::ConnectInfo(SocketAddr::new(ip, 443)));
+		let (st, b) = call(&fx.api, r).await;
+		assert!(st.is_success(), "reset request from net {net}: {st} {b}");
+		let opts = ListRefsOptions {
+			typ: Some(PASSWORD_REF_TYPE.into()),
+			filter: Some("all".into()),
+			..Default::default()
+		};
+		for r in fx.app.meta_adapter.list_refs(tn, &opts).await.unwrap() {
+			seen.insert(r.ref_id.to_string());
+		}
+		seen.len()
+	};
+	for _ in 0..3 {
+		ask(1).await;
+	}
+	assert_eq!(ask(1).await, 3, "a 4th link in an hour from one IP");
+	// Other IPs still get links, up to the tenant's 20 a day.
+	let mut n = 3;
+	for net in 2..=7 {
+		for _ in 0..3 {
+			n = ask(net).await;
+		}
+	}
+	assert_eq!(n, 20, "the tenant ceiling is not 20 a day");
+	assert_eq!(ask(8).await, 20, "a fresh IP past the tenant ceiling");
 }
 
 /// An admin-gated setting changed at tenant level is audited as `admin.settings.change` with
@@ -1490,6 +1978,46 @@ async fn totp_enroll_needs_password() {
 
 	assert_eq!(status_class(wrong), Actual::Deny, "enroll with a wrong password: {wrong} {wb}");
 	assert!(right.is_success(), "enroll with the password: {right} {rb}");
+}
+
+/// Via `spend_code` alone: wrong codes at the session's TOTP removal reach the account
+/// lock on their own (no login MFA step involved), and past it a correct code gets 429 and
+/// removes nothing. The login-step lock and its hold on these paths are in
+/// `suspension_expiry_and_mfa`.
+#[tokio::test]
+async fn totp_lock_reached_by_code_spending() {
+	use cloudillo::auth::totp;
+	use cloudillo::types::Timestamp;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let host = "zqm-totp-lock.test";
+	let tn = crate::fixture::tenant(&fx.app, host, None).await.tn_id;
+	// Session first: once enrolled, password login stops at the MFA step
+	let body = format!(r#"{{"idTag":"{host}","password":"{PASSWORD}"}}"#);
+	let (st, b) =
+		call(&fx.api, req(host, Method::POST, "/api/auth/login", None, Body::from(body))).await;
+	let token = find_str(&b, "token").unwrap_or_else(|| panic!("login: {st} {b}"));
+	let secret = totp::generate_secret();
+	fx.app.auth_adapter.enroll_totp(tn, &secret, 0).await.unwrap();
+	let remove = |code: String| {
+		let body = Body::from(format!(r#"{{"code":"{code}"}}"#));
+		call(&fx.api, req(host, Method::DELETE, "/api/auth/totp", Some(&token), body))
+	};
+	let now = Timestamp::now().0;
+	let wrong = ["000000", "111111", "222222"]
+		.into_iter()
+		.find(|c| totp::verify(&secret, c, now, None).is_none())
+		.unwrap();
+	// `MFA_LOCK_THRESHOLD` (10) is crate-private
+	for i in 1..=10 {
+		let (st, b) = remove(wrong.into()).await;
+		assert_eq!(st.as_u16(), 403, "wrong removal code #{i}: {st} {b}");
+	}
+	let code = totp::code_at_time(&secret, Timestamp::now().0).unwrap();
+	let (st, b) = remove(code).await;
+	assert_eq!(st.as_u16(), 429, "correct code past the lock: {st} {b}");
+	assert_eq!(b["error"]["details"]["level"], "account", "not the account lock: {b}");
+	assert!(fx.app.auth_adapter.get_totp(tn).await.unwrap().is_some(), "TOTP removed while locked");
 }
 
 /// A share link's subject id is its bearer secret: the `sharing.share.*` audit rows of its
@@ -2165,7 +2693,11 @@ async fn scoped_lifecycle_inside_root() {
 			assert!(st.is_success(), "owner purges {u}: {st} {b}");
 		}
 	}
-	fx.app.meta_adapter.delete_ref(alice, "zqref-p5-folder-w").await.unwrap();
+	fx.app
+		.meta_adapter
+		.delete_ref(alice, &cloudillo::hasher::ref_hash("zqref-p5-folder-w"))
+		.await
+		.unwrap();
 }
 
 /// Two replaces racing on one entry inside a folder scope, by the W native-client key and by a
@@ -2244,7 +2776,11 @@ async fn racing_replace_stays_in_the_entry() {
 		let (st, b) = send(fx, owner, Method::DELETE, &format!("{uri}?permanent=true"), "").await;
 		assert!(st.is_success(), "owner purges {entry}: {st} {b}");
 	}
-	fx.app.meta_adapter.delete_ref(alice, "zqref-race-folder-w").await.unwrap();
+	fx.app
+		.meta_adapter
+		.delete_ref(alice, &cloudillo::hasher::ref_hash("zqref-race-folder-w"))
+		.await
+		.unwrap();
 }
 
 /// An `rfile:` key is never exchanged for a local access token (`apiKey`), and an old-format

@@ -1259,8 +1259,10 @@ pub async fn activate_identity(
 	tn_id: TnId,
 	JsonBody(activate_req): JsonBody<ActivateIdentityRequest>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<IdentityResponse>>)> {
+	// The request carries the link code; refs are keyed by its hash.
+	let ref_hash = cloudillo_types::hasher::ref_hash(&activate_req.ref_id);
 	info!(
-		ref_id = %activate_req.ref_id,
+		ref_hash = %cloudillo_types::hasher::ref_log_id(&ref_hash),
 		"POST /api/idp/activate - Activating identity"
 	);
 
@@ -1273,12 +1275,16 @@ pub async fn activate_identity(
 	))?;
 
 	let ref_err = |e: Error| {
-		warn!(ref_id = %activate_req.ref_id, error = ?e, "Invalid activation ref");
+		warn!(
+			ref_hash = %cloudillo_types::hasher::ref_log_id(&ref_hash),
+			error = ?e,
+			"Invalid activation ref"
+		);
 		e
 	};
 	let (ref_tn_id, _ref_id_tag, ref_data) = app
 		.meta_adapter
-		.validate_ref(&activate_req.ref_id, &[IDP_ACTIVATION_REF_TYPE])
+		.validate_ref(&ref_hash, &[IDP_ACTIVATION_REF_TYPE])
 		.await
 		.map_err(ref_err)?;
 
@@ -1291,7 +1297,7 @@ pub async fn activate_identity(
 		return Err(Error::PermissionDenied);
 	}
 	app.meta_adapter
-		.use_ref(&activate_req.ref_id, &[IDP_ACTIVATION_REF_TYPE])
+		.use_ref(&ref_hash, &[IDP_ACTIVATION_REF_TYPE])
 		.await
 		.map_err(ref_err)?;
 

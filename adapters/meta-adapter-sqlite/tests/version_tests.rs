@@ -5,6 +5,8 @@
 //! pending-row purge, version names, authorship and manual version delete.
 #![allow(clippy::panic, clippy::expect_used, clippy::unwrap_used)]
 
+mod common;
+
 use std::sync::Arc;
 
 use cloudillo_meta_adapter_sqlite::MetaAdapterSqlite;
@@ -21,9 +23,7 @@ const TN: TnId = TnId(1);
 async fn create_test_adapter() -> (MetaAdapterSqlite, TempDir) {
 	let temp_dir = TempDir::new().expect("Failed to create temp directory");
 	let worker_pool = Arc::new(WorkerPool::new(1, 1, 1));
-	let adapter = MetaAdapterSqlite::new(worker_pool, temp_dir.path())
-		.await
-		.expect("Failed to create adapter");
+	let adapter = common::new_adapter(worker_pool, temp_dir.path()).await;
 	adapter.create_tenant(TN, "alice").await.expect("create tenant");
 	(adapter, temp_dir)
 }

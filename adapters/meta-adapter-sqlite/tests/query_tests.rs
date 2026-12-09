@@ -6,6 +6,8 @@
 //! Tests querying and filtering metadata
 #![allow(clippy::panic, clippy::expect_used, clippy::unwrap_used)]
 
+mod common;
+
 use cloudillo_meta_adapter_sqlite::MetaAdapterSqlite;
 use cloudillo_types::meta_adapter::{
 	Action, CreateFile, FileStatus, ListActionOptions, ListFileOptions, ListTaskOptions,
@@ -23,9 +25,7 @@ async fn create_test_adapter() -> (MetaAdapterSqlite, TempDir) {
 	// Create a simple worker pool for the adapter
 	let worker_pool = Arc::new(WorkerPool::new(1, 1, 1));
 
-	let adapter = MetaAdapterSqlite::new(worker_pool, temp_dir.path())
-		.await
-		.expect("Failed to create adapter");
+	let adapter = common::new_adapter(worker_pool, temp_dir.path()).await;
 
 	(adapter, temp_dir)
 }

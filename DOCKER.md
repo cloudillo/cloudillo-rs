@@ -34,11 +34,22 @@ sudo mkdir -p /var/vol/cloudillo
 sudo chown -R 10001:10001 /var/vol/cloudillo
 ```
 
+Create the encryption key (required, see `SECRET_KEY` below) outside the data directory, and back
+it up separately:
+
+```bash
+sudo mkdir -p /etc/cloudillo
+openssl rand -base64 32 | sudo tee /etc/cloudillo/secret.key >/dev/null
+sudo chown 10001:10001 /etc/cloudillo/secret.key && sudo chmod 400 /etc/cloudillo/secret.key
+```
+
 Start the container:
 
 ```bash
 docker run -d --name cloudillo \
   -v /var/vol/cloudillo:/cloudillo/data \
+  -v /etc/cloudillo/secret.key:/run/secrets/cloudillo_key:ro \
+  -e SECRET_KEY_FILE=/run/secrets/cloudillo_key \
   -p 443:443 -p 80:80 \
   -e LOCAL_ADDRESS=1.2.3.4 \
   -e BASE_ID_TAG=agatha.example.com \
@@ -62,10 +73,12 @@ services:
     container_name: cloudillo
     volumes:
       - /var/vol/cloudillo:/cloudillo/data
+      - /etc/cloudillo/secret.key:/run/secrets/cloudillo_key:ro
     ports:
       - "443:443"
       - "80:80"
     environment:
+      SECRET_KEY_FILE: "/run/secrets/cloudillo_key"
       LOCAL_ADDRESS: "1.2.3.4"
       BASE_ID_TAG: "agatha.example.com"
       BASE_APP_DOMAIN: "agatha.example.com"
@@ -120,6 +133,8 @@ skipped). The proxy terminates TLS and forwards every path with the original `Ho
 ```bash
 docker run -d --name cloudillo \
   -v /var/vol/cloudillo:/cloudillo/data \
+  -v /etc/cloudillo/secret.key:/run/secrets/cloudillo_key:ro \
+  -e SECRET_KEY_FILE=/run/secrets/cloudillo_key \
   -p 127.0.0.1:1443:1443 \
   -e MODE=proxy \
   -e LISTEN=0.0.0.0:1443 \
@@ -131,6 +146,10 @@ docker run -d --name cloudillo \
 ```
 
 The image defaults to `LISTEN=0.0.0.0:443`, so set it explicitly as above.
+
+The client IP is the **rightmost** `X-Forwarded-For` entry, the one your proxy appended, so a
+client cannot forge it by sending its own header. With more than one proxy in the chain, set
+`TRUSTED_PROXY_HOPS` to their number.
 
 Every tenant needs a certificate for two names: `<id_tag>` (the app) and `cl-o.<id_tag>` (the
 API). Tenants are created at runtime (registration, communities), so let the proxy obtain
@@ -219,6 +238,8 @@ docker run -d --name cloudillo \
   -v /var/vol/cloudillo:/cloudillo/data \
   -p 127.0.0.1:1443:1443 \
   -p 127.0.0.1:1080:1080 \
+  -v /etc/cloudillo/secret.key:/run/secrets/cloudillo_key:ro \
+  -e SECRET_KEY_FILE=/run/secrets/cloudillo_key \
   -e MODE=stream-proxy \
   -e PROXY_PROTOCOL=127.0.0.1,172.16.0.0/12 \
   -e LISTEN=0.0.0.0:1443 \
@@ -261,23 +282,27 @@ for Cloudillo's names to `http://127.0.0.1:1080` with an ordinary `http` block.
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `MODE` | Server mode: `standalone`, `proxy`, or `stream-proxy` | `standalone` |
+| `TRUSTED_PROXY_HOPS` | Number of reverse proxies in front of Cloudillo (`proxy` mode only). The client IP is the `X-Forwarded-For` entry this many places from the right; entries further left are client-supplied and ignored. Set it to 2 when, for example, a CDN sits in front of your proxy | `1` |
 | `PROXY_PROTOCOL` | Comma-separated IPs/CIDRs of the trusted proxies, e.g. `127.0.0.1,172.16.0.0/12`: only they may connect, and each connection must carry a PROXY protocol v1/v2 header (`stream-proxy` only; nginx `proxy_protocol on;`, HAProxy `send-proxy-v2`). Without it, `stream-proxy` sees the proxy's IP — forwarding headers are never trusted in that mode | - |
 | `LISTEN` | HTTPS bind address (plain HTTP in proxy mode) | `0.0.0.0:443` in the image (`0.0.0.0:1443` outside it) |
 | `LISTEN_HTTP` | HTTP bind address for ACME challenges; `none` disables it; not started in proxy mode | `0.0.0.0:80` in the image (`0.0.0.0:1080` outside it) |
 | `LOCAL_ADDRESS` | Comma-separated IP addresses this node serves | - |
 | `BASE_ID_TAG` | ID tag for the initial admin user (**required**) | - |
 | `BASE_APP_DOMAIN` | App domain for the admin user | Same as `BASE_ID_TAG` |
-| `BASE_PASSWORD` | Password for the initial admin user | - |
+| `BASE_PASSWORD` | Password for the initial admin user. Read only on the first start, when the admin user is created; unset it afterwards so the password does not linger in `docker inspect` or `/proc/<pid>/environ` | - |
 | `ACME_EMAIL` | Email for Let's Encrypt registration; ignored in proxy mode | - |
 | `DATA_DIR` | Blob storage directory | `./data` (`/cloudillo/data` in the image) |
 | `DB_DIR` | Database directory (SQLite + redb) | `./data` (`/cloudillo/data` in the image) |
 | `BACKUP_DIR` | Backup snapshot directory (see [Backup and Restore](#backup-and-restore)) | `$DATA_DIR/backup` (`/cloudillo/data/backup` in the image) |
-| `SECRET_KEY` | Key for encryption at rest: base64 of exactly 32 bytes, e.g. `openssl rand -base64 32`. Encrypts profile signing keys, TLS and proxy-site certificate keys, TOTP secrets, the JWT secret, the ACME account, IdP API keys and secret settings (SMTP password). The first start with a key encrypts existing plaintext; a wrong key, or encrypted data without a key, refuses to start. Never generated — back it up (see [Backup and Restore](#backup-and-restore)). Unset = no encryption at rest | - |
+| `SECRET_KEY` | Key for encryption at rest: base64 of exactly 32 bytes, e.g. `openssl rand -base64 32`. Encrypts profile signing keys, TLS and proxy-site certificate keys, TOTP secrets, the JWT secret, the ACME account, IdP API keys and secret settings (SMTP password). The first start with a key encrypts existing plaintext; a wrong key, or encrypted data without a key, refuses to start. Never generated — back it up (see [Backup and Restore](#backup-and-restore)). **Required:** with neither this nor `SECRET_KEY_FILE` set, startup fails unless `ALLOW_PLAINTEXT_SECRETS=1` | - |
 | `SECRET_KEY_FILE` | Path of a file holding `SECRET_KEY`, e.g. `/run/secrets/cloudillo_key`. Set only one of the two; prefer this one, as an environment variable is visible in `docker inspect` and `/proc/<pid>/environ` | - |
+| `ALLOW_PLAINTEXT_SECRETS` | `1` (exactly) lets the server start without `SECRET_KEY`/`SECRET_KEY_FILE`, storing secrets unencrypted. Development and tests only | - |
 | `DIST_DIR` | Frontend distribution directory | `./dist` (`/cloudillo/dist` in the image) |
 | `RUST_LOG` | Logging level: `trace`, `debug`, `info`, `warn`, `error` | `info` |
 | `DISABLE_CACHE` | Disable caching (set to any value to enable) | - |
 | `ENABLE_DNSSEC` | Validate DNSSEC on federation DNS lookups (set to any value). Requires an upstream resolver that passes DNSSEC records; Docker's embedded DNS `127.0.0.11` and many home routers don't | - |
+| `ALLOW_PRIVATE_FEDERATION` | `1` (exactly) lets federation requests and Web Push deliveries connect to private, loopback, link-local, CGNAT (`100.64.0.0/10`) and ULA (`fc00::/7`) addresses, which are refused otherwise; push endpoints must still be `https`. Development and tests only | - |
+| `ALLOW_UNLIMITED_TOOLS` | `1` (exactly) lets the external tools run on uploads (ffmpeg, ffprobe, pdfinfo, pdftoppm, pdftotext) without `prlimit`, i.e. with no memory or CPU limit. Without it, a host lacking `prlimit` (util-linux; the image ships it) refuses those tools, so video/audio uploads and PDF thumbnails fail and PDFs are not indexed for search. Development and tests only | - |
 
 ### Cloudillo Identity System
 

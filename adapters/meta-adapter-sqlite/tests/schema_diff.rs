@@ -6,8 +6,9 @@
 
 #[path = "../../schema_diff_common.rs"]
 mod common;
+#[path = "common/mod.rs"]
+mod meta_common;
 
-use cloudillo_meta_adapter_sqlite::MetaAdapterSqlite;
 use cloudillo_types::worker::WorkerPool;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -18,7 +19,7 @@ const DB: &str = "meta.db";
 
 async fn open(dir: &TempDir) {
 	let worker = Arc::new(WorkerPool::new(1, 1, 1));
-	MetaAdapterSqlite::new(worker, dir.path()).await.expect("open meta.db");
+	meta_common::new_adapter(worker, dir.path()).await;
 }
 
 #[tokio::test]

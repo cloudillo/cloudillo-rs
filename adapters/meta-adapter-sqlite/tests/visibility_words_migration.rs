@@ -5,7 +5,8 @@
 //! v68: the dropped second-degree rung ('2') becomes Followers ('F').
 #![allow(clippy::panic, clippy::expect_used, clippy::unwrap_used)]
 
-use cloudillo_meta_adapter_sqlite::MetaAdapterSqlite;
+mod common;
+
 use cloudillo_types::worker::WorkerPool;
 use sqlx::sqlite::SqlitePoolOptions;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use tempfile::TempDir;
 
 async fn open(dir: &TempDir) {
 	let worker = Arc::new(WorkerPool::new(1, 1, 1));
-	drop(MetaAdapterSqlite::new(worker, dir.path()).await.expect("open meta.db"));
+	drop(common::new_adapter(worker, dir.path()).await);
 }
 
 #[tokio::test]

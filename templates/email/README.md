@@ -51,6 +51,16 @@ linked with the password alone.
 - `instance_name` - Name of the instance
 - `ip` - IP address the enrollment came from
 
+### Passkey Added (`passkey_added.{html,txt}.hbs`)
+
+Sent when a passkey is registered on the account (`POST /api/auth/passkeys`).
+
+**Variables:**
+- `identity_tag` - User's display name
+- `idTag` - User's id_tag
+- `instance_name` - Name of the instance
+- `ip` - IP address the registration came from
+
 ## Creating New Templates
 
 1. Create both `.html.hbs` and `.txt.hbs` files

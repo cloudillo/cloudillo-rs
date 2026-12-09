@@ -15,11 +15,11 @@ use cloudillo_idp::registration::{IdpRegContent, IdpRegResponse};
 use cloudillo_types::{
 	action_types::CreateAction,
 	meta_adapter::{
-		PROFILE_INVITE_REF_TYPE, ProfileConnectionStatus, ProfileType, UpdateTenantData,
+		PROFILE_INVITE_REF_TYPE, ProfileConnectionStatus, ProfileType, RefData, UpdateTenantData,
 		UpsertProfileFields,
 	},
 	types::{ApiResponse, CommunityProfileResponse, CreateCommunityRequest},
-	utils::derive_name_from_id_tag,
+	utils::{derive_name_from_id_tag, normalize_id_tag},
 };
 
 /// Body of `POST /api/communities`: the community's `idTag` plus the shared
@@ -33,10 +33,58 @@ pub struct PostCommunityBody {
 }
 
 /// POST /api/communities - Create a new community profile (`idTag` in the body)
+/// The invitee id_tag a `profile.invite` ref is bound to (`target=<id_tag>` in its params).
+fn invite_target(params: Option<&str>) -> Option<String> {
+	#[derive(serde::Deserialize)]
+	struct InviteParams {
+		target: Option<String>,
+	}
+	params
+		.and_then(|p| serde_urlencoded::from_str::<InviteParams>(p).ok())
+		.and_then(|p| p.target)
+}
+
 pub async fn post_community(
 	State(app): State<App>,
 	Auth(auth): Auth,
 	JsonBody(body): JsonBody<PostCommunityBody>,
+) -> ClResult<(StatusCode, Json<ApiResponse<CommunityProfileResponse>>)> {
+	// Community creation requires an invite (unless user has SADM role). The invite is
+	// consumed up front, so two concurrent requests cannot both pass on one use, and re-credited
+	// on any later error, even after the tenant was created: the retry resumes it.
+	let is_admin = auth.roles.iter().any(|r| r.as_ref() == "SADM");
+	let invite = if is_admin {
+		None
+	} else {
+		let ref_code = body.community.invite_ref.as_deref().ok_or_else(|| {
+			Error::ValidationError("Community creation requires an invite".into())
+		})?;
+		let (_, _, invite) = app
+			.meta_adapter
+			.use_ref(&cloudillo_types::hasher::ref_hash(ref_code), &[PROFILE_INVITE_REF_TYPE])
+			.await?;
+		Some(invite)
+	};
+	let res = create_community(app.clone(), auth, body, invite.as_ref()).await;
+	if res.is_err()
+		&& let Some(invite) = &invite
+		&& let Err(e) = app.meta_adapter.release_ref(&invite.ref_id).await
+	{
+		warn!(
+			ref_hash = %cloudillo_types::hasher::ref_log_id(&invite.ref_id),
+			error = %e,
+			"Failed to re-credit community invite ref"
+		);
+	}
+	res
+}
+
+/// The body of [`post_community`] after the invite (`invite`, already consumed) is taken.
+async fn create_community(
+	app: App,
+	auth: cloudillo_types::auth_adapter::AuthCtx,
+	body: PostCommunityBody,
+	invite: Option<&RefData>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<CommunityProfileResponse>>)> {
 	#[derive(serde::Serialize)]
 	struct InboxRequest {
@@ -48,15 +96,16 @@ pub async fn post_community(
 	let creator_id_tag = &auth.id_tag;
 	let creator_tn_id = auth.tn_id;
 
-	// Community creation requires an invite (unless user has SADM role)
-	let is_admin = auth.roles.iter().any(|r| r.as_ref() == "SADM");
-	let invite_ref = req.invite_ref.as_deref();
-	if !is_admin {
-		let ref_code = invite_ref.ok_or_else(|| {
-			Error::ValidationError("Community creation requires an invite".into())
-		})?;
-		// Validate ref exists, is correct type, not expired, has remaining uses
-		app.meta_adapter.validate_ref(ref_code, &[PROFILE_INVITE_REF_TYPE]).await?;
+	// A targeted invite (`target=` param, set by `post_invite_community`) is only for its
+	// invitee. Untargeted invites (generic `POST /api/refs` ones) stay open to any holder.
+	if let Some(target) = invite.and_then(|i| invite_target(i.params.as_deref()))
+		&& normalize_id_tag(&target) != normalize_id_tag(creator_id_tag)
+	{
+		warn!(
+			creator = %creator_id_tag,
+			"Community invite used by someone other than its target"
+		);
+		return Err(Error::PermissionDenied);
 	}
 
 	info!(
@@ -89,6 +138,15 @@ pub async fn post_community(
 			"Community id_tag validation failed"
 		);
 		return Err(Error::ValidationError(validation.id_tag_error));
+	}
+	// An app domain already serving another tenant ('used'), or malformed / unresolvable.
+	if !validation.app_domain_error.is_empty() {
+		warn!(
+			community = %id_tag_lower,
+			error = %validation.app_domain_error,
+			"Community app domain validation failed"
+		);
+		return Err(Error::ValidationError(validation.app_domain_error));
 	}
 
 	// 3a. For IDP type, register with identity provider first
@@ -334,14 +392,7 @@ pub async fn post_community(
 		"Creator assigned leader role in community"
 	);
 
-	// 10. Consume the invite ref (if used)
-	if let Some(ref_code) = invite_ref
-		&& let Err(e) = app.meta_adapter.use_ref(ref_code, &[PROFILE_INVITE_REF_TYPE]).await
-	{
-		warn!(error = %e, "Failed to consume invite ref after community creation");
-	}
-
-	// 11. Return response
+	// 10. Return response
 	let response = CommunityProfileResponse {
 		id_tag: id_tag_lower,
 		name: display_name,

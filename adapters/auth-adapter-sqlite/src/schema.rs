@@ -39,7 +39,7 @@ async fn set_db_version(tx: &mut Transaction<'_, Sqlite>, version: i64) -> Resul
 }
 
 // Current schema version - update this when adding new migrations
-const CURRENT_DB_VERSION: i64 = 12;
+const CURRENT_DB_VERSION: i64 = 13;
 
 /// Initialize the database schema and run migrations
 pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -97,6 +97,7 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			totp_last_step INTEGER,
 			suspended_at INTEGER,
 			expires_at INTEGER,
+			sessions_valid_after INTEGER,
 			created_at INTEGER DEFAULT (unixepoch()),
 			updated_at INTEGER DEFAULT (unixepoch()),
 			PRIMARY KEY(tn_id)
@@ -313,6 +314,7 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 		scopes TEXT,
 		expires_at INTEGER,
 		last_used_at INTEGER,
+		kind TEXT NOT NULL DEFAULT 'user',
 		created_at INTEGER DEFAULT (unixepoch()),
 		updated_at INTEGER DEFAULT (unixepoch()),
 		FOREIGN KEY (tn_id) REFERENCES tenants(tn_id) ON DELETE CASCADE
@@ -540,9 +542,22 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			.execute(&mut *tx)
 			.await?;
 		set_db_version(&mut tx, 12).await?;
+		version = 12;
+	}
+
+	// Version 13: per-tenant session cutoff, and the api-key kind (`'remember'` marks the
+	// remembered-device keys that password change/reset and "sign out everywhere" delete)
+	if version == 12 {
+		for alter in [
+			"ALTER TABLE tenants ADD COLUMN sessions_valid_after INTEGER",
+			"ALTER TABLE api_keys ADD COLUMN kind TEXT NOT NULL DEFAULT 'user'",
+		] {
+			sqlx::query(alter).execute(&mut *tx).await?;
+		}
+		set_db_version(&mut tx, 13).await?;
 		#[allow(unused_assignments)]
 		{
-			version = 12;
+			version = 13;
 		}
 	}
 
@@ -600,6 +615,8 @@ mod tests {
 			"ALTER TABLE tenants DROP COLUMN totp_last_step",
 			"ALTER TABLE tenants DROP COLUMN suspended_at",
 			"ALTER TABLE tenants DROP COLUMN expires_at",
+			"ALTER TABLE tenants DROP COLUMN sessions_valid_after",
+			"ALTER TABLE api_keys DROP COLUMN kind",
 			"ALTER TABLE keys DROP COLUMN created_at",
 			"ALTER TABLE keys DROP COLUMN updated_at",
 			"UPDATE vars SET value = '6' WHERE key = 'db_version'",
@@ -613,7 +630,9 @@ mod tests {
 			.unwrap();
 		assert_eq!(version, CURRENT_DB_VERSION.to_string());
 		for sql in [
-			"SELECT totp_secret, totp_last_step, suspended_at, expires_at FROM tenants",
+			"SELECT totp_secret, totp_last_step, suspended_at, expires_at, sessions_valid_after \
+			 FROM tenants",
+			"SELECT kind FROM api_keys",
 			"SELECT created_at, updated_at FROM keys",
 			"SELECT id, ts, tn_id, actor, event, category, ip, outcome, details FROM audit_event",
 		] {
