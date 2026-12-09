@@ -91,7 +91,18 @@ pub async fn on_create(app: App, context: HookContext) -> ClResult<HookResult> {
 /// Note: Unlike CONN, FLLW doesn't require acceptance - it's a one-way relationship
 pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> {
 	let tn_id = context.tn_id;
-	let audience = context.audience.as_deref().unwrap_or("unknown");
+	// A follow of someone else changes nothing here. `refuse_foreign_audience` (process.rs) is
+	// skipped for pre-approved and relayed arrivals, so a FLLW bundled in a pre-approved set
+	// could otherwise make its issuer our follower. A missing `aud` is refused as well.
+	if context.audience.as_deref() != Some(context.tenant_tag.as_str()) {
+		info!("FLLW: Ignoring follow from {} not addressed to us", context.issuer);
+		return Ok(HookResult {
+			continue_processing: false,
+			status: Some('D'),
+			..Default::default()
+		});
+	}
+	let audience = context.tenant_tag.as_str();
 
 	// Check if target user allows followers
 	let allow_followers = app

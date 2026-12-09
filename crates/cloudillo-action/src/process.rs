@@ -124,7 +124,7 @@ async fn try_cached_key_verify(
 	issuer: &str,
 	key_id: &str,
 	stale_key_out: &mut Option<Box<str>>,
-) -> Option<ClResult<ActionToken>> {
+) -> Option<ClResult<(ActionToken, Timestamp)>> {
 	match app.meta_adapter.read_profile_public_key(issuer, key_id).await {
 		Ok((public_key, expires_at)) => {
 			if expires_at <= Timestamp::now() {
@@ -135,7 +135,7 @@ async fn try_cached_key_verify(
 			match verify_jwt_signature(token, &public_key) {
 				Ok(action) => {
 					info!("← VERIFIED: type={} from={}", action.t, action.iss);
-					Some(Ok(action))
+					Some(Ok((action, expires_at)))
 				}
 				Err(e @ Error::Unsupported(_)) => Some(Err(e)),
 				Err(e) => {
@@ -167,6 +167,28 @@ async fn try_cached_key_verify(
 /// which orders `x_if_newer` updates (SUBS:ROLE, CONV:UPD): a far-future one would freeze them.
 const MAX_IAT_SKEW_SECS: i64 = 300;
 
+/// How long after its key's `expires_at` an inbound action is still received (seconds). Covers
+/// the outbound delivery retries (`RetryPolicy::new((10, 43200), 50)` in `fanout.rs`, about 19
+/// days), so an action signed just before expiry still lands. Receive time only, see
+/// [`verify_and_handle_failure`]: `POST /api/actions/verify` judges stored actions without it.
+const KEY_EXPIRY_GRACE: i64 = 20 * 24 * 3600;
+
+/// An expired key mints nothing new: a token whose `iat` is past its key's `expires_at` is
+/// refused. `iat` is the sender's own claim, so this alone does not stop backdating; the
+/// receive-time [`KEY_EXPIRY_GRACE`] bounds that.
+fn check_iat_within_key_life(
+	action: ActionToken,
+	expires_at: Option<Timestamp>,
+) -> ClResult<(ActionToken, Option<Timestamp>)> {
+	if let Some(exp) = expires_at
+		&& action.iat.0 > exp.0
+	{
+		warn!("  rejected: iat {} is past the key's expiry {}", action.iat.0, exp.0);
+		return Err(Error::Unauthorized);
+	}
+	Ok((action, expires_at))
+}
+
 /// Verify an action token using 3-tier caching:
 /// 1. Check failure cache (in-memory) - return early if cached failure
 /// 2. Check SQLite key_cache - use if valid
@@ -179,6 +201,19 @@ pub async fn verify_action_token(
 	token: &str,
 	client_ip: Option<&IpAddr>,
 ) -> ClResult<ActionToken> {
+	verify_action_token_with_expiry(app, tn_id, token, client_ip)
+		.await
+		.map(|(action, _)| action)
+}
+
+/// [`verify_action_token`], also returning the verifying key's `expires_at` (`None`: the key
+/// declares none; a cached "never" reads as `i64::MAX`).
+async fn verify_action_token_with_expiry(
+	app: &App,
+	tn_id: TnId,
+	token: &str,
+	client_ip: Option<&IpAddr>,
+) -> ClResult<(ActionToken, Option<Timestamp>)> {
 	let action_not_validated: ActionToken = decode_jwt_no_verify(token)?;
 	let issuer = &action_not_validated.iss;
 	let key_id = &action_not_validated.k;
@@ -229,7 +264,8 @@ pub async fn verify_action_token(
 		if let Err(e @ Error::Unsupported(_)) = &result {
 			audit_unsupported_key(app, key_cache, tn_id, issuer, key_id, e).await;
 		}
-		return result;
+		let (action, expires_at) = result?;
+		return check_iat_within_key_life(action, Some(expires_at));
 	}
 
 	// 3. HTTP fetch from remote instance
@@ -276,14 +312,10 @@ pub async fn verify_action_token(
 
 				// Cache the (possibly refreshed) key in SQLite for future use,
 				// honoring the owner-declared expiration from the remote profile.
+				let expires_at: Option<Timestamp> = key.expires_at.map(Into::into);
 				if let Err(e) = app
 					.meta_adapter
-					.add_profile_public_key(
-						issuer,
-						key_id,
-						public_key,
-						key.expires_at.map(Into::into),
-					)
+					.add_profile_public_key(issuer, key_id, public_key, expires_at)
 					.await
 				{
 					warn!("Failed to cache public key for {}:{}: {}", issuer, key_id, e);
@@ -298,7 +330,7 @@ pub async fn verify_action_token(
 				match verify_jwt_signature(token, public_key) {
 					Ok(action) => {
 						info!("← VERIFIED: type={} from={}", action.t, action.iss);
-						Ok(action)
+						check_iat_within_key_life(action, expires_at)
 					}
 					Err(e) => {
 						// Signature verification failed - penalize
@@ -432,8 +464,15 @@ async fn process_inbound_action_token_inner(
 	verify_pow_if_conn(app, is_conn_action, client_ip.as_ref(), token, &action_preview.iss)?;
 
 	// 2. Verify action token (signature verification - always required!)
-	let mut action =
-		verify_and_handle_failure(app, tn_id, token, is_conn_action, client_ip.as_ref()).await?;
+	let mut action = verify_and_handle_failure(
+		app,
+		tn_id,
+		token,
+		is_conn_action,
+		client_ip.as_ref(),
+		via.origin != Origin::Backfill,
+	)
+	.await?;
 
 	// 2a. Backstop for the `/inbox` peek: an unknown type/subtype or `crit` name is refused
 	// before anything is stored or the issuer's status is touched (step 2b).
@@ -834,16 +873,30 @@ fn verify_pow_if_conn(
 	Ok(())
 }
 
-/// Verify action token, handling failures for CONN actions
+/// Verify action token, handling failures for CONN actions.
+///
+/// `receive_time_expiry`: also refuse it when we receive it more than [`KEY_EXPIRY_GRACE`]
+/// after its key expired. Off for history-sync backfill, which replays genuinely old actions we
+/// pulled ourselves; the grace bounds what an expired, leaked key can still push at us.
 async fn verify_and_handle_failure(
 	app: &App,
 	tn_id: TnId,
 	token: &str,
 	is_conn_action: bool,
 	client_ip: Option<&IpAddr>,
+	receive_time_expiry: bool,
 ) -> ClResult<ActionToken> {
-	match verify_action_token(app, tn_id, token, client_ip).await {
-		Ok(action) => Ok(action),
+	match verify_action_token_with_expiry(app, tn_id, token, client_ip).await {
+		Ok((action, expires_at)) => {
+			if receive_time_expiry
+				&& let Some(exp) = expires_at
+				&& Timestamp::now().0 > exp.0.saturating_add(KEY_EXPIRY_GRACE)
+			{
+				warn!("  rejected: key of {} expired at {}, past the grace", action.iss, exp.0);
+				return Err(Error::Unauthorized);
+			}
+			Ok(action)
+		}
 		Err(e) => {
 			// An unsupported key algorithm is not a signature failure: no PoW penalty either.
 			if is_conn_action

@@ -87,16 +87,7 @@ async fn check_action_permission(
 	}
 
 	// Create auth context or guest context if not authenticated
-	let auth_ctx = maybe_auth_ctx.unwrap_or_else(|| AuthCtx {
-		tn_id,
-		id_tag: "guest".into(),
-		roles: vec![].into(),
-		scope: None,
-		anonymous: true,
-		hat: None,
-		exp: None,
-		auth_time: None,
-	});
+	let auth_ctx = maybe_auth_ctx.unwrap_or_else(|| AuthCtx::guest(tn_id));
 
 	// Load action attributes
 	let attrs = load_action_attrs(&app, tn_id, &action_id, &auth_ctx, &tenant_id_tag).await?;

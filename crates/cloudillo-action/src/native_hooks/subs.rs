@@ -239,8 +239,12 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 			}
 
 			// Closed action - check for invitation
-			// If an INVT action exists with this key, the user has been invited
-			if has_invitation(&app, tn_id, subject_id, &context.issuer).await {
+			// If an INVT action exists with this key, the user has been invited. Only on the
+			// node that owns the target: elsewhere a local INVT row is whatever a remote sent
+			// us, so it admits no one, and only the owner's vouch (`pre_approved`, below) does.
+			if owns_subject(&target_action, &context.tenant_tag)
+				&& has_invitation(&app, tn_id, subject_id, &context.issuer).await
+			{
 				// Has invitation - accept subscription (rests at 'A') and
 				// consume the invitation so it no longer counts as pending.
 				tracing::info!("SUBS: Accepting subscription (has valid invitation)");

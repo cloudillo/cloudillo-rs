@@ -47,7 +47,8 @@ async fn publish_hat_map(app: &App, tn_id: TnId, us: &str, peer: &str) {
 	}
 }
 
-/// Do we have a pending outgoing connection request (a bare `CONN`) to `peer`?
+/// Do we have a pending outgoing connection request (a bare `CONN`) to `peer`? A retired
+/// ('D') request does not count: `get_action_by_key` skips 'D' and 'X' rows.
 async fn our_pending_request(app: &App, tn_id: TnId, local: &str, peer: &str) -> bool {
 	app.meta_adapter
 		.get_action_by_key(tn_id, &format!("CONN:{local}:{peer}"))
@@ -55,6 +56,29 @@ async fn our_pending_request(app: &App, tn_id: TnId, local: &str, peer: &str) ->
 		.ok()
 		.flatten()
 		.is_some_and(|req| req.sub_typ.is_none())
+}
+
+/// Retire our own outgoing request (a bare `CONN` under `CONN:{local}:{peer}`) once it is
+/// answered: the connection is established, or the peer disconnected. Left live, it would make
+/// [`our_pending_request`] auto-accept the peer's next `CONN` whatever `connection_mode` says.
+async fn retire_our_request(app: &App, tn_id: TnId, local: &str, peer: &str) {
+	let Ok(Some(req)) =
+		app.meta_adapter.get_action_by_key(tn_id, &format!("CONN:{local}:{peer}")).await
+	else {
+		return;
+	};
+	if req.sub_typ.as_deref().is_some_and(|s| !s.is_empty()) {
+		return;
+	}
+	let opts = cloudillo_types::meta_adapter::UpdateActionDataOptions {
+		status: Patch::Value('D'),
+		..Default::default()
+	};
+	if let Err(e) = app.meta_adapter.update_action_data(tn_id, &req.action_id, &opts).await {
+		warn!("CONN: Failed to retire our request to {}: {}", peer, e);
+	} else {
+		cloudillo_core::search_index_action(app, tn_id, &req.action_id);
+	}
 }
 
 /// Has `issuer` sent us a `CONN:UPD` created after `created_at`? A retried older UPD must not
@@ -291,6 +315,18 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 	// lookups would let a remote actor influence which local row we hit.
 	let local_tag = context.tenant_tag.as_str();
 
+	// Only a CONN addressed to us is ours to act on. `refuse_foreign_audience` (process.rs) is
+	// skipped for pre-approved and relayed arrivals, so a CONN bundled in a pre-approved set
+	// could otherwise connect its issuer here. A missing `aud` is refused as well.
+	if context.audience.as_deref() != Some(local_tag) {
+		info!("CONN: Ignoring a CONN from {} not addressed to {}", context.issuer, local_tag);
+		return Ok(HookResult {
+			continue_processing: false,
+			status: Some('D'),
+			..Default::default()
+		});
+	}
+
 	match context.subtype.as_deref() {
 		None => {
 			info!("CONN: Received connection request from {} to {}", context.issuer, local_tag);
@@ -336,6 +372,8 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 					announce_partnership(&app, &context).await;
 					publish_hat_map(&app, tn_id, &context.tenant_tag, &context.issuer).await;
 				}
+
+				retire_our_request(&app, tn_id, local_tag, &context.issuer).await;
 
 				// Mutual connection auto-accepted — rests at 'A' (default) so the
 				// status=['A'] fan-out/broadcast/filter queries include it.
@@ -426,6 +464,7 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 				// The invitation has now been consumed (membership established); retire it so
 				// it doesn't linger at 'A' and reappear as "pending" if this member later leaves.
 				retire_community_invitations(&app, tn_id, local_tag, &context.issuer).await;
+				retire_our_request(&app, tn_id, local_tag, &context.issuer).await;
 
 				// Invitation-backed connection accepted — rests at 'A' (default)
 				// so fan-out/broadcast/filter (status=['A']) include it.
@@ -493,6 +532,8 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 						schedule_history_sync(&app, tn_id, &context.issuer).await;
 						announce_partnership(&app, &context).await;
 					}
+
+					retire_our_request(&app, tn_id, local_tag, &context.issuer).await;
 
 					// Auto-accepted (connection_mode=A) — rests at 'A' (default) so
 					// fan-out/broadcast/filter (status=['A']) include it.
@@ -595,6 +636,9 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 				publish_hat_map(&app, tn_id, &context.tenant_tag, &context.issuer).await;
 			}
 
+			// Answered: retired only now, as `has_pending_request` above reads the same row.
+			retire_our_request(&app, tn_id, local_tag, &context.issuer).await;
+
 			// Connection accepted — rests at 'A' (default) so fan-out/broadcast/
 			// filter (status=['A']) include the established relationship.
 		}
@@ -626,6 +670,8 @@ pub async fn on_receive(app: App, context: HookContext) -> ClResult<HookResult> 
 			if context.tenant_type == "community" {
 				retire_community_invitations(&app, tn_id, local_tag, &context.issuer).await;
 			}
+			// Our own `CONN:{local}:{peer}` survives their DEL (keyed by its issuer, us): retire it.
+			retire_our_request(&app, tn_id, local_tag, &context.issuer).await;
 			connection_ended(&app, tn_id, &context.tenant_type, &context.issuer, context.effects)
 				.await;
 

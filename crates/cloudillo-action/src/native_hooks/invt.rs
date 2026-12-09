@@ -157,6 +157,9 @@ fn is_community_invt(action_type: &str, subject: Option<&str>, tenant_tag: &str)
 /// the moment an INVT:DEL is stored, so a post-store hook can neither prevent a revocation nor
 /// still see the row it must judge. Outbound, `on_create` runs after `finalize_action` set
 /// status 'A', and `continue_processing: false` does not roll back.
+///
+/// `vouched`: `Some(pre_approved)` for an inbound token, `None` for a local create.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_community_authority(
 	app: &App,
 	tn_id: TnId,
@@ -165,6 +168,7 @@ pub(crate) async fn check_community_authority(
 	subject: Option<&str>,
 	audience: Option<&str>,
 	actor: &str,
+	vouched: Option<bool>,
 ) -> ClResult<()> {
 	let (typ, sub_typ) = typ;
 	let (base, embedded) = helpers::extract_type_and_subtype(typ);
@@ -173,8 +177,10 @@ pub(crate) async fn check_community_authority(
 		&& base == "INVT"
 		&& matches!(parse_subject_ref(subject), Some(SubjectRef::Action(_)))
 	{
-		return action_invt_authority(app, tn_id, tenant_tag, subject, subtype, audience, actor)
-			.await;
+		return action_invt_authority(
+			app, tn_id, tenant_tag, subject, subtype, audience, actor, vouched,
+		)
+		.await;
 	}
 	let Some(subject) = subject.filter(|_| is_community_invt(typ, subject, tenant_tag)) else {
 		return Ok(());
@@ -216,7 +222,10 @@ pub(crate) async fn check_community_authority(
 
 /// INVT / INVT:DEL on a local action the tenant issued (a CONV and the like): the tenant or a
 /// moderator+ subscriber invites; a revocation also admits the original inviter. An action
-/// issued elsewhere is its issuer's node to gate.
+/// issued elsewhere is its issuer's node to gate: inbound, this node stores it only as the
+/// invitee's own copy (`audience` is us) or with the owner's vouch (`vouched`: `Some(pre_approved)`
+/// inbound, `None` for a local create), so a forged INVT cannot sit here as invitation evidence.
+#[allow(clippy::too_many_arguments)]
 async fn action_invt_authority(
 	app: &App,
 	tn_id: TnId,
@@ -225,12 +234,17 @@ async fn action_invt_authority(
 	subtype: Option<String>,
 	audience: Option<&str>,
 	actor: &str,
+	vouched: Option<bool>,
 ) -> ClResult<()> {
 	let Some(target) = app.meta_adapter.get_action(tn_id, subject).await? else {
 		return Ok(());
 	};
 	if target.issuer.id_tag.as_ref() != tenant_tag {
-		return Ok(());
+		if vouched.is_none_or(|v| v) || audience == Some(tenant_tag) {
+			return Ok(());
+		}
+		warn!("INVT: {} to {} is neither vouched by its owner nor ours, rejecting", actor, subject);
+		return Err(Error::PermissionDenied);
 	}
 	// The effective role: on a community group the actor's community role counts too.
 	let moderator = actor == tenant_tag
@@ -261,6 +275,7 @@ pub(crate) async fn check_inbound(
 	tn_id: TnId,
 	action: &ActionToken,
 	tenant_tag: &str,
+	pre_approved: bool,
 ) -> ClResult<()> {
 	check_community_authority(
 		app,
@@ -270,6 +285,7 @@ pub(crate) async fn check_inbound(
 		action.sub.as_deref(),
 		action.aud.as_deref(),
 		&action.iss,
+		Some(pre_approved),
 	)
 	.await
 }
@@ -646,6 +662,7 @@ pub(crate) async fn before_create(app: App, ctx: BeforeCreate) -> ClResult<Creat
 		ctx.action.subject.as_deref(),
 		ctx.action.audience_tag.as_deref(),
 		&ctx.actor,
+		None,
 	)
 	.await?;
 	Ok(ctx.action)
@@ -657,7 +674,7 @@ pub(crate) async fn before_create(app: App, ctx: BeforeCreate) -> ClResult<Creat
 /// community authority.
 pub(crate) async fn before_receive(app: App, ctx: BeforeReceive) -> ClResult<()> {
 	let tenant_tag = app.meta_adapter.read_tenant(ctx.tn_id).await?.id_tag;
-	check_inbound(&app, ctx.tn_id, &ctx.action, &tenant_tag).await
+	check_inbound(&app, ctx.tn_id, &ctx.action, &tenant_tag, ctx.pre_approved).await
 }
 
 #[cfg(test)]
