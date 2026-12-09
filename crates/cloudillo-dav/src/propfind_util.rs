@@ -105,7 +105,7 @@ mod tests {
 	#[test]
 	fn resolve_name_with_empty_stack_returns_no_namespace() {
 		let (ns, local) = resolve_name(&[], "displayname");
-		assert!(ns.is_empty());
+		assert_eq!(ns, "");
 		assert_eq!(local, "displayname");
 	}
 
@@ -132,7 +132,7 @@ mod tests {
 	fn resolve_name_unknown_prefix_falls_back_to_empty() {
 		let stack = vec![vec![(String::new(), "DAV:".to_string())]];
 		let (ns, local) = resolve_name(&stack, "X:unknown");
-		assert!(ns.is_empty());
+		assert_eq!(ns, "");
 		assert_eq!(local, "unknown");
 	}
 }
