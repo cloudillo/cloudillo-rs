@@ -6,6 +6,16 @@ LIBSQLITE3_FLAGS="-DSQLITE_MAX_ATTACHED=125"
 
 [profile.dev]
 debug = "line-tables-only"
+split-debuginfo = "unpacked"	# less debuginfo for the linker to process on Linux
+
+[profile.dev.package."*"]
+debug = false	# no debuginfo for dependencies; workspace crates keep line tables
+
+# bcrypt at cost 12 takes ~1.3 s per hash unoptimized; tests hash and verify a lot.
+[profile.dev.package.bcrypt]
+opt-level = 3
+[profile.dev.package.blowfish]
+opt-level = 3
 
 [profile.dev.build-override]
 opt-level = 3
