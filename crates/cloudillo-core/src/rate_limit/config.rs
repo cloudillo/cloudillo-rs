@@ -77,6 +77,14 @@ pub struct RateLimitConfig {
 	/// Anonymous credentials (share links) fall back to the per-IP `general` bucket;
 	/// authenticated requests are also checked against `authed` per IP.
 	pub identity: RateLimitTierConfig,
+	/// Per API key at the `normal` tier, over the protected API only
+	/// (`RateLimitLayer::per_identity`); DAV and public routes stay on their per-IP buckets. Key
+	/// traffic there skips the per-IP `authed` bucket and the identity bucket; the IP ban applies.
+	pub api_key_normal: RateLimitTierConfig,
+	/// Per API key at the `bulk` tier (indexers, sync), over the protected API only
+	/// (`RateLimitLayer::per_identity`); DAV and public routes stay on their per-IP buckets.
+	// Initial guess, tune from real integration traffic.
+	pub api_key_bulk: RateLimitTierConfig,
 	/// Maximum number of IPs to track (memory limit)
 	pub max_tracked_ips: usize,
 	/// How long to retain entries after last access
@@ -162,6 +170,8 @@ impl Default for RateLimitConfig {
 			// short-term tier matches `general` and the long-term one is 4x its per-IP
 			// value (≈5.5 req/s sustained) to cover a busy multi-app session.
 			identity: RateLimitTierConfig::new(300, 500, 20_000, 2_000),
+			api_key_normal: RateLimitTierConfig::new(300, 500, 20_000, 2_000),
+			api_key_bulk: RateLimitTierConfig::new(1_000, 2_000, 200_000, 20_000),
 			max_tracked_ips: 100_000,
 			entry_ttl: Duration::from_hours(1),
 		}

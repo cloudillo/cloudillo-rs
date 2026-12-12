@@ -875,6 +875,7 @@ async fn the_content_fshr_goes_with_the_last_live_entry() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 	adapter.create_action(TN, &action, Some(key)).await.expect("fshr");
 

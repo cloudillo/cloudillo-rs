@@ -225,7 +225,7 @@ pub async fn get_me_idp_status(
 	// so accepting a leader proxy token here cannot let a non-owner forge
 	// IDP status from elsewhere; the local guard is just preventing
 	// unrelated members from clearing `ui.onboarding`.
-	// `is_tenant_self` adds SADM; every other admitted caller is an unscoped leader.
+	// The account itself, or an unscoped leader.
 	if !abac::is_tenant_self(&auth, &host_id_tag) && !abac::is_unscoped_leader(&auth) {
 		return Err(Error::PermissionDenied);
 	}

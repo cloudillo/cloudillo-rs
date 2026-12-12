@@ -59,7 +59,7 @@ async fn calendar(fx: &Fixture, name: &str) -> Cal {
 	let opts = CreateApiKeyOptions {
 		name: Some(name),
 		scopes: Some("caldav:read,caldav:write"),
-		expires_at: None,
+		..Default::default()
 	};
 	let key = fx.app.auth_adapter.create_api_key(tn, opts).await.unwrap().plaintext_key;
 	Cal { tn, id: cal.cal_id, name: name.into(), key: key.to_string() }

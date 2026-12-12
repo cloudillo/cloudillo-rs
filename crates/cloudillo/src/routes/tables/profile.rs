@@ -144,7 +144,7 @@ pub(crate) fn partners_own() -> Router<App> {
 ///   `/api/files/{id}/refresh` precedent).
 /// - `/api/profiles/{idTag}/settings**` are `{idTag}`'s **own** preferences on this
 ///   tenant — the first surface here owned by a member rather than the tenant. The
-///   handlers admit the profile itself and `SADM` only (leaders and moderators excluded)
+///   handlers admit the profile itself only (leaders and moderators excluded)
 ///   and refuse scoped tokens outright; see
 ///   `cloudillo_core::settings::handler::may_access_profile_settings`.
 pub(crate) fn own() -> Router<App> {

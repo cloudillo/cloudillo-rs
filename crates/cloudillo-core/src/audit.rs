@@ -110,6 +110,8 @@ pub struct AuditFilter {
 	pub category: Option<String>,
 	pub event: Option<String>,
 	pub outcome: Option<String>,
+	/// Only rows about this API key (`details.keyId`)
+	pub key_id: Option<i64>,
 	pub limit: Option<u32>,
 	/// Opaque cursor: the previous page's `next`
 	pub cursor: Option<String>,
@@ -126,6 +128,7 @@ impl AuditFilter {
 			event_prefix: self.event.map(Into::into),
 			actor,
 			outcome: self.outcome.map(Into::into),
+			key_id: self.key_id,
 			limit: Some(page_limit(self.limit)),
 			cursor: CursorData::parse_int(self.cursor.as_deref(), "audit")?,
 		})

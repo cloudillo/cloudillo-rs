@@ -282,7 +282,37 @@ pub struct ApiKeys {
 	pub drive_main: String,
 	pub drive_room: String,
 	pub drive_all: String,
+	/// club member keys of `m-leader.test` (keys 14, 15): `file:*:W`, and
+	/// `file:{club canonical folder entry}:R` with that scope string.
+	pub member_all: String,
+	pub member_folder: String,
+	pub member_folder_scope: String,
+	/// Multi-root keys (keys 16, 17 on alice; 18 on club), each with its scope string.
+	/// `multi`: `file:{canonical folder entry}:W,file:{folder-blob-p-active entry}:R`, two
+	/// disjoint roots. `mixed`: `file:__root__:W,file:{canonical folder entry}:R`, the main drive
+	/// with a read-only root inside it. `member_multi`: club member key of `m-leader.test`,
+	/// `file:{club canonical folder entry}:R,file:{club folder-blob-p-active entry}:W`.
+	pub multi: String,
+	pub multi_scope: String,
+	pub mixed: String,
+	pub mixed_scope: String,
+	pub member_multi: String,
+	pub member_multi_scope: String,
+	/// Community-owned club keys (19..21, `kind = community`, created by `m-leader.test`), acting
+	/// as club itself: `file:{club canonical folder entry}:W` with that scope string,
+	/// `file:__root__:R`, and one with no scope at all (refused at use).
+	pub community_folder: String,
+	pub community_folder_scope: String,
+	pub community_drive: String,
+	pub community_unscoped: String,
+	/// Post-only club keys named `zqmatrix-post` ([`POST_SCOPE`]): a member key of
+	/// `m-leader.test` (22) and a community key created by `m-leader.test` (23).
+	pub member_post: String,
+	pub community_post: String,
 }
+
+/// Scope of keys 22, 23: post messages into club's `~open-contrib` only.
+pub const POST_SCOPE: &str = "messages:post:~open-contrib";
 
 /// Scope strings of keys 11..13 ([`ApiKeys::drive_main`] and on).
 pub const DRIVE_MAIN_SCOPE: &str = "file:__root__:W";
@@ -474,7 +504,10 @@ pub async fn seed_api_keys(app: &App, t: &Tenants) -> ApiKeys {
 	] {
 		let k = app
 			.auth_adapter
-			.create_api_key(tn, CreateApiKeyOptions { name: Some(name), scopes, expires_at })
+			.create_api_key(
+				tn,
+				CreateApiKeyOptions { name: Some(name), scopes, expires_at, ..Default::default() },
+			)
 			.await
 			.unwrap();
 		if name == "zqmatrix-unscoped" {
@@ -484,11 +517,11 @@ pub async fn seed_api_keys(app: &App, t: &Tenants) -> ApiKeys {
 	}
 	let [unscoped, file_read, dav, expired, carddav_r] = <[String; 5]>::try_from(keys).unwrap();
 	// club's own key, for the leader-on-its-own-keys rows.
-	let opts = CreateApiKeyOptions { name: Some("zqmatrix-club"), scopes: None, expires_at: None };
+	let opts = CreateApiKeyOptions { name: Some("zqmatrix-club"), ..Default::default() };
 	let club = app.auth_adapter.create_api_key(t.club.tn_id, opts).await.unwrap();
 	assert_eq!(club.info.key_id, 6, "curated rows name club's key as /api/auth/api-keys/6");
 	let scopes = Some("carddav:read,carddav:write,caldav:read,caldav:write");
-	let opts = CreateApiKeyOptions { name: Some("zqmatrix-dav-rw"), scopes, expires_at: None };
+	let opts = CreateApiKeyOptions { name: Some("zqmatrix-dav-rw"), scopes, ..Default::default() };
 	let dav_rw = app.auth_adapter.create_api_key(tn, opts).await.unwrap();
 	assert_eq!(dav_rw.info.key_id, 7, "alice's read-write DAV key is key 7");
 	let (club, dav_rw) = (club.plaintext_key.to_string(), dav_rw.plaintext_key.to_string());
@@ -499,7 +532,7 @@ pub async fn seed_api_keys(app: &App, t: &Tenants) -> ApiKeys {
 	let opts = CreateApiKeyOptions {
 		name: Some("zqmatrix-device"),
 		scopes: Some(&device_scope),
-		expires_at: None,
+		..Default::default()
 	};
 	let device = app.auth_adapter.create_api_key(tn, opts).await.unwrap();
 	assert_eq!(device.info.key_id, 8, "alice's device key is key 8");
@@ -509,7 +542,7 @@ pub async fn seed_api_keys(app: &App, t: &Tenants) -> ApiKeys {
 	let opts = CreateApiKeyOptions {
 		name: Some("zqmatrix-device-notif"),
 		scopes: Some(&device_notif_scope),
-		expires_at: None,
+		..Default::default()
 	};
 	let device_notif = app.auth_adapter.create_api_key(tn, opts).await.unwrap();
 	assert_eq!(device_notif.info.key_id, 9, "alice's device+notifications key is key 9");
@@ -520,7 +553,7 @@ pub async fn seed_api_keys(app: &App, t: &Tenants) -> ApiKeys {
 	let opts = CreateApiKeyOptions {
 		name: Some("zqmatrix-rfile"),
 		scopes: Some(&rfile_scope),
-		expires_at: None,
+		..Default::default()
 	};
 	let rfile = app.auth_adapter.create_api_key(tn, opts).await.unwrap();
 	assert_eq!(rfile.info.key_id, 10, "alice's remote-folder key is key 10");
@@ -534,12 +567,110 @@ pub async fn seed_api_keys(app: &App, t: &Tenants) -> ApiKeys {
 		(12, "zqmatrix-drive-room", DRIVE_ROOM_SCOPE),
 		(13, "zqmatrix-drive-all", DRIVE_ALL_SCOPE),
 	] {
-		let opts = CreateApiKeyOptions { name: Some(name), scopes: Some(scope), expires_at: None };
+		let opts =
+			CreateApiKeyOptions { name: Some(name), scopes: Some(scope), ..Default::default() };
 		let k = app.auth_adapter.create_api_key(tn, opts).await.unwrap();
 		assert_eq!(k.info.key_id, id, "alice's {name} key is key {id}");
 		drive.push(k.plaintext_key.to_string());
 	}
 	let [drive_main, drive_room, drive_all] = <[String; 3]>::try_from(drive).unwrap();
+	// Member-bound keys on club, acting as `m-leader.test` (the HTTP mint is in
+	// `management_flows::member_api_keys`).
+	let club_folder = app.meta_adapter.read_file(t.club.tn_id, &canon_folder(t.club.id_tag)).await;
+	let member_folder_scope = format!("file:{}:R", club_folder.unwrap().unwrap().entry_id);
+	let mut member = Vec::new();
+	for (id, scope) in [(14, "file:*:W"), (15, member_folder_scope.as_str())] {
+		let opts = CreateApiKeyOptions {
+			name: Some("zqmatrix-member"),
+			scopes: Some(scope),
+			sub: Some("m-leader.test"),
+			..Default::default()
+		};
+		let k = app.auth_adapter.create_api_key(t.club.tn_id, opts).await.unwrap();
+		assert_eq!(k.info.key_id, id, "club's member key is key {id}");
+		member.push(k.plaintext_key.to_string());
+	}
+	let [member_all, member_folder] = <[String; 2]>::try_from(member).unwrap();
+	// Multi-entry keys (most specific entry wins), seeded through the adapter like keys 11..13.
+	let entry = |tn: TnId, tag: &'static str, name: &'static str| {
+		let id = file_id(tag, name);
+		let meta = app.meta_adapter.clone();
+		async move { meta.read_file(tn, &id).await.unwrap().unwrap().entry_id }
+	};
+	let alice_p = entry(tn, t.alice.id_tag, "folder-blob-p-active").await;
+	let club_canon = entry(t.club.tn_id, t.club.id_tag, "folder-blob-d-active").await;
+	let club_p = entry(t.club.tn_id, t.club.id_tag, "folder-blob-p-active").await;
+	let multi_scope = format!("file:{folder_root}:W,file:{alice_p}:R");
+	let mixed_scope = format!("file:__root__:W,file:{folder_root}:R");
+	let member_multi_scope = format!("file:{club_canon}:R,file:{club_p}:W");
+	let mut multi = Vec::new();
+	for (id, ktn, scope, sub) in [
+		(16, tn, &multi_scope, None),
+		(17, tn, &mixed_scope, None),
+		(18, t.club.tn_id, &member_multi_scope, Some("m-leader.test")),
+	] {
+		let opts = CreateApiKeyOptions {
+			name: Some("zqmatrix-multi"),
+			scopes: Some(scope.as_str()),
+			sub,
+			..Default::default()
+		};
+		let k = app.auth_adapter.create_api_key(ktn, opts).await.unwrap();
+		assert_eq!(k.info.key_id, id, "multi-entry key is key {id}");
+		multi.push(k.plaintext_key.to_string());
+	}
+	let [multi, mixed, member_multi] = <[String; 3]>::try_from(multi).unwrap();
+	// Community-owned keys (19..21), minted by m-leader. Key 21 has no scope, which only an
+	// adapter seed can produce (the HTTP mint refuses it): `resolve_api_key` must refuse it.
+	// The HTTP mint is in `management_flows::community_api_keys`.
+	let community_folder_scope = format!("file:{club_canon}:W");
+	let mut community = Vec::new();
+	for (id, scopes) in [
+		(19, Some(community_folder_scope.as_str())),
+		(20, Some("file:__root__:R")),
+		(21, None),
+	] {
+		let opts = CreateApiKeyOptions {
+			name: Some("zqmatrix-community"),
+			scopes,
+			expires_at: Some(Timestamp::from_now(30 * 86400)),
+			kind: Some(cloudillo::auth_adapter::API_KEY_KIND_COMMUNITY),
+			created_by: Some("m-leader.test"),
+			..Default::default()
+		};
+		let k = app.auth_adapter.create_api_key(t.club.tn_id, opts).await.unwrap();
+		assert_eq!(k.info.key_id, id, "club's community key is key {id}");
+		community.push(k.plaintext_key.to_string());
+	}
+	let [community_folder, community_drive, community_unscoped] =
+		<[String; 3]>::try_from(community).unwrap();
+	// Post-only keys (22, 23). Adapter seeding skips the mint-time leader-reach check; the HTTP
+	// mint is in `management_flows::member_api_keys`.
+	let mut post = Vec::new();
+	for (id, sub, kind, created_by, expires_at) in [
+		(22, Some("m-leader.test"), None, None, None),
+		(
+			23,
+			None,
+			Some(cloudillo::auth_adapter::API_KEY_KIND_COMMUNITY),
+			Some("m-leader.test"),
+			Some(Timestamp::from_now(30 * 86400)),
+		),
+	] {
+		let opts = CreateApiKeyOptions {
+			name: Some("zqmatrix-post"),
+			scopes: Some(POST_SCOPE),
+			expires_at,
+			sub,
+			kind,
+			created_by,
+			..Default::default()
+		};
+		let k = app.auth_adapter.create_api_key(t.club.tn_id, opts).await.unwrap();
+		assert_eq!(k.info.key_id, id, "club's post key is key {id}");
+		post.push(k.plaintext_key.to_string());
+	}
+	let [member_post, community_post] = <[String; 2]>::try_from(post).unwrap();
 	ApiKeys {
 		unscoped,
 		file_read,
@@ -557,6 +688,21 @@ pub async fn seed_api_keys(app: &App, t: &Tenants) -> ApiKeys {
 		drive_main,
 		drive_room,
 		drive_all,
+		member_all,
+		member_folder,
+		member_folder_scope,
+		multi,
+		multi_scope,
+		mixed,
+		mixed_scope,
+		member_multi,
+		member_multi_scope,
+		community_folder,
+		community_folder_scope,
+		community_drive,
+		community_unscoped,
+		member_post,
+		community_post,
 	}
 }
 
@@ -896,6 +1042,7 @@ async fn seed_extras(app: &App, o: &FileObj, entry_id: &str) {
 				x: None,
 				hat_tag: None,
 				channel: None,
+				via: None,
 			},
 			Some(&key),
 		)

@@ -55,7 +55,7 @@ use cloudillo_types::utils;
 pub enum RefGate {
 	/// Judge against the file ACL named by the ref's `resource_id`
 	FileShare,
-	/// The tenant account itself (`auth.id_tag == tenant_id_tag`) — or SADM
+	/// The tenant account itself (`auth.id_tag == tenant_id_tag`)
 	TenantSelf,
 	/// Site admin (`SADM`) only
 	Admin,
@@ -822,14 +822,8 @@ mod tests {
 
 	fn auth_as(id_tag: &str, roles: &[&str], scope: Option<&str>) -> AuthCtx {
 		AuthCtx {
-			tn_id: TnId(1),
-			id_tag: id_tag.into(),
-			roles: roles.iter().map(|r| Box::from(*r)).collect(),
 			scope: scope.map(Box::from),
-			anonymous: false,
-			hat: None,
-			exp: None,
-			auth_time: None,
+			..AuthCtx::subject(TnId(1), id_tag, roles.iter().map(|r| Box::from(*r)).collect())
 		}
 	}
 
@@ -947,11 +941,11 @@ mod tests {
 	}
 
 	#[test]
-	fn tenant_self_gate_accepts_the_account_and_sadm() {
+	fn tenant_self_gate_accepts_only_the_account() {
 		// The account itself: Host header == token subject, carrying the owner role set.
 		assert!(require_tenant_self(&auth_as(TENANT, &["leader"], None), TENANT, "test").is_ok());
-		// SADM outranks it, so the base tenant keeps its reach over other tenants' refs.
-		assert!(require_tenant_self(&auth_as(MEMBER, &["SADM"], None), TENANT, "test").is_ok());
+		// SADM has no power inside another tenant.
+		assert!(denied(&require_tenant_self(&auth_as(MEMBER, &["SADM"], None), TENANT, "test")));
 		// A bare member of the community is not the community.
 		assert!(denied(&require_tenant_self(&auth_as(MEMBER, &[], None), TENANT, "test")));
 		// A role-less credential naming the tenant is not the account either.

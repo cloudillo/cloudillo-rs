@@ -251,7 +251,7 @@ impl<M, R> QrStore<M, R> {
 	}
 
 	/// Pending session `id`, checked for the approver: unexpired, same tenant, and the tenant
-	/// account itself (`is_tenant_account` — SADM and community leaders excluded: a login or
+	/// account itself (`is_tenant_self` — SADM and community leaders excluded: a login or
 	/// key authenticates as the tenant). Runs `f` on its meta under the short map guard.
 	pub(crate) fn with_pending<T>(
 		&self,
@@ -269,7 +269,7 @@ impl<M, R> QrStore<M, R> {
 		}
 		// `auth.tn_id` is always the host tenant, so the check above admits any visitor
 		// holding a session here (login CSRF, reading the client's IP and User-Agent).
-		if !cloudillo_core::abac::is_tenant_account(auth, id_tag) {
+		if !cloudillo_core::abac::is_tenant_self(auth, id_tag) {
 			warn!(subject = %auth.id_tag, host = %id_tag, "QR approval denied - not the account");
 			return Err(Error::PermissionDenied);
 		}
@@ -363,16 +363,7 @@ mod tests {
 		let store = Store::new();
 		let (id, _) = store.create(TnId(1), IP, ())?;
 		assert!(store.finish(&id, Some(7)).is_ok());
-		let tenant_auth = AuthCtx {
-			tn_id: TnId(1),
-			id_tag: "alice.test".into(),
-			roles: Box::new(["leader".into()]),
-			scope: None,
-			anonymous: false,
-			hat: None,
-			exp: None,
-			auth_time: None,
-		};
+		let tenant_auth = AuthCtx::subject(TnId(1), "alice.test", Box::new(["leader".into()]));
 		let res = store.with_pending(&id, &tenant_auth, "alice.test", |()| Ok(()));
 		assert!(matches!(res, Err(Error::ValidationError(_))));
 		Ok(())

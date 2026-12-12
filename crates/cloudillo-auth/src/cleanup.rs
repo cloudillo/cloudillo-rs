@@ -14,7 +14,7 @@ use crate::prelude::*;
 
 /// Cleanup task for expired authentication data
 ///
-/// Removes expired API keys and verification codes.
+/// Removes expired API keys and verification codes, and warns about API keys expiring soon.
 /// Scheduled to run daily at 3 AM via cron.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuthCleanupTask;
@@ -49,6 +49,27 @@ impl Task<App> for AuthCleanupTask {
 			}
 			Err(e) => {
 				warn!("Failed to cleanup expired API keys: {}", e);
+			}
+		}
+
+		// Warn once about keys expiring within 14 days; a PATCH that moves the expiry re-arms it.
+		match app.auth_adapter.list_api_keys_expiring(Timestamp::from_now(14 * 86400)).await {
+			Ok(keys) => {
+				for (tn_id, key) in keys {
+					let data = serde_json::json!({
+						"summary": key.name.as_deref().unwrap_or(&key.key_prefix),
+						"keyId": key.key_id,
+						"expiresAt": key.expires_at,
+					});
+					crate::handler::notify_security(app, tn_id, "security.apikey.expiring", data)
+						.await;
+					if let Err(e) = app.auth_adapter.mark_api_key_expiry_warned(key.key_id).await {
+						warn!("Failed to mark API key {} expiry warned: {}", key.key_id, e);
+					}
+				}
+			}
+			Err(e) => {
+				warn!("Failed to list expiring API keys: {}", e);
 			}
 		}
 

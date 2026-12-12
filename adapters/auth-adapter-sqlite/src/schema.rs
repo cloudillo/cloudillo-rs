@@ -39,7 +39,7 @@ async fn set_db_version(tx: &mut Transaction<'_, Sqlite>, version: i64) -> Resul
 }
 
 // Current schema version - update this when adding new migrations
-const CURRENT_DB_VERSION: i64 = 13;
+const CURRENT_DB_VERSION: i64 = 16;
 
 /// Initialize the database schema and run migrations
 pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -315,6 +315,11 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 		expires_at INTEGER,
 		last_used_at INTEGER,
 		kind TEXT NOT NULL DEFAULT 'user',
+		sub TEXT,
+		created_by TEXT,
+		last_used_ip TEXT,
+		rate_tier TEXT NOT NULL DEFAULT 'normal',
+		expiry_warned_at INTEGER,
 		created_at INTEGER DEFAULT (unixepoch()),
 		updated_at INTEGER DEFAULT (unixepoch()),
 		FOREIGN KEY (tn_id) REFERENCES tenants(tn_id) ON DELETE CASCADE
@@ -555,9 +560,40 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			sqlx::query(alter).execute(&mut *tx).await?;
 		}
 		set_db_version(&mut tx, 13).await?;
+		version = 13;
+	}
+
+	// Version 14: member-bound api keys (`sub` = the member; NULL = the account's own key)
+	if version == 13 {
+		sqlx::query("ALTER TABLE api_keys ADD COLUMN sub TEXT")
+			.execute(&mut *tx)
+			.await?;
+		set_db_version(&mut tx, 14).await?;
+		version = 14;
+	}
+
+	// Version 15: `created_by` = the id_tag that minted a member-bound or community-owned key
+	if version == 14 {
+		sqlx::query("ALTER TABLE api_keys ADD COLUMN created_by TEXT")
+			.execute(&mut *tx)
+			.await?;
+		set_db_version(&mut tx, 15).await?;
+		version = 15;
+	}
+
+	// Version 16: key ops — coalesced last-use IP, per-key rate tier, expiry-warning marker
+	if version == 15 {
+		for sql in [
+			"ALTER TABLE api_keys ADD COLUMN last_used_ip TEXT",
+			"ALTER TABLE api_keys ADD COLUMN rate_tier TEXT NOT NULL DEFAULT 'normal'",
+			"ALTER TABLE api_keys ADD COLUMN expiry_warned_at INTEGER",
+		] {
+			sqlx::query(sql).execute(&mut *tx).await?;
+		}
+		set_db_version(&mut tx, 16).await?;
 		#[allow(unused_assignments)]
 		{
-			version = 13;
+			version = 16;
 		}
 	}
 
@@ -617,6 +653,11 @@ mod tests {
 			"ALTER TABLE tenants DROP COLUMN expires_at",
 			"ALTER TABLE tenants DROP COLUMN sessions_valid_after",
 			"ALTER TABLE api_keys DROP COLUMN kind",
+			"ALTER TABLE api_keys DROP COLUMN sub",
+			"ALTER TABLE api_keys DROP COLUMN created_by",
+			"ALTER TABLE api_keys DROP COLUMN last_used_ip",
+			"ALTER TABLE api_keys DROP COLUMN rate_tier",
+			"ALTER TABLE api_keys DROP COLUMN expiry_warned_at",
 			"ALTER TABLE keys DROP COLUMN created_at",
 			"ALTER TABLE keys DROP COLUMN updated_at",
 			"UPDATE vars SET value = '6' WHERE key = 'db_version'",
@@ -632,7 +673,7 @@ mod tests {
 		for sql in [
 			"SELECT totp_secret, totp_last_step, suspended_at, expires_at, sessions_valid_after \
 			 FROM tenants",
-			"SELECT kind FROM api_keys",
+			"SELECT kind, sub, created_by, last_used_ip, rate_tier, expiry_warned_at FROM api_keys",
 			"SELECT created_at, updated_at FROM keys",
 			"SELECT id, ts, tn_id, actor, event, category, ip, outcome, details FROM audit_event",
 		] {

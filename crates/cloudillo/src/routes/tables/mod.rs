@@ -90,6 +90,7 @@ fn all_api_tables() -> axum::Router<crate::prelude::App> {
 		.merge(auth::session())
 		.merge(auth::owner_credentials())
 		.merge(auth::owner_totp())
+		.merge(auth::member_credentials())
 		.merge(auth::public_login())
 		.merge(auth::qr_login_status())
 		.merge(auth::token_exchange())

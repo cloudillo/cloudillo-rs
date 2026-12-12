@@ -44,7 +44,7 @@
 //!
 //! ᴬ public surface (`optional_auth`) but ABAC-guarded, ᴳ public + rate-limited
 //! only, ᶜ auth + ABAC, ᴸ `require_leader` (unscoped leader), ᴱ auth only — handler
-//! self-enforces, ᵀ `require_tenant_self` + the handler's `is_tenant_account` (the
+//! self-enforces, ᵀ `require_tenant_self` + the handler's `is_tenant_self` (the
 //! account itself; SADM uses `/api/admin/tenants/{idTag}/export`).
 //! ᴮ carries its own body-limit layer. The guard on each fn is in
 //! `routes/protected.rs` / `routes/public.rs`.

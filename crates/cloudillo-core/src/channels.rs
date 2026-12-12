@@ -27,10 +27,7 @@ pub fn can_enter(
 	highest_role_level(reader_roles) >= floor && (!closed || (rostered && !hatted))
 }
 
-/// Absolute channel form `@<tenant>~<name>`, as stored on entity `channel` columns.
-pub fn absolute_channel(tenant_id_tag: &str, name: &str) -> Box<str> {
-	format!("@{tenant_id_tag}~{name}").into()
-}
+pub use cloudillo_types::types::absolute_channel;
 
 /// Bare names of the closed rooms `reader` is rostered in; empty when no room is closed or
 /// the reader is hatted (a hat never counts as rostered).

@@ -422,7 +422,7 @@ const PROFILE_SETTING_MAX_VALUE_BYTES: usize = 8 * 1024;
 
 /// May `auth` read and write `id_tag`'s profile settings?
 ///
-/// The profile itself, or `SADM`. Both `leader` and `moderator` are deliberately excluded:
+/// The profile itself; SADM has no power here. Both `leader` and `moderator` are deliberately excluded:
 /// these are a member's own preferences, and on a community tenant `leader` is held by
 /// ordinary member profiles who are not that member — moderating the tenant's inbox is not
 /// authority over a member's preferences either. Same line
@@ -450,9 +450,8 @@ const PROFILE_SETTING_MAX_VALUE_BYTES: usize = 8 * 1024;
 /// `cloudillo_types::utils::normalize_id_tag`.
 pub fn may_access_profile_settings(auth: &AuthCtx, id_tag: &str) -> bool {
 	auth.scope.is_none()
-		&& ((auth.id_tag.as_ref() == id_tag
-			&& crate::roles::highest_role_level(&auth.roles) > crate::roles::FOLLOWER_LEVEL)
-			|| crate::abac::is_admin(auth))
+		&& auth.id_tag.as_ref() == id_tag
+		&& crate::roles::highest_role_level(&auth.roles) > crate::roles::FOLLOWER_LEVEL
 }
 
 /// Query parameters for listing profile settings
@@ -580,23 +579,19 @@ mod tests {
 
 	fn auth(id_tag: &str, roles: &[&str], scope: Option<&str>) -> AuthCtx {
 		AuthCtx {
-			tn_id: TnId(1),
-			id_tag: id_tag.into(),
-			roles: roles.iter().map(|r| Box::from(*r)).collect(),
 			scope: scope.map(Box::from),
 			anonymous: scope.is_some(),
-			hat: None,
-			exp: None,
-			auth_time: None,
+			..AuthCtx::subject(TnId(1), id_tag, roles.iter().map(|r| Box::from(*r)).collect())
 		}
 	}
 
 	#[test]
-	fn profile_settings_admit_the_profile_itself_and_sadm() {
+	fn profile_settings_admit_only_the_profile_itself() {
 		let target = "bob.example";
 
 		assert!(may_access_profile_settings(&auth(target, &["leader"], None), target));
-		assert!(may_access_profile_settings(&auth("root.example", &["SADM"], None), target));
+		// SADM has no power over another tenant's data.
+		assert!(!may_access_profile_settings(&auth("root.example", &["SADM"], None), target));
 
 		// A community member holds `contributor`/`moderator`, never `leader` — and these are
 		// their own preferences. Requiring `leader` locked every member out of the endpoint

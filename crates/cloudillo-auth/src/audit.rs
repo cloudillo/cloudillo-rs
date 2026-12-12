@@ -162,7 +162,7 @@ pub async fn get_audit(
 	Auth(auth): Auth,
 	Query(q): Query<audit::AuditFilter>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<AuditListRes>>)> {
-	if !cloudillo_core::abac::is_tenant_account(&auth, &id_tag) {
+	if !cloudillo_core::abac::is_tenant_self(&auth, &id_tag) {
 		return Err(Error::PermissionDenied);
 	}
 	let query = q.into_query(Some(auth.tn_id), None)?;

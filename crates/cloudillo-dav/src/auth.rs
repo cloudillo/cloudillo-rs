@@ -13,7 +13,7 @@
 //! 1. Reads `Authorization: Basic base64(anything:token)`
 //! 2. Ignores the username field — DAV clients use it inconsistently, and the token is
 //!    already a self-identifying credential. The token alone is authoritative.
-//! 3. Validates the token via `auth_adapter.validate_api_key(token)`
+//! 3. Validates the token via `cloudillo_core::middleware::resolve_api_key`
 //! 4. Verifies the key's tenant matches the Host-derived tenant (per the bearer-auth pattern
 //!    in `cloudillo_core::middleware::require_auth`) — prevents using a token issued for
 //!    one tenant against another tenant's `cl-o.*` domain on a multi-tenant server.
@@ -140,12 +140,6 @@ pub async fn dav_basic_auth(
 		return unauthorized();
 	}
 
-	// Validate the API token.
-	let Ok(validation) = app.auth_adapter.validate_api_key(password).await else {
-		warn!("DAV: API key validation failed");
-		return unauthorized();
-	};
-
 	// Tenant binding: the token's tenant must match the Host-derived tenant. Without this,
 	// a token issued on a multi-tenant server for user Bob would work against user Alice's
 	// `cl-o.alice/dav/...` URL — the client-facing principal would say Alice, but the data
@@ -158,20 +152,14 @@ pub async fn dav_basic_auth(
 		warn!("DAV: unknown tenant for Host '{}'", host_id_tag.0);
 		return unauthorized();
 	};
-	if validation.tn_id != host_tn_id {
-		warn!(
-			"DAV: token tenant {:?} doesn't match Host tenant {:?} (host idTag '{}')",
-			validation.tn_id, host_tn_id, host_id_tag.0
-		);
+	// Validates the key, the tenant binding and the MFA rule (a settings read error fails
+	// closed), shared with the bearer path.
+	let Ok(validation) =
+		cloudillo_core::middleware::resolve_api_key(&app, password, host_tn_id).await
+	else {
+		warn!("DAV: API key refused for host idTag '{}'", host_id_tag.0);
 		return unauthorized();
-	}
-	// Normally a no-op: DAV keys are scoped. A settings read error fails closed.
-	if !matches!(
-		cloudillo_core::middleware::api_key_refused_by_mfa(&app, &validation).await,
-		Ok(false)
-	) {
-		return unauthorized();
-	}
+	};
 
 	// Scope check — path-aware so the same middleware covers CardDAV + CalDAV + principal.
 	let scopes = validation.scopes.as_deref().unwrap_or("");
@@ -186,20 +174,10 @@ pub async fn dav_basic_auth(
 		return forbidden();
 	}
 
+	cloudillo_core::middleware::touch_api_key(&app, &validation, req.extensions()).await;
+
 	// Build the same AuthCtx as the bearer-token middleware.
-	let ctx = AuthCtx {
-		tn_id: validation.tn_id,
-		id_tag: validation.id_tag,
-		roles: validation
-			.roles
-			.map(|r| cloudillo_core::roles::parse_roles(&r))
-			.unwrap_or_default(),
-		scope: validation.scopes,
-		anonymous: false,
-		hat: None,
-		exp: None,
-		auth_time: None,
-	};
+	let ctx = AuthCtx::from_api_key(validation);
 	req.extensions_mut().insert(Auth(ctx));
 
 	next.run(req).await

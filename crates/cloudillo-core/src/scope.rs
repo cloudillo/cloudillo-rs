@@ -4,11 +4,15 @@
 //! Central, fail-closed scope enforcement for scoped credentials.
 //!
 //! A `scope` string is a comma-separated list, parsed by
-//! [`cloudillo_types::types::ScopeSet`], mixing two kinds of entry:
+//! [`cloudillo_types::types::ScopeSet`], mixing three kinds of entry:
 //!
-//! - **At most one delegated entry** — share links (`file:{file_id}:{R|C|W}`), app
-//!   publishing (`apkg:publish`) or a remote-context key (`rfile:{id_tag}:{root}:{R|W}`),
+//! - **Delegated entries** — up to ten file roots and drives (`file:{root}:{R|W}`,
+//!   `file:~{room}:{R|W}`, …), or exactly one share link (`file:{file_id}:{R|C|W}:{ref}`),
+//!   app publishing (`apkg:publish`) or remote-context key (`rfile:{id_tag}:{root}:{R|W}`),
 //!   parsed by [`cloudillo_types::types::TokenScope`].
+//! - **Post channels** — up to ten `messages:post:~{room}` entries; they reach
+//!   `POST /api/actions` (the action handler narrows it to `MSG` in a listed room) and
+//!   `GET /api/channels`.
 //! - **Any number of capabilities** — `carddav:*`, `caldav:*`, `notifications:read`,
 //!   `notifications:push`, as typed into the `scopes` field of `POST /api/auth/api-keys`.
 //!
@@ -99,11 +103,16 @@ fn file_surface(method: &Method, path: &str) -> bool {
 /// The entries are ORed: the delegated entry's surface, each capability's DAV family,
 /// `notifications:read` → exactly `GET /api/notifications`, and `notifications:push` →
 /// exactly `GET /api/notifications/vapid-key`, `POST /api/notifications/subscriptions`
-/// and `DELETE /api/notifications/subscriptions/{id}`. Every valid set also reaches
+/// and `DELETE /api/notifications/subscriptions/{id}`, and any `messages:post:~{room}` →
+/// `POST /api/actions` plus `GET /api/channels` (the room check is the action handler's).
+/// Every valid set also reaches
 /// `DELETE /api/auth/current-api-key`, so a scoped key can revoke itself.
 ///
+/// A list with several delegated entries passes when any one of them does.
+///
 /// **Fails closed**: a scope string [`ScopeSet::parse`] rejects (blank or unknown entry,
-/// two delegated entries) grants nothing, anywhere. Tenant API keys are minted with the
+/// a duplicate target, more than ten delegated entries, a mixed `apkg:publish` / `rfile:` /
+/// share-link entry) grants nothing, anywhere. Tenant API keys are minted with the
 /// full tenant-owner role set regardless of their `scopes` column, so "malformed" must
 /// never degrade to "unrestricted".
 ///
@@ -119,7 +128,7 @@ pub fn scope_permits(scope: Option<&str>, method: &Method, path: &str) -> bool {
 		return false;
 	};
 
-	set.delegated.as_ref().is_some_and(|ts| delegated_permits(ts, method, path))
+	set.delegated.iter().any(|ts| delegated_permits(ts, method, path))
 		|| (CARDDAV_PREFIXES.iter().any(|p| path_in_family(path, p))
 			&& capability_permits(&set, method, Capability::CardDavRead, Capability::CardDavWrite))
 		|| (CALDAV_PREFIXES.iter().any(|p| path_in_family(path, p))
@@ -128,6 +137,9 @@ pub fn scope_permits(scope: Option<&str>, method: &Method, path: &str) -> bool {
 			&& method == Method::GET
 			&& matches!(path, "/api/notifications" | "/api/notifications/count"))
 		|| (set.has(Capability::NotificationsPush) && push_route(method, path))
+		|| (!set.post_channels.is_empty()
+			&& ((method == Method::POST && path == "/api/actions")
+				|| (method == Method::GET && path == "/api/channels")))
 		|| (method == Method::DELETE && path == "/api/auth/current-api-key")
 }
 
@@ -233,6 +245,37 @@ mod tests {
 	}
 
 	#[test]
+	fn post_channel_scope_reaches_only_action_post_and_channel_list() {
+		for s in ["messages:post:~general", "messages:post:~general,messages:post:~fin"] {
+			let s = Some(s);
+			assert!(scope_permits(s, &Method::POST, "/api/actions"));
+			assert!(scope_permits(s, &Method::GET, "/api/channels"));
+			assert!(scope_permits(s, &Method::DELETE, "/api/auth/current-api-key"));
+			for (m, p) in [
+				(Method::GET, "/api/actions"),
+				(Method::POST, "/api/actions/x/accept"),
+				(Method::POST, "/api/channels"),
+				(Method::GET, "/api/channels/general"),
+				(Method::GET, "/api/files"),
+				(Method::GET, "/api/search"),
+				(Method::POST, "/api/uploads/standard"),
+				(Method::GET, "/api/notifications"),
+				(Method::GET, "/api/contacts"),
+			] {
+				assert!(!scope_permits(s, &m, p), "{s:?} on {m} {p}");
+			}
+		}
+		// Mixed with a file root: both surfaces.
+		let s = Some("file:f1~abc:R,messages:post:~general");
+		assert!(scope_permits(s, &Method::POST, "/api/actions"));
+		assert!(scope_permits(s, &Method::GET, "/api/files"));
+		// Next to a solo entry the list is malformed and grants nothing.
+		let s = Some("apkg:publish,messages:post:~general");
+		assert!(!scope_permits(s, &Method::POST, "/api/actions"));
+		assert!(!scope_permits(s, &Method::POST, "/api/uploads/apkg"));
+	}
+
+	#[test]
 	fn apkg_scope_stays_on_the_publish_surface() {
 		let s = Some("apkg:publish");
 		assert!(scope_permits(s, &Method::POST, "/api/uploads/apkg"));
@@ -305,10 +348,12 @@ mod tests {
 	fn every_valid_scope_reaches_only_self_revoke() {
 		for s in [
 			"file:f1~x:R",
+			"file:a:R,file:__root__:W",
 			"file:*:W,notifications:read,notifications:push",
 			"rfile:bob.example:__root__:W",
 			"carddav:read",
 			"notifications:read",
+			"messages:post:~general",
 		] {
 			let s = Some(s);
 			assert!(scope_permits(s, &Method::DELETE, "/api/auth/current-api-key"), "{s:?}");
@@ -323,7 +368,7 @@ mod tests {
 			}
 		}
 		// Malformed stays fail-closed
-		for s in ["", "bogus", "file:a:R,file:b:R"] {
+		for s in ["", "bogus", "file:a:R,file:a:W"] {
 			assert!(!scope_permits(Some(s), &Method::DELETE, "/api/auth/current-api-key"), "{s}");
 		}
 	}

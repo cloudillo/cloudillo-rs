@@ -46,6 +46,8 @@ pub struct VersionView {
 	pub replaced_by: Option<Box<str>>,
 	pub size: Option<u64>,
 	pub saved_by: Option<Box<str>>,
+	/// Name of the access key it was saved through (JSON `savedVia`; `None`: none or unknown).
+	pub saved_via: Option<Box<str>>,
 	pub saved_at: Option<ApiTime>,
 	pub name: Option<Box<str>>,
 	pub named_by: Option<Box<str>>,
@@ -132,6 +134,7 @@ pub async fn list_versions(
 			replaced_by: v.replaced_by,
 			size: v.size,
 			saved_by: v.saved_by,
+			saved_via: v.saved_via,
 			saved_at: v.saved_at.map(Into::into),
 			name: v.name,
 			named_by: v.named_by,

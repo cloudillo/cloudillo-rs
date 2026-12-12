@@ -174,16 +174,7 @@ mod tests {
 	}
 
 	fn subject(id_tag: &str) -> AuthCtx {
-		AuthCtx {
-			tn_id: TnId(1),
-			id_tag: id_tag.into(),
-			roles: Box::new([]),
-			scope: None,
-			anonymous: false,
-			hat: None,
-			exp: None,
-			auth_time: None,
-		}
+		AuthCtx::subject(TnId(1), id_tag, Box::new([]))
 	}
 
 	/// `tenant_id_tag` must be the hosting tenant, not the *target* profile: ABAC's ownership

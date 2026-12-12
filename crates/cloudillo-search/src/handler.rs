@@ -10,25 +10,26 @@
 //! subject, which the derivation below turns into [`SubjectAccessLevel::Public`],
 //! the level `GET /api/files` gives the same caller. Three layers, in order:
 //!
-//! 1. **Scoped tokens.** A share-link holder carries `file:{id}:{R|C|W}`. Only
-//!    that variant is accepted — an unparseable or `apkg:publish` scope is a
-//!    hard 403, never a widening. The token confines the query to its own
-//!    document tree and to file/document rows: a link recipient has no business
-//!    searching the tenant's posts or profiles.
+//! 1. **Scoped tokens.** A share link (`file:{id}:{R|C|W}:{ref}`) or an API key
+//!    holding `file:` roots and/or drive entries (`ScopeSet`) searches within
+//!    exactly its grants, and only file/document rows. Any other scope —
+//!    `rfile:`, `apkg:publish`, capabilities or post rooms alone, an unparseable
+//!    string — is a hard 403, never a widening.
 //!
-//!    A scope narrows the *subtree*; the visibility derivation below still runs
-//!    for every caller and the scope applies on top of it. A share link to a
-//!    folder is not a grant over that folder's Direct and Connected children, and
-//!    `GET /api/files` does not treat it as one either. The one exception is
-//!    [`SearchOptions::scope_grant_file_id`]: the shared file's own row and the
-//!    deep `'D'` parts of its tree bypass the level filter, because the share
-//!    *is* permission to read that document — without it a link to a private
-//!    note would search to zero hits inside a note its holder can open. Child
-//!    `'F'` rows in the tree are never hits; their container stands for them.
+//!    The grants are [`SearchScope`], the SQL mirror of
+//!    `file_access::scope_resolve` (most specific wins; every match grants read).
+//!    A live root *is* the grant: its own rows, every entry below a folder root,
+//!    and the deep `'D'` parts of a covered document bypass the level filter.
+//!    Cross-document `'F'` link targets are not hits: search is no wider than
+//!    listing. Child `'F'` rows of a tree are never hits (a root naming one
+//!    excepted); their container stands for them. A drive entry grants nothing
+//!    by itself: a key holding one is gated as its holder, unscoped
+//!    (`file_access::unscoped_auth`), and only rows in its drives pass.
 //!
-//!    A scoped token is never the owner, whatever its subject says: share-link
-//!    tokens are minted with `sub: None` and `iss` = the tenant, and validation
-//!    resolves `id_tag` as `sub.unwrap_or(iss)`. See [`subject_level`].
+//!    A token without a drive entry is never the owner, whatever its subject
+//!    says: share-link tokens are minted with `sub: None` and `iss` = the tenant,
+//!    and validation resolves `id_tag` as `sub.unwrap_or(iss)`. See
+//!    [`subject_level`].
 //! 2. **SQL prefilter.** Per object type, the same rule the corresponding list
 //!    endpoint applies, so pagination counts only rows the caller could see:
 //!
@@ -47,12 +48,9 @@
 //!
 //!    An owner — caller `id_tag` == tenant `id_tag` *and* no scope — gets
 //!    `visible_levels = None`, and then no predicate is emitted at all.
-//! 3. **Redundant post-check.** The SQL prefilter above *is* the authorization.
-//!    It is `file_id == scope || root_id == scope` against the scope's resolved
-//!    content id, the same predicate the adapter already pushed down for
-//!    `scope_file_id`, so under a correct prefilter it
-//!    never drops a row. Kept as a cross-check against future drift in either
-//!    half, and loud: a non-zero drop count logs at `warn!`.
+//!
+//! The SQL prefilter *is* the authorization, scope included: no post-filter runs
+//! behind it, so pages and counts stay exact.
 //!
 //! # Pagination
 //!
@@ -73,7 +71,7 @@
 //! no token at all, where `?q=a` — a `"a"*` prefix matching most of the corpus —
 //! would otherwise cost two full ranked FTS scans, each re-running the per-row
 //! correlated `EXISTS` over `actions`. The decision reads the raw adapter row
-//! count, before the post-check, so it stays consistent with what the SQL
+//! count, so it stays consistent with what the SQL
 //! matched. Not `tokio::join!`ed with the page: that would undo the skip.
 //!
 //! When it does run, the count **saturates** at
@@ -96,9 +94,9 @@ use cloudillo_types::{
 	meta_adapter::{
 		ENTRY_PART_KIND, FileResolution, ProfileRelation, ProfileType, SEARCH_MAX_CONTENT_TYPES,
 		SEARCH_MAX_LIMIT, SEARCH_MAX_OFFSET, SEARCH_MAX_TAGS, SearchMatch, SearchOptions,
-		SearchRow,
+		SearchRoot, SearchRow, SearchScope,
 	},
-	types::{AccessLevel, ApiResponse, ApiTime, CursorData, TokenScope, delegated_scope},
+	types::{AccessLevel, ApiResponse, ApiTime, CursorData, ScopeSet},
 };
 use serde::{Deserialize, Serialize};
 
@@ -229,6 +227,21 @@ pub async fn get_search(
 	let authenticated = maybe_auth.is_some();
 	// Tokenless: the `""` subject, which every guest test below treats like `"guest"`.
 	let auth = maybe_auth.unwrap_or_else(|| AuthCtx::guest(tn_id));
+	// A delegated token searches only within its file roots and drives. Anything else —
+	// `rfile:`, `apkg:publish`, capabilities or post rooms alone, a string this build cannot
+	// parse — is denied rather than ignored.
+	let scope = match auth.scope.as_deref() {
+		None => None,
+		Some(s) => Some(searchable_scope(s).ok_or(Error::PermissionDenied)?),
+	};
+	// A drive entry narrows the holder's own unscoped access and grants nothing by itself, so
+	// a key holding one is gated unscoped (`file_access::unscoped_auth`), inside its drives
+	// only; roots alone stay guest + grant.
+	let auth = if scope.as_ref().is_some_and(ScopeSet::has_drives) {
+		file_access::unscoped_auth(&auth)
+	} else {
+		auth
+	};
 	if q.q.chars().count() > MAX_QUERY_CHARS {
 		return Err(Error::ValidationError("Search query too long".into()));
 	}
@@ -302,29 +315,24 @@ pub async fn get_search(
 		opts.obj_tp = Some(guest_obj_tp(opts.obj_tp.take()));
 	}
 
-	if let Some(scope) = auth.scope.as_deref() {
-		// Only a file scope reaches here; anything else — including a scope
-		// string this build cannot parse — is denied rather than ignored.
-		let Some(TokenScope::File { file_id, .. }) = delegated_scope(scope) else {
-			return Err(Error::PermissionDenied);
-		};
-		// The scope names an entry; index rows are keyed by content `file_id` (a folder's is
-		// its entry id), so narrow on the content the entry places. A BLOB content id binds
-		// no entry: it narrows, but grants nothing past the ordinary gate.
-		let entry =
-			cloudillo_core::file_access::resolve_scope_entry(&app.meta_adapter, tn_id, &file_id)
-				.await;
-		let content_id =
-			entry.as_ref().map_or_else(|| file_id.clone(), |f| f.index_id().to_string());
-		opts.scope_file_id = Some(content_id.clone());
-		// The share itself is the grant: the shared file's own row and the deep
-		// parts of its document tree stay visible even at Direct visibility, or a
-		// share link to a private document would search to zero hits inside a
-		// document its holder can open. Child `'F'` rows in the tree are never hits;
-		// their container stands for them.
-		if let Some(entry) = entry {
-			opts.scope_grant_file_id = Some(entry.entry_id);
+	if let Some(set) = &scope {
+		// Roots bind as `scope_resolve` binds them: a trashed, inactive or BLOB-content root
+		// grants nothing.
+		let mut grants = SearchScope::default();
+		for (root, _) in file_access::live_roots(&app, tn_id, set).await? {
+			grants.roots.push(SearchRoot {
+				content_id: root.index_id().into(),
+				folder: root.file_tp.as_deref() == Some("FLDR"),
+				entry_id: root.entry_id,
+			});
 		}
+		for (drive, _) in set.drives() {
+			match drive.channel(&tenant_id_tag) {
+				Some(channel) => grants.drives.push(channel),
+				None => grants.all_drives = true,
+			}
+		}
+		opts.scope = Some(grants);
 		opts.obj_tp = Some(scope_obj_tp(opts.obj_tp.take()));
 	}
 
@@ -338,14 +346,9 @@ pub async fn get_search(
 		opts.file_id = Some(f.root_id.as_deref().unwrap_or(f.index_id()).into());
 	}
 
-	// Redundant cross-check, not a second gate — see the module docs. Checked against the
-	// resolved content id, as the rows carry content ids, not the scope's entry id.
-	let scope_content = opts.scope_file_id.as_deref();
-	let fetched = app.meta_adapter.search(tn_id, &opts).await?;
-	let fetched_len = fetched.len();
+	let rows = app.meta_adapter.search(tn_id, &opts).await?;
+	let fetched_len = rows.len();
 
-	// Decided off `fetched_len`, the raw adapter row count, not the post-checked
-	// `rows.len()` below, so it stays consistent with what the SQL matched.
 	let total = match total_from_page(offset, fetched_len, limit) {
 		Some(total) => total,
 		// Taken over the same SQL filters as the page, so it agrees with it
@@ -354,26 +357,9 @@ pub async fn get_search(
 		None => app.meta_adapter.count_search(tn_id, &opts).await?,
 	};
 
-	let rows: Vec<SearchRow> = fetched
-		.into_iter()
-		.filter(|row| {
-			!matches!(row.obj_tp, OBJ_FILE | OBJ_DOC)
-				|| scope_content
-					.is_none_or(|sc| *row.obj_id == *sc || row.root_id.as_deref() == Some(sc))
-		})
-		.collect();
-	if rows.len() < fetched_len {
-		warn!(
-			tn_id = %tn_id,
-			dropped = fetched_len - rows.len(),
-			"Search scope post-check dropped rows the SQL prefilter admitted"
-		);
-	}
-
 	// Keyed off the rows this page returns. What keeps a `'P'` row — and so a
 	// profile's picture — away from a caller who may not see it is the `obj_tp`
-	// narrowing above plus the adapter's identified-viewer test, not the scope
-	// post-check, which only ever touches `'F'` and `'D'` rows.
+	// narrowing above plus the adapter's identified-viewer test.
 	let nav_params = read_nav_params(&app, tn_id, &rows).await;
 	let profile_meta = read_profile_meta(&app, tn_id, &rows).await;
 	let hits: Vec<SearchHit> =
@@ -389,15 +375,18 @@ pub async fn get_search(
 	Ok((StatusCode::OK, Json(response)))
 }
 
+/// A delegated scope string `get_search` serves: one with file roots and/or drives.
+fn searchable_scope(scope: &str) -> Option<ScopeSet> {
+	ScopeSet::parse(scope).filter(|set| set.file_roots().next().is_some() || set.has_drives())
+}
+
 /// The match count when the page alone settles it, `None` when the second FTS
 /// scan has to run.
 ///
 /// A *first* page shorter than `limit` is the whole match set, so its length is
 /// the answer. Anywhere else the page says nothing about what lies past it.
 ///
-/// `len` is the raw adapter row count, before the scope post-check, so the
-/// decision matches what the SQL matched rather than what survived a cross-check
-/// that never fires under a correct prefilter.
+/// `len` is the raw adapter row count, so the decision matches what the SQL matched.
 fn total_from_page(offset: u32, len: usize, limit: u32) -> Option<i64> {
 	(offset == 0 && len < usize::try_from(limit).unwrap_or(usize::MAX))
 		.then(|| i64::try_from(len).unwrap_or(i64::MAX))
@@ -415,7 +404,7 @@ fn total_from_page(offset: u32, len: usize, limit: u32) -> Option<i64> {
 /// subject alone would derive `Owner` for every such guest and skip the
 /// visibility block entirely. Such a token identifies nobody, so it is treated as
 /// the anonymous caller it is; what it may see beyond the public level comes from
-/// [`SearchOptions::scope_grant_file_id`] alone.
+/// [`SearchOptions::scope`] roots alone.
 ///
 /// **Any** scoped token is demoted this way, including the tenant owner's own —
 /// minted with `sub: Some(&auth.id_tag)`, which resolves to the same `id_tag` as
@@ -424,7 +413,7 @@ fn total_from_page(offset: u32, len: usize, limit: u32) -> Option<i64> {
 /// grants its own scope plus public content and no ambient authority from
 /// whoever's session minted it. The observable consequence — not a bug — is that
 /// the tenant owner searching from inside their own app iframe sees only
-/// `visibility='P'` rows outside the `scope_grant_file_id` exemption.
+/// `visibility='P'` rows outside the scope roots' exemption.
 ///
 /// The anonymous test is `abac::names_tenant_without_being_it` (share link, via-embed), the
 /// owner test `abac::is_tenant_self`.
@@ -677,6 +666,16 @@ mod tests {
 		raw.split(',').map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect()
 	}
 
+	/// Only file roots or drives open search; a post-only or capability-only key is refused.
+	#[test]
+	fn only_root_or_drive_scopes_are_searchable() {
+		assert!(searchable_scope("messages:post:~ops").is_none());
+		assert!(searchable_scope("carddav:read").is_none());
+		assert!(searchable_scope("not a scope").is_none());
+		assert!(searchable_scope("file:~ops:R").is_some());
+		assert!(searchable_scope("file:f1~a:R,messages:post:~ops").is_some());
+	}
+
 	#[test]
 	fn type_names_map_to_obj_tp_codes() {
 		assert_eq!(parse_types(&split("file,doc")), vec!['F', 'D']);
@@ -743,14 +742,8 @@ mod tests {
 
 	fn ctx(id_tag: &str, scope: Option<&str>, roles: &[&str]) -> AuthCtx {
 		AuthCtx {
-			tn_id: TnId(1),
-			id_tag: id_tag.into(),
-			roles: roles.iter().map(|r| (*r).into()).collect(),
 			scope: scope.map(Into::into),
-			anonymous: false,
-			hat: None,
-			exp: None,
-			auth_time: None,
+			..AuthCtx::subject(TnId(1), id_tag, roles.iter().map(|r| (*r).into()).collect())
 		}
 	}
 

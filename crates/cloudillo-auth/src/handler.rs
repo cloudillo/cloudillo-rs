@@ -333,7 +333,7 @@ pub async fn post_session_renew(
 	OptionalAuth(auth): OptionalAuth,
 ) -> ClResult<(StatusCode, Json<ApiResponse<Login>>)> {
 	let auth = auth.ok_or(Error::Unauthorized)?;
-	// Only the account itself (or SADM) trades a session for an owner login. A share-link
+	// Only the account itself trades a session for an owner login. A share-link
 	// token's `id_tag` *is* the tenant (it is minted `sub: None`), so it would satisfy the
 	// host binding in `create_tenant_login` and trade a read-only file scope for an owner
 	// session; a role-less credential naming the tenant must not either. Denied at once.
@@ -383,7 +383,7 @@ pub async fn post_logout(
 	JsonBody(req): JsonBody<LogoutReq>,
 ) -> ClResult<StatusCode> {
 	if req.everywhere {
-		if !cloudillo_core::abac::is_tenant_account(&auth, &host_id_tag) {
+		if !cloudillo_core::abac::is_tenant_self(&auth, &host_id_tag) {
 			warn!(subject = %auth.id_tag, "sign out everywhere denied - not the account");
 			return Err(Error::PermissionDenied);
 		}
@@ -711,7 +711,8 @@ fn narrow_to_presented(expanded: Option<String>, presented: &[Box<str>]) -> Opti
 /// separators are tolerated the same way.
 fn normalized_dav_scope(requested: &str) -> Option<String> {
 	use cloudillo_types::types::Capability;
-	let set = ScopeSet::parse(requested).filter(|set| set.delegated.is_none())?;
+	let set = ScopeSet::parse(requested)
+		.filter(|set| set.delegated.is_empty() && set.post_channels.is_empty())?;
 	let dav = |c: &Capability| {
 		matches!(
 			c,
@@ -743,7 +744,7 @@ fn normalized_dav_scope(requested: &str) -> Option<String> {
 /// which pins the ladder and the `scope_char_within` cap this composes. There is no `App` test
 /// harness in the tree to pin the composition itself.
 #[expect(clippy::too_many_arguments, reason = "caller identity flags")]
-async fn validated_scope(
+pub(crate) async fn validated_scope(
 	app: &App,
 	tn_id: TnId,
 	tenant_id_tag: &str,
@@ -1368,23 +1369,25 @@ pub async fn post_access_token(
 		// Exchange API key for access token (no auth required)
 		debug!("Exchanging API key for access token");
 
-		// Validate the API key
-		let validation = app.auth_adapter.validate_api_key(&api_key).await.map_err(|e| {
+		// Validate the API key: tenant binding, MFA rule, and a member key's live leader roles
+		let validation = cloudillo_core::middleware::resolve_api_key(&app, &api_key, tn_id)
+			.await
+			.map_err(|e| {
 			warn!("API key validation failed: {:?}", e);
 			Error::PermissionDenied
 		})?;
 
-		// Verify API key belongs to this tenant
-		if validation.tn_id != tn_id {
-			warn!(
-				"API key tenant mismatch: key belongs to {:?} but request is for {:?}",
-				validation.tn_id, tn_id
-			);
+		// A member key is used directly, never exchanged: a JWT would freeze the member's roles
+		// until it expires, while direct use re-reads them on every request.
+		if validation.sub.is_some() {
+			warn!("API key exchange refused: member key");
 			return Err(Error::PermissionDenied);
 		}
-		if cloudillo_core::middleware::api_key_refused_by_mfa(&app, &validation).await? {
-			return Err(Error::PermissionDenied);
-		}
+		// `validate_api_key` records nothing; this exchange is a key use like any other
+		let _ = app
+			.auth_adapter
+			.touch_api_key(validation.key_id, Some(&addr.ip().to_string()))
+			.await;
 
 		// A key carrying a capability (DAV, notifications) reaches its routes directly, and an
 		// `rfile:` key is only good for the proxy-token broker: neither is exchanged for an
@@ -1394,7 +1397,7 @@ pub async fn post_access_token(
 				warn!("API key exchange refused: malformed scope list");
 				return Err(Error::PermissionDenied);
 			};
-			if matches!(set.delegated, Some(TokenScope::RemoteFile { .. })) {
+			if set.delegated.iter().any(|ts| matches!(ts, TokenScope::RemoteFile { .. })) {
 				warn!("API key exchange refused: rfile key");
 				return Err(Error::PermissionDenied);
 			}
@@ -2114,7 +2117,7 @@ pub async fn post_complete_onboarding(
 	JsonBody(req): JsonBody<CompleteOnboardingReq>,
 ) -> ClResult<StatusCode> {
 	// The account itself, SADM excluded: no other session may retire its welcome link.
-	if !cloudillo_core::abac::is_tenant_account(&auth, &tenant_id_tag) {
+	if !cloudillo_core::abac::is_tenant_self(&auth, &tenant_id_tag) {
 		warn!(caller = %auth.id_tag, "complete-onboarding: not the account itself");
 		return Err(Error::PermissionDenied);
 	}
@@ -2367,14 +2370,9 @@ mod tests {
 
 	fn auth_ctx(anonymous: bool, scope: Option<&str>) -> auth_adapter::AuthCtx {
 		auth_adapter::AuthCtx {
-			tn_id: TnId(1),
-			id_tag: "alice.example.com".into(),
-			roles: Box::default(),
 			scope: scope.map(Box::from),
 			anonymous,
-			hat: None,
-			exp: None,
-			auth_time: None,
+			..auth_adapter::AuthCtx::subject(TnId(1), "alice.example.com", Box::default())
 		}
 	}
 

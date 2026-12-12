@@ -30,6 +30,7 @@ use super::error::{PowError, RateLimitError};
 use super::extractors::AddressKey;
 use super::pow::PowCounterStore;
 use crate::prelude::*;
+use cloudillo_types::auth_adapter::RateTier;
 
 /// Type alias for a keyed rate limiter
 type KeyedLimiter<K> = RateLimiter<K, DashMapStateStore<K>, DefaultClock>;
@@ -39,6 +40,8 @@ type KeyedLimiter<K> = RateLimiter<K, DashMapStateStore<K>, DefaultClock>;
 struct TierLimiters<K: Clone + Hash + Eq = AddressKey> {
 	short_term: Arc<KeyedLimiter<K>>,
 	long_term: Arc<KeyedLimiter<K>>,
+	/// Short-term burst, advertised in `RateLimit-Policy`
+	burst: u32,
 }
 
 impl<K: Clone + Hash + Eq> TierLimiters<K> {
@@ -63,7 +66,7 @@ impl<K: Clone + Hash + Eq> TierLimiters<K> {
 			.allow_burst(config.long_term_burst);
 		let long_term = Arc::new(RateLimiter::keyed(long_quota));
 
-		Self { short_term, long_term }
+		Self { short_term, long_term, burst: config.short_term_burst.get() }
 	}
 
 	/// Check if both short and long term limits allow the request
@@ -118,6 +121,7 @@ impl CategoryLimiters {
 				return Err(RateLimitError::RateLimited {
 					level: key.level_name(),
 					retry_after: wait_time,
+					policy: None,
 				});
 			}
 		}
@@ -157,6 +161,9 @@ pub struct RateLimitManager {
 	// pruned only by the daily auth cleanup task; a flood of minted identities grows
 	// the map until then. Prune more often if that shows up.
 	identity: TierLimiters<Box<str>>,
+	/// Per API key id, one map per [`RateTier`]. Pruned with the identity bucket.
+	api_key_normal: TierLimiters<i64>,
+	api_key_bulk: TierLimiters<i64>,
 	/// Global ban list
 	bans: RwLock<LruCache<AddressKey, BanEntry>>,
 	/// Penalty tracking per address
@@ -201,6 +208,8 @@ impl RateLimitManager {
 			ban_hook: OnceLock::new(),
 			categories,
 			identity: TierLimiters::new(&config.identity),
+			api_key_normal: TierLimiters::new(&config.api_key_normal),
+			api_key_bulk: TierLimiters::new(&config.api_key_bulk),
 			bans: RwLock::new(LruCache::new(ban_cap)),
 			penalties: RwLock::new(LruCache::new(penalty_cap)),
 			pow_store: PowCounterStore::new(PowConfig::default()),
@@ -217,6 +226,8 @@ impl RateLimitManager {
 			}
 		}
 		self.identity.retain_recent();
+		self.api_key_normal.retain_recent();
+		self.api_key_bulk.retain_recent();
 	}
 
 	/// Create with custom PoW config
@@ -273,9 +284,41 @@ impl RateLimitManager {
 	pub fn check_identity(&self, id_tag: &str) -> Result<(), RateLimitError> {
 		if let Err(retry_after) = self.identity.check(&Box::from(id_tag)) {
 			self.total_limited.fetch_add(1, Ordering::Relaxed);
-			return Err(RateLimitError::RateLimited { level: "identity", retry_after });
+			return Err(RateLimitError::RateLimited {
+				level: "identity",
+				retry_after,
+				policy: None,
+			});
 		}
 		Ok(())
+	}
+
+	/// Check the per-key bucket of an API-key caller at its tier. Replaces the per-IP
+	/// `authed` and the identity buckets for key traffic; the IP ban is checked
+	/// separately ([`Self::check_ban_only`]). A 429 carries the tier's burst as
+	/// `RateLimit-Policy`.
+	pub fn check_api_key(&self, key_id: i64, tier: RateTier) -> Result<(), RateLimitError> {
+		let limiters = match tier {
+			RateTier::Normal => &self.api_key_normal,
+			RateTier::Bulk => &self.api_key_bulk,
+		};
+		if let Err(retry_after) = limiters.check(&key_id) {
+			self.total_limited.fetch_add(1, Ordering::Relaxed);
+			return Err(RateLimitError::RateLimited {
+				level: "api_key",
+				retry_after,
+				policy: Some(limiters.burst),
+			});
+		}
+		Ok(())
+	}
+
+	/// The global ban gate alone, without any rate bucket.
+	pub fn check_ban_only(&self, addr: &IpAddr) -> Result<(), RateLimitError> {
+		match self.check_ban(addr) {
+			Some(ban) => Err(RateLimitError::Banned { remaining: ban.remaining_duration() }),
+			None => Ok(()),
+		}
 	}
 
 	/// Check if address is banned
@@ -538,6 +581,42 @@ mod tests {
 		assert!(matches!(err, RateLimitError::RateLimited { level: "identity", .. }));
 		// Another identity has its own bucket
 		assert!(manager.check_identity("bob.example").is_ok());
+	}
+
+	#[test]
+	fn test_api_key_buckets_are_per_key() {
+		let config = RateLimitConfig {
+			api_key_normal: RateLimitTierConfig::new(1, 2, 1000, 100),
+			..RateLimitConfig::default()
+		};
+		let manager = RateLimitManager::new(&config);
+
+		assert!(manager.check_api_key(7, RateTier::Normal).is_ok());
+		assert!(manager.check_api_key(7, RateTier::Normal).is_ok());
+		let err = manager.check_api_key(7, RateTier::Normal).unwrap_err();
+		assert!(matches!(
+			err,
+			RateLimitError::RateLimited { level: "api_key", policy: Some(2), .. }
+		));
+		// Another key has its own bucket
+		assert!(manager.check_api_key(8, RateTier::Normal).is_ok());
+		// ...and key traffic never drains the identity bucket
+		assert!(manager.check_identity("alice.example").is_ok());
+	}
+
+	#[test]
+	fn test_api_key_bulk_allows_more_than_normal() {
+		let config = RateLimitConfig {
+			api_key_normal: RateLimitTierConfig::new(1, 2, 1000, 100),
+			api_key_bulk: RateLimitTierConfig::new(1, 5, 1000, 100),
+			..RateLimitConfig::default()
+		};
+		let manager = RateLimitManager::new(&config);
+		let passed = |tier| (0..10).take_while(|_| manager.check_api_key(1, tier).is_ok()).count();
+		let normal = passed(RateTier::Normal);
+		// Same key id at the other tier: the tiers are separate maps
+		let bulk = passed(RateTier::Bulk);
+		assert_eq!((normal, bulk), (2, 5));
 	}
 
 	#[test]

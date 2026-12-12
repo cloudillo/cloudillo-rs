@@ -438,7 +438,7 @@ pub async fn get_totp(
 	IdTag(id_tag): IdTag,
 	Auth(auth): Auth,
 ) -> ClResult<(StatusCode, Json<ApiResponse<TotpStatus>>)> {
-	cloudillo_core::abac::require_tenant_account(&auth, &id_tag)?;
+	cloudillo_core::abac::require_tenant_self(&auth, &id_tag, "tenant account")?;
 	let mode = mfa_mode(&app).await?;
 	let enrolled = app.auth_adapter.get_totp(auth.tn_id).await?.is_some();
 	let response = ApiResponse::new(TotpStatus { mode, enrolled });
@@ -454,7 +454,7 @@ pub async fn post_enroll(
 	Auth(auth): Auth,
 	JsonBody(req): JsonBody<TotpEnrollReq>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<TotpEnrollRes>>)> {
-	cloudillo_core::abac::require_tenant_account(&auth, &id_tag)?;
+	cloudillo_core::abac::require_tenant_self(&auth, &id_tag, "tenant account")?;
 	if mfa_mode(&app).await? == "off" {
 		return Err(Error::PermissionDenied);
 	}
@@ -485,7 +485,7 @@ pub async fn post_confirm(
 	Auth(auth): Auth,
 	JsonBody(req): JsonBody<TotpCodeReq>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<TotpStatus>>)> {
-	cloudillo_core::abac::require_tenant_account(&auth, &id_tag)?;
+	cloudillo_core::abac::require_tenant_self(&auth, &id_tag, "tenant account")?;
 	let mode = mfa_mode(&app).await?;
 	if mode == "off" {
 		return Err(Error::PermissionDenied);
@@ -520,7 +520,7 @@ pub async fn delete_totp(
 	Auth(auth): Auth,
 	JsonBody(req): JsonBody<TotpCodeReq>,
 ) -> ClResult<StatusCode> {
-	cloudillo_core::abac::require_tenant_account(&auth, &id_tag)?;
+	cloudillo_core::abac::require_tenant_self(&auth, &id_tag, "tenant account")?;
 	if mfa_mode(&app).await? == "required" {
 		return Err(Error::PermissionDenied);
 	}

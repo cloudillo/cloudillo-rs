@@ -279,14 +279,9 @@ mod tests {
 
 	fn subject(id_tag: &str, scope: Option<&str>) -> AuthCtx {
 		AuthCtx {
-			tn_id: TnId(1),
-			id_tag: id_tag.into(),
-			roles: Box::new([]),
 			scope: scope.map(Box::from),
 			anonymous: scope.is_some(),
-			hat: None,
-			exp: None,
-			auth_time: None,
+			..AuthCtx::subject(TnId(1), id_tag, Box::new([]))
 		}
 	}
 

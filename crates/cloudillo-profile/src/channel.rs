@@ -23,7 +23,7 @@ use cloudillo_core::roles::{
 };
 use cloudillo_types::auth_adapter::AuthCtx;
 use cloudillo_types::meta_adapter::{Channel, UpdateChannelData};
-use cloudillo_types::types::ApiResponse;
+use cloudillo_types::types::{ApiResponse, ScopeSet};
 use cloudillo_types::validation::validate_channel_name;
 
 /// One room on the porch. `status` is `in`, `needs:<role>` or `invitation-only`.
@@ -171,11 +171,16 @@ pub async fn list_channels(
 	IdTag(tenant_id_tag): IdTag,
 	OptionalAuth(maybe_auth): OptionalAuth,
 ) -> ClResult<(StatusCode, Json<ApiResponse<Vec<PorchEntry>>>)> {
-	// A drive scope narrows: the subject's own standing (scope cleared), then only rooms they can
-	// enter that lie in a scoped drive. No admin view through a drive-scoped token.
-	let drive = file_access::drive_scope(maybe_auth.as_ref().and_then(|a| a.scope.as_deref()))
-		.map(|(d, _)| d);
-	let unscoped = drive.as_ref().and(maybe_auth.as_ref()).map(file_access::unscoped_auth);
+	// Drive entries narrow: the subject's own standing (scope cleared), then only rooms they can
+	// enter that lie in a scoped drive (any entry). No admin view through a drive-scoped token.
+	// `messages:post:~room` entries narrow the same way, to their listed rooms.
+	// A key of file roots only keeps the scoped evaluation.
+	let drives = maybe_auth
+		.as_ref()
+		.and_then(|a| a.scope.as_deref())
+		.and_then(ScopeSet::parse)
+		.filter(|set| set.has_drives() || !set.post_channels.is_empty());
+	let unscoped = drives.as_ref().and(maybe_auth.as_ref()).map(file_access::unscoped_auth);
 	let eval_auth = unscoped.as_ref().or(maybe_auth.as_ref());
 	let (reader, roles, hatted): (&str, &[Box<str>], bool) = match eval_auth {
 		Some(auth) => (auth.id_tag.as_ref(), &auth.roles[..], auth.hat.is_some()),
@@ -184,7 +189,7 @@ pub async fn list_channels(
 	let is_tenant = eval_auth.is_some_and(|a| abac::is_tenant_self(a, &tenant_id_tag));
 	let is_real_auth = eval_auth.is_some() && !reader.is_empty() && reader != "guest";
 	let is_admin =
-		drive.is_none() && (is_tenant || eval_auth.is_some_and(abac::is_unscoped_moderator));
+		drives.is_none() && (is_tenant || eval_auth.is_some_and(abac::is_unscoped_moderator));
 
 	// `follower` ("they follow us") is the direction the visibility ladder means.
 	let rel = abac::subject_relation_to_tenant(&app, tn_id, reader).await?;
@@ -207,9 +212,13 @@ pub async fn list_channels(
 		} else {
 			porch_status(&c, roles, roster.contains(&c.name), hatted)
 		};
-		if let Some(d) = &drive {
+		if let Some(set) = &drives {
 			let room = absolute_channel(&tenant_id_tag, &c.name);
-			if status != "in" || !d.matches(Some(&*room), &tenant_id_tag) {
+			let listed = set.post_channels.iter().any(|r| *r == *c.name);
+			if status != "in"
+				|| (!listed
+					&& file_access::drive_level(set, Some(&*room), &tenant_id_tag).is_none())
+			{
 				continue;
 			}
 		}

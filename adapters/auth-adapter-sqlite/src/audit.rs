@@ -66,6 +66,9 @@ pub(crate) async fn list_audit_events(
 	if let Some(outcome) = q.outcome.as_deref() {
 		query.push(" AND outcome = ").push_bind(outcome.to_owned());
 	}
+	if let Some(key_id) = q.key_id {
+		query.push(" AND json_extract(details, '$.keyId') = ").push_bind(key_id);
+	}
 	if let Some(cursor) = q.cursor {
 		query.push(" AND id < ").push_bind(cursor);
 	}

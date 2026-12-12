@@ -37,7 +37,7 @@ pub async fn post_rotate(
 	Auth(auth): Auth,
 	IdTag(id_tag): IdTag,
 ) -> ClResult<(StatusCode, Json<ApiResponse<AuthKey>>)> {
-	cloudillo_core::abac::require_tenant_account(&auth, &id_tag)?;
+	cloudillo_core::abac::require_tenant_self(&auth, &id_tag, "tenant account")?;
 	let key = cloudillo_core::profile_keys::rotate_profile_key(&app, auth.tn_id).await?;
 	audit::record_event(
 		&app,
@@ -62,7 +62,7 @@ pub async fn post_revoke(
 	IdTag(id_tag): IdTag,
 	Path(key_id): Path<String>,
 ) -> ClResult<StatusCode> {
-	cloudillo_core::abac::require_tenant_account(&auth, &id_tag)?;
+	cloudillo_core::abac::require_tenant_self(&auth, &id_tag, "tenant account")?;
 	cloudillo_core::profile_keys::revoke_profile_key(&app, auth.tn_id, &auth.id_tag, &key_id)
 		.await?;
 	audit::record_event(

@@ -722,11 +722,8 @@ async fn ws_bus_probe(IdTag(tenant): IdTag, OptionalAuth(auth): OptionalAuth) ->
 }
 
 /// `get_ws_file_changes`'s pre-upgrade decision.
-async fn ws_file_changes_probe(
-	IdTag(tenant): IdTag,
-	OptionalAuth(auth): OptionalAuth,
-) -> StatusCode {
-	let admitted = auth.as_ref().is_some_and(|a| ws_file_changes_admission(a, &tenant));
+async fn ws_file_changes_probe(OptionalAuth(auth): OptionalAuth) -> StatusCode {
+	let admitted = auth.as_ref().is_some_and(ws_file_changes_admission);
 	if admitted { StatusCode::OK } else { StatusCode::FORBIDDEN }
 }
 

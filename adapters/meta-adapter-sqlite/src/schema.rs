@@ -484,7 +484,7 @@ const CALENDAR_ALARM_INDEX_DDL: &str = "CREATE INDEX IF NOT EXISTS idx_cobj_next
 /// Initialize the database schema with all required tables and indexes
 pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 	// Current schema version - update this when adding new migrations
-	const CURRENT_DB_VERSION: i64 = 73;
+	const CURRENT_DB_VERSION: i64 = 74;
 
 	let mut tx = db.begin().await?;
 
@@ -703,6 +703,7 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			created_at INTEGER DEFAULT (unixepoch()),
 			updated_at INTEGER DEFAULT (unixepoch()),
 			content_saved_by text,		-- id_tag who saved the current content (NULL: unknown)
+			content_saved_via text,		-- access key name it was saved through (NULL: none)
 			content_saved_at integer,	-- when the current content was saved
 			broken_at INTEGER,			-- Tombstone written by the cross-context refresh endpoint
 			broken_reason TEXT,			-- BrokenReason enum: 'deleted' | 'revoked'
@@ -766,6 +767,7 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			replaced_by text,			-- id_tag of the caller who replaced it
 			size integer,				-- orig variant size in bytes
 			saved_by text,				-- id_tag who saved this content (NULL: unknown)
+			saved_via text,				-- access key name it was saved through (NULL: none)
 			saved_at integer,			-- when this content was saved
 			PRIMARY KEY(tn_id, e_id, f_id)
 		)",
@@ -800,6 +802,7 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			e_id integer NOT NULL,
 			expected_f_id integer NOT NULL,
 			replaced_by text,
+			saved_via text,				-- access key name the replace came through
 			max_history_size integer,	-- bytes; the old content goes to history only up to this
 			created_at integer NOT NULL DEFAULT (unixepoch()),
 			PRIMARY KEY(tn_id, f_id)
@@ -898,6 +901,7 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			root_id text,
 			issuer_tag text NOT NULL,
 			hat_tag text,					-- Community whose hat the issuer wore (signed `h` claim)
+			via text,						-- 'api' when posted with an API key (signed `via`)
 			channel text,					-- Absolute channel `@tenant~name`; NULL => open floor
 			status char(1) DEFAULT 'P',		-- A active, C awaiting confirmation, X rejected,
 											-- D deleted, R draft, S scheduled, P pending,
@@ -3556,6 +3560,16 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			.execute(&mut *tx)
 			.await?;
 		set_db_version(&mut tx, 73).await?;
+	}
+
+	// Migration v74: access-key attribution — the signed `via` claim on actions, and the key
+	// name a file version was saved through.
+	if version < 74 {
+		add_column_if_missing(&mut tx, "actions", "via", "text").await?;
+		add_column_if_missing(&mut tx, "entry_versions", "saved_via", "text").await?;
+		add_column_if_missing(&mut tx, "entries", "content_saved_via", "text").await?;
+		add_column_if_missing(&mut tx, "pending_replaces", "saved_via", "text").await?;
+		set_db_version(&mut tx, 74).await?;
 	}
 
 	// Unversioned and idempotent: a DB that reached v58 on a pre-rename build still has

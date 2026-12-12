@@ -13,7 +13,7 @@
 //! [`Error::PermissionDenied`] naming the incumbent.
 //!
 //! Reads are gated too, one step looser: the listing is owner / community leader
-//! / site admin ([`require_format_reader`]), not any authenticated caller. The
+//! ([`require_format_reader`]), not any authenticated caller. The
 //! full manifest set names every app a tenant runs and everything each of them
 //! indexes, which is the same enumeration [`check_claim`] refuses to put in its
 //! 403 body.
@@ -305,7 +305,7 @@ pub async fn delete_doc_format(
 ///
 /// Apps never reach this route at all (`scope_permits` denies it to file
 /// scopes), so the caller is always the shell acting with an unscoped session
-/// credential. Requiring the tenant owner — or SADM — is what stops a federated
+/// credential. Requiring the tenant owner is what stops a federated
 /// visitor, who also reaches this tenant's Host context with a valid token, from
 /// claiming or deleting a content type on a node that is not theirs.
 ///
@@ -320,17 +320,16 @@ fn require_tenant_admin(auth: &AuthCtx, tenant_id_tag: &str) -> ClResult<()> {
 	Err(Error::PermissionDenied)
 }
 
-/// Owner, community leader, or site admin. Looser than [`require_tenant_admin`] —
+/// Owner or community leader. Looser than [`require_tenant_admin`] —
 /// reading which formats a tenant registered is a leader-level operation, whereas
 /// claiming one is the owner's alone — but strictly tighter than "any
 /// authenticated caller", which would let a federated visitor enumerate the
 /// tenant's apps and their full index manifests: exactly what [`check_claim`]
 /// withholds from its bare 403.
 ///
-/// Checked here rather than by moving the route into `protected.rs`'s
-/// `require_leader` group: `SADM` is not part of `roles::ROLE_HIERARCHY`, so that
-/// group would lock a site admin out of the sibling `PUT`/`DELETE` routes
-/// [`require_tenant_admin`] deliberately admits them to.
+/// Checked in the handler rather than by a route-level `require_leader` layer:
+/// `GET`, `PUT` and `DELETE` share one router (`doc_formats()`), and the writes
+/// need the stricter owner-only [`require_tenant_admin`] gate.
 fn require_format_reader(auth: &AuthCtx, tenant_id_tag: &str) -> ClResult<()> {
 	if abac::is_tenant_self(auth, tenant_id_tag) || abac::is_unscoped_leader(auth) {
 		return Ok(());
@@ -470,16 +469,7 @@ mod tests {
 	use super::*;
 
 	fn auth(id_tag: &str, roles: &[&str]) -> AuthCtx {
-		AuthCtx {
-			tn_id: TnId(1),
-			id_tag: id_tag.into(),
-			roles: roles.iter().map(|r| (*r).into()).collect(),
-			scope: None,
-			anonymous: false,
-			hat: None,
-			exp: None,
-			auth_time: None,
-		}
+		AuthCtx::subject(TnId(1), id_tag, roles.iter().map(|r| (*r).into()).collect())
 	}
 
 	/// The whole read/write matrix for these two routes, in one table.
@@ -496,7 +486,8 @@ mod tests {
 			("the tenant owner", auth("alice.example", &["leader"]), true, true),
 			// Names the account but holds no roles: defence in depth.
 			("a role-less tenant credential", auth("alice.example", &[]), false, false),
-			("a site admin", auth("root.example", &["SADM"]), true, true),
+			// SADM has no power inside another tenant.
+			("a site admin", auth("root.example", &["SADM"]), false, false),
 			("a community leader", auth("bob.example", &["leader"]), true, false),
 			// A member below leader is still a visitor as far as this route goes.
 			("a contributor", auth("carol.example", &["contributor"]), false, false),

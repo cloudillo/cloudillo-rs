@@ -322,7 +322,7 @@ async fn in_onboarding(
 	auth: &auth_adapter::AuthCtx,
 	tenant_id_tag: &str,
 ) -> ClResult<bool> {
-	if auth.exp.is_none() || !cloudillo_core::abac::is_tenant_account(auth, tenant_id_tag) {
+	if auth.exp.is_none() || !cloudillo_core::abac::is_tenant_self(auth, tenant_id_tag) {
 		return Ok(false);
 	}
 	let fresh_after = Timestamp::now().add_seconds(-ONBOARDING_FRESH_SECS);

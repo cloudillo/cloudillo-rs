@@ -1203,7 +1203,7 @@ async fn status_of(fx: &Fixture, tn: TnId, action_id: &str) -> Option<String> {
 	for _ in 0..30 {
 		let rows = fx.app.meta_adapter.list_actions(tn, &opts).await.unwrap();
 		last = rows.first().and_then(|a| a.status.as_deref().map(str::to_owned));
-		if last.as_deref().is_some_and(|s| s != "P") {
+		if last.as_deref().is_some_and(|s| !matches!(s, "P" | "V")) {
 			break;
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1505,6 +1505,17 @@ async fn inbound_edges() {
 	let mut t = claims(&r, "POST");
 	t.c = text();
 	check(&mut rep, "IB-187", &r, Deny, deliver(fx, ALICE, &sign(&r, &t)).await);
+	// `via` is `"api"` or absent: any other value is refused.
+	for (rule, via, want, name) in [
+		("IB-191", "zqm", Deny, "ie-via-unknown"),
+		("IB-192", "api", Allow, "ie-via-api"),
+	] {
+		let r = issuer(fx, ALICE, Relation::Connected, "", name).await;
+		let mut t = claims(&r, "POST");
+		t.c = text();
+		t.via = Some(via.into());
+		check(&mut rep, rule, &r, want, deliver(fx, ALICE, &sign(&r, &t)).await);
+	}
 	let r = issuer(fx, ALICE, Relation::Connected, "", "ie-bad-kid").await;
 	let mut t = claims(&r, "POST");
 	t.k = "k9".into();

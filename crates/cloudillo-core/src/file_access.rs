@@ -18,7 +18,7 @@ use crate::prelude::*;
 use cloudillo_types::auth_adapter::AuthCtx;
 use cloudillo_types::meta_adapter;
 use cloudillo_types::meta_adapter::FileView;
-use cloudillo_types::types::{AccessLevel, DriveTarget, TokenScope, delegated_scope};
+use cloudillo_types::types::{AccessLevel, DriveTarget, ScopeSet, TokenScope};
 
 pub use cloudillo_types::meta_adapter::MAX_PARENT_DEPTH;
 
@@ -46,13 +46,48 @@ impl From<FileAccessError> for Error {
 	}
 }
 
-/// The drive scope (`file:__root__|~name|*:{R|W}`) `scope` carries, with its level cap.
-/// `None` for no scope and for every other scope.
-pub fn drive_scope(scope: Option<&str>) -> Option<(DriveTarget, AccessLevel)> {
-	match delegated_scope(scope?)? {
-		TokenScope::Drive { drive, access } => Some((drive, access)),
-		_ => None,
-	}
+/// Whether `scope` is a valid list holding at least one drive entry
+/// (`file:__root__|~name|*:{R|W}`): a key that narrows its holder rather than only granting.
+/// False for no scope, a malformed list and a list of file roots only.
+pub fn has_drive_entry(scope: Option<&str>) -> bool {
+	scope.and_then(ScopeSet::parse).is_some_and(|set| set.has_drives())
+}
+
+/// The drive entry of `set` holding an entry in `channel` (absolute form, `None` = main drive)
+/// of tenant `tenant_id_tag`. A specific drive (`__root__`, `~room`) beats `*`; at most one of
+/// each can match, since a list never names the same target twice.
+fn drive_match<'s>(
+	set: &'s ScopeSet,
+	channel: Option<&str>,
+	tenant_id_tag: &str,
+) -> Option<(&'s DriveTarget, AccessLevel)> {
+	set.drives()
+		.filter(|(drive, _)| drive.matches(channel, tenant_id_tag))
+		.min_by_key(|(drive, _)| matches!(drive, DriveTarget::All))
+}
+
+/// The level cap the drive entries of `set` put on an entry in `channel`; `None` when no drive
+/// entry holds that drive. See [`drive_match`] for the precedence.
+pub fn drive_level(
+	set: &ScopeSet,
+	channel: Option<&str>,
+	tenant_id_tag: &str,
+) -> Option<AccessLevel> {
+	drive_match(set, channel, tenant_id_tag).map(|(_, level)| level)
+}
+
+/// What a scope list decides for one entry: its most specific matching entry
+/// ([`scope_resolve`]).
+// Short-lived, returned once per request; boxing would change the contract for no gain.
+#[allow(clippy::large_enum_variant)]
+pub enum ScopeMatch {
+	/// A file root covers the entry and grants `level`.
+	Root { root: FileView, level: AccessLevel },
+	/// No file root does, but a drive entry holds the entry's drive: the holder's own unscoped
+	/// access, capped at `level`.
+	Drive { drive: DriveTarget, level: AccessLevel },
+	/// Outside every entry.
+	None,
 }
 
 /// `auth` with its scope cleared, for a drive-scoped caller's unscoped evaluation (room gate,
@@ -350,10 +385,10 @@ pub fn role_access_level(user_roles: &[Box<str>]) -> AccessLevel {
 /// row nothing else does — the remote owner and the community leader included. On a local row,
 /// Admin level or the community `moderator` role pass too; Write grantees may edit, not delete.
 /// The room caps the role: a moderator outside the file's room does not pass on that.
-/// A scoped caller passes only with a `file:` scope at level `W` on a live folder and `file`
-/// strictly inside it (never the root); the handlers then apply [`scope_allows_lifecycle`].
-/// A drive scope narrows instead: level `W`, `file` in a scoped drive, and the unscoped rule for
-/// the same subject (its level recomputed unscoped, since `level` arrives capped).
+/// A scoped caller follows the entry [`scope_resolve`] matches for `file`. A file root: level
+/// `W`, the root a live folder and `file` strictly inside it (never the root); the handlers then
+/// apply [`scope_allows_lifecycle`]. A drive entry narrows instead: level `W` and the unscoped
+/// rule for the same subject (its level recomputed unscoped, since `level` arrives capped).
 /// Fails closed on a lookup error.
 pub async fn can_manage_lifecycle(
 	app: &App,
@@ -362,22 +397,22 @@ pub async fn can_manage_lifecycle(
 	ctx: &FileAccessCtx<'_>,
 	level: AccessLevel,
 ) -> bool {
-	if let Some((drive, access)) = drive_scope(ctx.scope) {
-		if !access.can_write() || !drive.matches(file.channel, ctx.tenant_id_tag) {
-			return false;
+	let Some(scope) = ctx.scope else {
+		return manages_lifecycle_unscoped(app, tn_id, file, ctx, level).await;
+	};
+	let Some(set) = ScopeSet::parse(scope) else { return false };
+	match scope_resolve(app, tn_id, ctx.tenant_id_tag, &set, file).await {
+		Ok(ScopeMatch::Root { root, level }) => {
+			level.can_write()
+				&& matches!(in_folder(app, tn_id, &root, file.entry_id, false).await, Ok(true))
 		}
-		let ctx = ctx.unscoped();
-		let level = get_access_level(app, tn_id, *file, &ctx, None).await;
-		return manages_lifecycle_unscoped(app, tn_id, file, &ctx, level).await;
+		Ok(ScopeMatch::Drive { level, .. }) if level.can_write() => {
+			let ctx = ctx.unscoped();
+			let level = get_access_level(app, tn_id, *file, &ctx, None).await;
+			manages_lifecycle_unscoped(app, tn_id, file, &ctx, level).await
+		}
+		_ => false,
 	}
-	if let Some(scope) = ctx.scope {
-		let Ok(Some((root, access))) = live_scope_root(app, tn_id, scope).await else {
-			return false;
-		};
-		return access.can_write()
-			&& matches!(in_folder(app, tn_id, &root, file.entry_id, false).await, Ok(true));
-	}
-	manages_lifecycle_unscoped(app, tn_id, file, ctx, level).await
 }
 
 /// The unscoped half of [`can_manage_lifecycle`].
@@ -452,25 +487,185 @@ pub async fn check_lifecycle(
 	Ok(())
 }
 
-/// The live entry a `file:` scope is bound to, with the level it grants. `None` for any other
-/// scope (malformed, capability-only, `apkg:`, `rfile:`), an unresolvable target, or one that is
-/// not active or sits in the trash — trashing the root cuts its scopes off.
-async fn live_scope_root(
-	app: &App,
-	tn_id: TnId,
-	scope: &str,
-) -> ClResult<Option<(FileView, AccessLevel)>> {
-	let Some(token_scope) = delegated_scope(scope) else { return Ok(None) };
-	let Some((scope_id, access)) = token_scope.file_grant() else { return Ok(None) };
-	let Some(root) = resolve_scope_entry(&app.meta_adapter, tn_id, scope_id).await else {
+/// Whether a resolved root is live: active and not in the trash.
+async fn is_live(app: &App, tn_id: TnId, root: &FileView) -> ClResult<bool> {
+	Ok(matches!(root.status, meta_adapter::FileStatus::Active)
+		&& !in_trash(app, tn_id, root).await?)
+}
+
+/// The live entry a `file:{file_id}` root is bound to. `None` for an unresolvable target, or one
+/// that is not active or sits in the trash — trashing the root cuts its scopes off.
+pub async fn live_root(app: &App, tn_id: TnId, file_id: &str) -> ClResult<Option<FileView>> {
+	let Some(root) = resolve_scope_entry(&app.meta_adapter, tn_id, file_id).await else {
 		return Ok(None);
 	};
-	if !matches!(root.status, meta_adapter::FileStatus::Active)
-		|| in_trash(app, tn_id, &root).await?
-	{
+	Ok(is_live(app, tn_id, &root).await?.then_some(root))
+}
+
+/// Every file root of `set` ([`ScopeSet::file_roots`]) that is live ([`live_root`]), with its
+/// level, in list order.
+pub async fn live_roots(
+	app: &App,
+	tn_id: TnId,
+	set: &ScopeSet,
+) -> ClResult<Vec<(FileView, AccessLevel)>> {
+	let mut roots = Vec::new();
+	for (root, level) in resolved_roots(&app.meta_adapter, tn_id, set).await {
+		if is_live(app, tn_id, &root).await? {
+			roots.push((root, level));
+		}
+	}
+	Ok(roots)
+}
+
+/// Every file root of `set` that resolves, live or not, with its level. The meta-only checks
+/// ([`check_scope_allows_file`], [`check_scope_allows_create_in`]) bind roots this way.
+pub async fn resolved_roots(
+	meta: &Arc<dyn meta_adapter::MetaAdapter>,
+	tn_id: TnId,
+	set: &ScopeSet,
+) -> Vec<(FileView, AccessLevel)> {
+	let mut roots = Vec::new();
+	for (file_id, level) in set.file_roots() {
+		if let Some(root) = resolve_scope_entry(meta, tn_id, file_id).await {
+			roots.push((root, level));
+		}
+	}
+	roots
+}
+
+/// The root that names `file` itself, else the root whose document tree `file` is a child of
+/// (depth-1: `root_id` always points to a top-level file), in that root's own drive — another
+/// drive's placement of a tree part is not under it.
+fn naming_root<'r>(
+	roots: &'r [(FileView, AccessLevel)],
+	file: &FileRef<'_>,
+) -> Option<&'r (FileView, AccessLevel)> {
+	roots.iter().find(|(r, _)| *r.entry_id == *file.entry_id).or_else(|| {
+		roots.iter().find(|(r, _)| {
+			file.root_id.is_some_and(|id| Some(id) == r.file_id.as_deref())
+				&& file.channel == r.channel.as_deref()
+		})
+	})
+}
+
+/// The first `pick` hit walking up `id`'s parent chain (`id` itself first when `or_self`): with a
+/// picker that matches folder roots, the deepest root holding `id`. Bounded by
+/// `MAX_PARENT_DEPTH`; read errors propagate.
+pub async fn nearest_up<'r, T: 'r>(
+	meta: &Arc<dyn meta_adapter::MetaAdapter>,
+	cache: &DirCache,
+	tn_id: TnId,
+	id: &str,
+	or_self: bool,
+	pick: impl Fn(&str) -> Option<&'r T>,
+) -> ClResult<Option<&'r T>> {
+	if or_self && let Some(hit) = pick(id) {
+		return Ok(Some(hit));
+	}
+	let mut current_id = id.to_string();
+	for _ in 0..MAX_PARENT_DEPTH {
+		let Some(entry) = resolve_dir_entry(meta, cache, tn_id, &current_id).await? else {
+			break;
+		};
+		let Some(parent_id) = entry.parent_id else { break };
+		if let Some(hit) = pick(&parent_id) {
+			return Ok(Some(hit));
+		}
+		current_id = parent_id.to_string();
+	}
+	Ok(None)
+}
+
+/// The deepest folder root holding `id` ([`nearest_up`]), `id` itself included when `or_self`.
+/// Non-folder roots never hold a subtree.
+pub async fn nearest_folder_root<'r>(
+	meta: &Arc<dyn meta_adapter::MetaAdapter>,
+	cache: &DirCache,
+	tn_id: TnId,
+	roots: &'r [(FileView, AccessLevel)],
+	id: &str,
+	or_self: bool,
+) -> ClResult<Option<&'r (FileView, AccessLevel)>> {
+	let is_folder = |r: &FileView| r.file_tp.as_deref() == Some("FLDR");
+	if !roots.iter().any(|(r, _)| is_folder(r)) {
 		return Ok(None);
 	}
-	Ok(Some((root, access)))
+	nearest_up(meta, cache, tn_id, id, or_self, |id| {
+		roots.iter().find(|(r, _)| *r.entry_id == *id && is_folder(r))
+	})
+	.await
+}
+
+/// The most specific entry of `set` for `file`, over the live file roots ([`live_root`]).
+///
+/// 1. A file root: one that names `file` itself or whose document tree it is in
+///    ([`naming_root`]); else the higher of a root linking `file` by an `'F'` share entry, capped
+///    at the link (the best link among several), and the folder holding `file` — the deepest,
+///    i.e. the first met walking up from `file` ([`nearest_folder_root`]). A tie goes to the
+///    folder.
+/// 2. Otherwise the drive entry holding `file`'s drive, a specific drive before `*`.
+pub async fn scope_resolve(
+	app: &App,
+	tn_id: TnId,
+	tenant_id_tag: &str,
+	set: &ScopeSet,
+	file: &FileRef<'_>,
+) -> ClResult<ScopeMatch> {
+	let roots = live_roots(app, tn_id, set).await?;
+	let cache = app.ext::<DirCache>()?;
+	scope_match(&app.meta_adapter, cache, tn_id, tenant_id_tag, set, &roots, file).await
+}
+
+/// [`scope_resolve`] over already bound `roots` (each a file root of `set` with its level). The
+/// meta-only core, so it can be exercised without an `App`.
+pub async fn scope_match(
+	meta: &Arc<dyn meta_adapter::MetaAdapter>,
+	cache: &DirCache,
+	tn_id: TnId,
+	tenant_id_tag: &str,
+	set: &ScopeSet,
+	roots: &[(FileView, AccessLevel)],
+	file: &FileRef<'_>,
+) -> ClResult<ScopeMatch> {
+	let matched = |(root, level): &(FileView, AccessLevel)| ScopeMatch::Root {
+		root: root.clone(),
+		level: *level,
+	};
+	if let Some(root) = naming_root(roots, file) {
+		return Ok(matched(root));
+	}
+	// Cross-document link: an `'F'` share entry with resource = target (`entry_id`) and
+	// subject = the scoped container — the order `share::post_share` writes. A lookup error is
+	// no link.
+	let mut linked: Option<(&FileView, AccessLevel)> = None;
+	for (root, level) in roots {
+		if let Ok(Some(perm)) =
+			meta.check_share_access(tn_id, 'F', file.entry_id, 'F', &root.entry_id).await
+		{
+			let level = (*level).min(AccessLevel::from_perm_char(perm));
+			if linked.is_none_or(|(_, best)| level > best) {
+				linked = Some((root, level));
+			}
+		}
+	}
+	// A link and the folder holding `file` both apply: take the higher level. A tie goes to the
+	// folder, since lifecycle checks need a folder root.
+	let folder = nearest_folder_root(meta, cache, tn_id, roots, file.entry_id, false).await?;
+	match (linked, folder) {
+		(Some((root, level)), Some(f)) if level > f.1 => {
+			return Ok(ScopeMatch::Root { root: root.clone(), level });
+		}
+		(_, Some(f)) => return Ok(matched(f)),
+		(Some((root, level)), None) => {
+			return Ok(ScopeMatch::Root { root: root.clone(), level });
+		}
+		(None, None) => {}
+	}
+	Ok(match drive_match(set, file.channel, tenant_id_tag) {
+		Some((drive, level)) => ScopeMatch::Drive { drive: drive.clone(), level },
+		None => ScopeMatch::None,
+	})
 }
 
 /// Whether `id` is a descendant of the folder `root`, or `root` itself when `or_root`. Always
@@ -491,13 +686,18 @@ async fn in_folder(
 	is_descendant_of(&app.meta_adapter, app.ext::<DirCache>()?, tn_id, id, &root.entry_id).await
 }
 
-/// Whether `id` is the folder a `file:` scope (any level) is bound to, or inside it. False for
-/// a document scope and every non-`file:` scope.
+/// Whether `id` is a live folder some `file:` root of `scope` (any level) is bound to, or inside
+/// one. False for document roots, every non-`file:` entry and a malformed list.
 pub async fn within_scope_folder(app: &App, tn_id: TnId, scope: &str, id: &str) -> ClResult<bool> {
-	match live_scope_root(app, tn_id, scope).await? {
-		Some((root, _)) => in_folder(app, tn_id, &root, id, true).await,
-		None => Ok(false),
+	let Some(set) = ScopeSet::parse(scope) else { return Ok(false) };
+	for (file_id, _) in set.file_roots() {
+		if let Some(root) = live_root(app, tn_id, file_id).await?
+			&& in_folder(app, tn_id, &root, id, true).await?
+		{
+			return Ok(true);
+		}
 	}
+	Ok(false)
 }
 
 /// A lifecycle verb, as [`scope_allows_lifecycle`] rules on it.
@@ -523,16 +723,20 @@ pub enum LifecycleOp {
 }
 
 /// The lifecycle rule for a scoped caller on `target`. `scope == None` → `Ok(())`: unscoped
-/// callers go through the role checks. With a scope, every verb needs a `file:` scope at level
-/// `W` on a live folder, and `target` strictly inside it (never the root). Move, restore and
-/// restore-as-copy also need the destination parent to be the root or inside it. Replace also
-/// passes on the root itself when the root is a BLOB — the only verb a document scope gets.
-/// Purge and share management are refused for every scope. `PermissionDenied` otherwise.
+/// callers go through the role checks. With a scope, the entry [`scope_resolve`] matches for
+/// `target` decides, at level `W`. Purge and share management are refused for every scope.
+/// `PermissionDenied` otherwise.
 ///
-/// A drive scope: level `W`, `target` in a scoped drive (every entry is strictly inside a drive
-/// root), and for move / restore / restore-as-copy a destination parent in the target's own
-/// drive, else `FileCrossRoom` (`None` = a drive root; a cross-drive root move is refused by the
-/// move itself). The unscoped lifecycle checks still run beside it — narrowing.
+/// A file root: a live folder with `target` strictly inside it (never the root). Replace also
+/// passes on the root itself when the root is a BLOB — the only verb a document scope gets.
+///
+/// A drive entry: `target` is in that drive (every entry is strictly inside a drive root). The
+/// unscoped lifecycle checks still run beside it — narrowing.
+///
+/// Move, restore and restore-as-copy also need the destination parent to resolve to an entry
+/// allowing `W` ([`destination_writable`]). From a root, a destination drive root (`None`) is
+/// refused; from a drive it is allowed, and a destination parent outside the target's own drive
+/// is `FileCrossRoom` (a cross-drive root move is refused by the move itself).
 pub async fn scope_allows_lifecycle(
 	app: &App,
 	tn_id: TnId,
@@ -545,45 +749,71 @@ pub async fn scope_allows_lifecycle(
 	if matches!(op, LifecycleOp::Purge | LifecycleOp::Share) {
 		return Err(Error::PermissionDenied);
 	}
-	if let Some((drive, access)) = drive_scope(Some(scope)) {
-		if !access.can_write() || !drive.matches(target.channel.as_deref(), tenant_id_tag) {
-			return Err(Error::PermissionDenied);
-		}
-		let same_drive = match op {
-			LifecycleOp::Move { new_parent: Some(parent) }
-			| LifecycleOp::RestoreFromTrash { parent: Some(parent) }
-			| LifecycleOp::CopyInto { parent: Some(parent) } => {
-				match app.meta_adapter.read_file(tn_id, &parent).await? {
-					Some(p) => p.channel == target.channel,
-					None => false,
-				}
-			}
-			_ => true,
-		};
-		// Another drive is a cross-drive move, refused as such (the client maps it to `EXDEV`).
-		return if same_drive { Ok(()) } else { Err(Error::FileCrossRoom) };
-	}
-	let Some((root, access)) = live_scope_root(app, tn_id, scope).await? else {
-		return Err(Error::PermissionDenied);
-	};
-	if !access.can_write() {
-		return Err(Error::PermissionDenied);
-	}
-	let inside = in_folder(app, tn_id, &root, &target.entry_id, false).await?;
-	let allowed = match op {
-		LifecycleOp::Rename | LifecycleOp::Trash | LifecycleOp::Versions => inside,
-		LifecycleOp::Replace => {
-			inside || (root.entry_id == target.entry_id && root.file_tp.as_deref() == Some("BLOB"))
-		}
+	let Some(set) = ScopeSet::parse(scope) else { return Err(Error::PermissionDenied) };
+	let destination = match &op {
 		LifecycleOp::Move { new_parent: parent }
 		| LifecycleOp::RestoreFromTrash { parent }
-		| LifecycleOp::CopyInto { parent } => match parent {
-			Some(parent) => inside && in_folder(app, tn_id, &root, &parent, true).await?,
-			None => false,
-		},
-		LifecycleOp::Purge | LifecycleOp::Share => false,
+		| LifecycleOp::CopyInto { parent } => Some(parent.as_deref()),
+		_ => None,
+	};
+	let file = FileRef::from_view(target, tenant_id_tag);
+	let allowed = match scope_resolve(app, tn_id, tenant_id_tag, &set, &file).await? {
+		ScopeMatch::Drive { level, .. } => {
+			if !level.can_write() {
+				return Err(Error::PermissionDenied);
+			}
+			let Some(Some(parent)) = destination else { return Ok(()) };
+			match app.meta_adapter.read_file(tn_id, parent).await? {
+				Some(p) if p.channel == target.channel => {
+					destination_writable(app, tn_id, tenant_id_tag, &set, &p).await?
+				}
+				// Another drive is a cross-drive move, refused as such (the client maps it to
+				// `EXDEV`).
+				_ => return Err(Error::FileCrossRoom),
+			}
+		}
+		ScopeMatch::Root { root, level } if level.can_write() => {
+			let inside = in_folder(app, tn_id, &root, &target.entry_id, false).await?;
+			match (&op, destination) {
+				(LifecycleOp::Replace, _) => {
+					inside
+						|| (root.entry_id == target.entry_id
+							&& root.file_tp.as_deref() == Some("BLOB"))
+				}
+				(_, Some(Some(parent))) if inside => {
+					match app.meta_adapter.read_file(tn_id, parent).await? {
+						Some(p) => {
+							destination_writable(app, tn_id, tenant_id_tag, &set, &p).await?
+						}
+						None => false,
+					}
+				}
+				(_, Some(_)) => false,
+				(_, None) => inside,
+			}
+		}
+		ScopeMatch::Root { .. } | ScopeMatch::None => false,
 	};
 	if allowed { Ok(()) } else { Err(Error::PermissionDenied) }
+}
+
+/// Whether `parent`, the destination of a move, restore or restore-as-copy, resolves to an entry
+/// allowing `W`: a file root it is (a folder) or sits inside, or a drive entry.
+async fn destination_writable(
+	app: &App,
+	tn_id: TnId,
+	tenant_id_tag: &str,
+	set: &ScopeSet,
+	parent: &FileView,
+) -> ClResult<bool> {
+	let file = FileRef::from_view(parent, tenant_id_tag);
+	Ok(match scope_resolve(app, tn_id, tenant_id_tag, set, &file).await? {
+		ScopeMatch::Root { root, level } => {
+			level.can_write() && in_folder(app, tn_id, &root, &parent.entry_id, true).await?
+		}
+		ScopeMatch::Drive { level, .. } => level.can_write(),
+		ScopeMatch::None => false,
+	})
 }
 
 /// Whether a file in `channel` is within the subject's ambient reach: open floor always is,
@@ -698,8 +928,10 @@ fn fshr_grant_level(
 
 /// Get access level for a subject on a file — the one level function.
 ///
-/// Scoped caller (`ctx.scope` set): the scope rung (see [`scope_grant`]); on a mismatch the
-/// identity rungs are skipped. Unscoped caller, first match wins:
+/// Scoped caller (`ctx.scope` set): the entry [`scope_resolve`] matches decides — a file root
+/// grants its level, a drive entry caps the caller's own unscoped ladder; outside every entry
+/// the identity rungs are skipped (and a key with a drive entry gets nothing at all). Unscoped
+/// caller, first match wins:
 /// 1. Ownership — the owner of a locally originating row has Admin access
 /// 2. Direct `share_entries` grant on this file, then the caller-supplied `inherited_share`, then a
 ///    parent-chain walk for a folder-inherited grant
@@ -735,27 +967,41 @@ async fn access_level(
 	inherited_share: Option<AccessLevel>,
 	skip_direct: bool,
 ) -> AccessLevel {
-	// A drive scope narrows: the subject's own unscoped ladder, denied outside the scoped
-	// drive(s) with no visibility fall-through, capped at the scope level.
-	if let Some((drive, access)) = drive_scope(ctx.scope) {
-		if !drive.matches(file.channel, ctx.tenant_id_tag) {
-			return AccessLevel::None;
+	let Some(scope) = ctx.scope else {
+		let level = identity_level(app, tn_id, file, ctx, inherited_share, skip_direct).await;
+		if level != AccessLevel::None {
+			return level;
 		}
-		let ctx = ctx.unscoped();
-		let level = identity_level(app, tn_id, file, &ctx, inherited_share, skip_direct).await;
-		let level = if level == AccessLevel::None {
-			visibility_level(app, tn_id, &file, &ctx).await
-		} else {
-			level
-		};
-		return level.min(access);
-	}
-	let level = match ctx.scope {
-		Some(scope) => scope_grant(app, tn_id, &file, scope).await.unwrap_or(AccessLevel::None),
-		None => identity_level(app, tn_id, file, ctx, inherited_share, skip_direct).await,
+		return visibility_level(app, tn_id, &file, ctx).await;
 	};
-	if level != AccessLevel::None {
-		return level;
+	// A malformed list grants nothing; a lookup error fails closed.
+	let set = ScopeSet::parse(scope);
+	let matched = match &set {
+		Some(set) => scope_resolve(app, tn_id, ctx.tenant_id_tag, set, &file)
+			.await
+			.unwrap_or(ScopeMatch::None),
+		None => ScopeMatch::None,
+	};
+	match matched {
+		// A file root grants its level.
+		ScopeMatch::Root { level, .. } if level != AccessLevel::None => return level,
+		// A drive entry narrows: the subject's own unscoped ladder, capped at the entry's level.
+		ScopeMatch::Drive { level: cap, .. } => {
+			let ctx = ctx.unscoped();
+			let level = identity_level(app, tn_id, file, &ctx, inherited_share, skip_direct).await;
+			let level = if level == AccessLevel::None {
+				visibility_level(app, tn_id, &file, &ctx).await
+			} else {
+				level
+			};
+			return level.min(cap);
+		}
+		ScopeMatch::Root { .. } | ScopeMatch::None => {}
+	}
+	// Outside every entry. A key with a drive entry is its holder narrowed: nothing, no
+	// visibility fall-through. Any other scope falls to the visibility rung as a guest.
+	if set.is_some_and(|set| set.has_drives()) {
+		return AccessLevel::None;
 	}
 	visibility_level(app, tn_id, &file, ctx).await
 }
@@ -904,62 +1150,6 @@ async fn identity_level(
 	}
 }
 
-/// The scope rung: what a `file:{file_id}:{R|C|W}` scope grants on `file`. `None` on a mismatch,
-/// an `ApkgPublish` or `RemoteFile` scope, an unparseable one, or a scope root that is not live
-/// (`live_scope_root`) — the caller then falls to the visibility rung.
-///
-/// Matches, in order: the scoped file itself; a child in its document tree (`root_id`); a file
-/// linked from it by an `'F'` share entry, capped at that entry; a descendant of a scoped folder.
-async fn scope_grant(
-	app: &App,
-	tn_id: TnId,
-	file: &FileRef<'_>,
-	scope: &str,
-) -> Option<AccessLevel> {
-	// A trashed or inactive scope root grants nothing, not even to files embedded in it.
-	// A read error fails closed.
-	let (scope_view, access) = live_scope_root(app, tn_id, scope).await.ok().flatten()?;
-	let entry_id = file.entry_id;
-	// Direct match, or document tree (depth-1: root_id always points to a top-level file) in the
-	// scoped entry's drive: another drive's placement of a tree part is not under this scope.
-	if *scope_view.entry_id == *entry_id
-		|| (file.root_id.is_some_and(|r| Some(r) == scope_view.file_id.as_deref())
-			&& file.channel == scope_view.channel.as_deref())
-	{
-		return Some(access);
-	}
-	let scope_entry_id = &*scope_view.entry_id;
-
-	// Cross-document link: an `'F'` share entry with resource = target (`entry_id`) and
-	// subject = the scoped container — the order `share::post_share` writes.
-	if let Ok(Some(perm)) = app
-		.meta_adapter
-		.check_share_access(tn_id, 'F', entry_id, 'F', scope_entry_id)
-		.await
-	{
-		return Some(access.min(AccessLevel::from_perm_char(perm)));
-	}
-
-	// Folder share: scope targets a folder; grant the scope's level to any file nested under
-	// it (linked via parent_id). Gated on the scoped target actually being a folder, so a
-	// document/file share link does not leak access across its parent_id siblings. Fails
-	// closed — a missing cache or read error yields no grant. DirCache is a required
-	// process-wide extension registered at app build (see crates/cloudillo/src/app.rs), so
-	// the else arm only fires on misconfiguration — log rather than fail silently.
-	let Ok(cache) = app.ext::<DirCache>() else {
-		warn!("DirCache extension missing; folder-share scope grant skipped");
-		return None;
-	};
-	let nested_under_scope =
-		scope_target_is_folder(&app.meta_adapter, cache, tn_id, scope_entry_id)
-			.await
-			.unwrap_or(false)
-			&& is_descendant_of(&app.meta_adapter, cache, tn_id, entry_id, scope_entry_id)
-				.await
-				.unwrap_or(false);
-	nested_under_scope.then_some(access)
-}
-
 /// What an id names, in `resolve_file`'s lookup order.
 enum IdTarget {
 	/// An entry id, or a non-BLOB content id naming a single entry.
@@ -1036,8 +1226,9 @@ pub async fn admitted(
 		check_lifecycle(app, tn_id, &view, &file, ctx, level, ctx.names_holder).await?;
 		return Ok(vec![(view, level)]);
 	}
-	// A drive scope looks its direct shares up like the unscoped subject it narrows.
-	let share_scope = if drive_scope(ctx.scope).is_some() { None } else { ctx.scope };
+	// A key with a drive entry looks its direct shares up like the unscoped subject it narrows
+	// (only its drive-matched entries read them; root-matched ones never run the identity rungs).
+	let share_scope = if has_drive_entry(ctx.scope) { None } else { ctx.scope };
 	let direct = match (share_scope, entries.first().and_then(|e| e.file_id.as_deref())) {
 		(None, Some(content_id)) if !ctx.user_id_tag.is_empty() => {
 			app.meta_adapter
@@ -1270,9 +1461,9 @@ async fn access_result(
 
 	// Cap access by file-to-file share entry when opened via embedding
 	// (resource = target, subject = the embedding container)
-	// A drive-scoped caller is the unscoped subject narrowed: the cap applies to it too.
+	// A key with a drive entry is the unscoped subject narrowed: the cap applies to it too.
 	if let Some(via_file_id) = via
-		&& (ctx.scope.is_none() || drive_scope(ctx.scope).is_some())
+		&& (ctx.scope.is_none() || has_drive_entry(ctx.scope))
 		&& access_level != AccessLevel::None
 	{
 		// The embedding container is named by any file id — a deduplicated content id names
@@ -1319,8 +1510,10 @@ pub enum ScopeCheck {
 /// `ScopeCheck::Allowed(level)` when the file is within scope,
 /// or `ScopeCheck::Denied` when the file is outside scope.
 ///
-/// The scope names an entry; it is resolved like `read_file` and matched against `file`'s
-/// `entry_id`, or against its `root_id` by the scope target's content `file_id`.
+/// Each `file:` root names an entry; it is resolved like `read_file` and matched against
+/// `file`'s `entry_id`, or against its `root_id` by the root's content `file_id`
+/// ([`naming_root`]; no folder subtree, no links). Otherwise [`drive_level`]: any entry in a
+/// listed drive (the caller's access check narrowed it). `apkg:` and `rfile:` grant nothing here.
 pub async fn check_scope_allows_file(
 	meta: &Arc<dyn meta_adapter::MetaAdapter>,
 	tn_id: TnId,
@@ -1330,32 +1523,14 @@ pub async fn check_scope_allows_file(
 ) -> ScopeCheck {
 	let Some(scope_str) = scope else { return ScopeCheck::NoScope };
 	// A malformed or capability-only scope carries no file grant: deny (least privilege)
-	let Some(token_scope) = delegated_scope(scope_str) else { return ScopeCheck::Denied };
-	match &token_scope {
-		TokenScope::File { file_id: scope_file_id, access, .. } => {
-			let Some(target) = resolve_scope_entry(meta, tn_id, scope_file_id).await else {
-				return ScopeCheck::Denied;
-			};
-			// Direct match, or document tree: scope is for a root, this file is a child in the
-			// root entry's drive
-			if target.entry_id == file.entry_id
-				|| (file.root_id.as_deref().is_some_and(|r| Some(r) == target.file_id.as_deref())
-					&& file.channel == target.channel)
-			{
-				return ScopeCheck::Allowed(*access);
-			}
-			ScopeCheck::Denied
-		}
-		// A drive scope: any entry in a scoped drive (the caller's access check narrowed it).
-		TokenScope::Drive { drive, access } => {
-			if drive.matches(file.channel.as_deref(), tenant_id_tag) {
-				ScopeCheck::Allowed(*access)
-			} else {
-				ScopeCheck::Denied
-			}
-		}
-		// Not a local user-data scope: `rfile:` grants nothing on this node.
-		TokenScope::ApkgPublish | TokenScope::RemoteFile { .. } => ScopeCheck::Denied,
+	let Some(set) = ScopeSet::parse(scope_str) else { return ScopeCheck::Denied };
+	let roots = resolved_roots(meta, tn_id, &set).await;
+	if let Some((_, level)) = naming_root(&roots, &FileRef::from_view(file, tenant_id_tag)) {
+		return ScopeCheck::Allowed(*level);
+	}
+	match drive_level(&set, file.channel.as_deref(), tenant_id_tag) {
+		Some(level) => ScopeCheck::Allowed(level),
+		None => ScopeCheck::Denied,
 	}
 }
 
@@ -1367,12 +1542,17 @@ pub async fn check_scope_allows_file(
 /// used by folder share links with editor (Write) access, letting guests upload
 /// directly into the shared folder (or any subfolder).
 ///
-/// Allowed (with Write scope) when ANY of:
-/// - `root_id == scope_file_id` (document-tree rule, same as the sync variant)
-/// - `parent_id == scope_file_id` (direct child of the shared folder)
-/// - `parent_id` is a descendant of `scope_file_id` (nested subfolder)
+/// The most specific entry of the list decides, and must be at level `W`:
+/// - a file root whose content `file_id` is `root_id` (document-tree rule);
+/// - else the deepest folder root that is `parent_id` or holds it (folder-subtree rule; only
+///   folder roots, so a document/file root can't authorize creation across its `parent_id`
+///   siblings) — a nested root lowers or raises the drive level inside it;
+/// - else the drive entry holding the parent's drive ([`drive_level`]);
+/// - at a drive root (no parent), any drive entry at `W` — a coarse pre-check only: the landing
+///   drive's own level (must be `W`) is enforced by the handler's `resolve_child_channel`.
 ///
-/// Returns `Ok(())` if allowed, `Err(Error::PermissionDenied)` if denied.
+/// `rfile:` has no local grant. Returns `Ok(())` if allowed, `Err(Error::PermissionDenied)` if
+/// denied.
 pub async fn check_scope_allows_create_in(
 	meta: &Arc<dyn meta_adapter::MetaAdapter>,
 	cache: &DirCache,
@@ -1384,55 +1564,40 @@ pub async fn check_scope_allows_create_in(
 ) -> Result<(), Error> {
 	let Some(scope_str) = scope else { return Ok(()) };
 	// A malformed or capability-only scope carries no file grant: deny (least privilege)
-	let Some(token_scope) = delegated_scope(scope_str) else {
+	let Some(set) = ScopeSet::parse(scope_str) else {
 		return Err(Error::PermissionDenied);
 	};
-	// Middleware already restricts `apkg:publish` to /api/files/apkg/
-	if token_scope == TokenScope::ApkgPublish {
+	// Middleware already restricts `apkg:publish` (always the only entry) to /api/files/apkg/
+	if set.single() == Some(&TokenScope::ApkgPublish) {
 		return Ok(());
 	}
-	// A drive scope at `W`: the parent is in a scoped drive. At a drive root (no parent) the
-	// handler's `resolve_child_channel` checks the landing drive, then the unscoped create rules.
-	if let TokenScope::Drive { drive, access } = &token_scope {
-		if !access.can_write() {
-			return Err(Error::PermissionDenied);
-		}
-		let Some(parent) = parent_id.filter(|p| *p != meta_adapter::ROOT_PARENT_ID) else {
-			return Ok(());
-		};
-		return match meta.read_file(tn_id, parent).await? {
-			Some(p) if drive.matches(p.channel.as_deref(), tenant_id_tag) => Ok(()),
-			_ => Err(Error::PermissionDenied),
-		};
-	}
-	// `rfile:` has no local grant, so `file_grant()` is `None` and creation is refused.
-	let Some((scope_file_id, access)) = token_scope.file_grant() else {
-		return Err(Error::PermissionDenied);
+	let writes = |level: AccessLevel| {
+		if level.can_write() { Ok(()) } else { Err(Error::PermissionDenied) }
 	};
-	if !access.can_write() {
-		return Err(Error::PermissionDenied);
-	}
-	// The scope names an entry; `root_id` names content. Resolve the scope target.
-	let Some(target) = resolve_scope_entry(meta, tn_id, scope_file_id).await else {
-		return Err(Error::PermissionDenied);
-	};
-	let scope_file_id = &*target.entry_id;
-	// Document-tree rule: new file is a child in the scoped document tree.
-	if root_id.is_some_and(|r| Some(r) == target.file_id.as_deref()) {
-		return Ok(());
-	}
-	// Folder-subtree rule: new file's parent is the scoped folder or nested
-	// under it. Only applies when the scoped target is actually a folder, so
-	// a document/file share link can't authorize creation across its
-	// parent_id siblings.
-	if let Some(parent) = parent_id
-		&& scope_target_is_folder(meta, cache, tn_id, scope_file_id).await?
-		&& (parent == scope_file_id
-			|| is_descendant_of(meta, cache, tn_id, parent, scope_file_id).await?)
+	// The roots name entries; `root_id` names content.
+	let roots = resolved_roots(meta, tn_id, &set).await;
+	if let Some((_, level)) = roots
+		.iter()
+		.find(|(r, _)| root_id.is_some_and(|id| Some(id) == r.file_id.as_deref()))
 	{
-		return Ok(());
+		return writes(*level);
 	}
-	Err(Error::PermissionDenied)
+	let Some(parent) = parent_id.filter(|p| *p != meta_adapter::ROOT_PARENT_ID) else {
+		return if set.drives().any(|(_, level)| level.can_write()) {
+			Ok(())
+		} else {
+			Err(Error::PermissionDenied)
+		};
+	};
+	if let Some((_, level)) = nearest_folder_root(meta, cache, tn_id, &roots, parent, true).await? {
+		return writes(*level);
+	}
+	match meta.read_file(tn_id, parent).await? {
+		Some(p) => writes(
+			drive_level(&set, p.channel.as_deref(), tenant_id_tag).unwrap_or(AccessLevel::None),
+		),
+		None => Err(Error::PermissionDenied),
+	}
 }
 
 /// The scope char a token mint may stamp for a caller who asked for `requested` and
@@ -1455,11 +1620,11 @@ pub fn scope_char_within(requested: AccessLevel, held: AccessLevel) -> Option<ch
 /// or any other collection operation.
 pub fn scope_grants_collection_op(scope: Option<&str>, resource_type: &str, action: &str) -> bool {
 	let Some(scope) = scope else { return false };
-	// `Write` is the top of the scope vocabulary — `AccessLevel::to_scope_char` caps `Admin` at
-	// `'W'` and `TokenScope::parse` (behind `delegated_scope`) refuses any other char, so
-	// `Admin` is unreachable here.
-	delegated_scope(scope)
-		.is_some_and(|ts| matches!(ts.file_grant(), Some((_, AccessLevel::Write))))
+	// Any file root at `W`. `Write` is the top of the scope vocabulary —
+	// `AccessLevel::to_scope_char` caps `Admin` at `'W'` and `TokenScope::parse` (behind
+	// `ScopeSet::parse`) refuses any other char, so `Admin` is unreachable here.
+	ScopeSet::parse(scope)
+		.is_some_and(|set| set.file_roots().any(|(_, level)| level == AccessLevel::Write))
 		&& resource_type == "file"
 		&& action == "create"
 }
@@ -1554,6 +1719,17 @@ mod tests {
 	fn folder_write_scope_grants_file_create() {
 		assert!(scope_grants_collection_op(Some("file:f1~abc:W"), "file", "create"));
 		assert!(!scope_grants_collection_op(Some("rfile:bob.example:f1~abc:W"), "file", "create"));
+		// Several entries: any file root at `W`; a drive entry never counts.
+		assert!(scope_grants_collection_op(
+			Some("file:__root__:R,file:f1~abc:R,file:f2~abc:W"),
+			"file",
+			"create"
+		));
+		assert!(!scope_grants_collection_op(
+			Some("file:__root__:W,file:f1~abc:R"),
+			"file",
+			"create"
+		));
 	}
 
 	#[test]

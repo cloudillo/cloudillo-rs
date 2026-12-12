@@ -296,7 +296,7 @@ pub async fn list_actions(
 	// Reader state is the account's own, not SADM's (as `/api/reader-state`).
 	if !maybe_auth
 		.as_ref()
-		.is_some_and(|a| cloudillo_core::abac::is_tenant_account(a, &tenant_id_tag))
+		.is_some_and(|a| cloudillo_core::abac::is_tenant_self(a, &tenant_id_tag))
 	{
 		filtered.iter_mut().for_each(strip_private);
 	}
@@ -386,7 +386,7 @@ pub async fn list_reader_state(
 	Query(q): Query<ListReaderStateQuery>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<Vec<ReaderStateItem>>>)> {
 	// Reader state is the tenant owner's alone, never federated.
-	if !cloudillo_core::abac::is_tenant_account(&auth, &id_tag) {
+	if !cloudillo_core::abac::is_tenant_self(&auth, &id_tag) {
 		return Err(Error::PermissionDenied);
 	}
 	if q.sort.as_deref().is_some_and(|s| s != READER_CURSOR_SORT) {
@@ -458,7 +458,7 @@ pub async fn patch_reader_state(
 	Path((kind, ref_)): Path<(String, String)>,
 	JsonBody(body): JsonBody<serde_json::Value>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<ReaderStateItem>>)> {
-	if !cloudillo_core::abac::is_tenant_account(&auth, &id_tag) {
+	if !cloudillo_core::abac::is_tenant_self(&auth, &id_tag) {
 		return Err(Error::PermissionDenied);
 	}
 	// Decoded here so a bad body (`readAt: null`, a non-RFC3339 time) names the reader-state
@@ -622,6 +622,10 @@ pub async fn post_action(
 		x: req.extra,
 		expires_at: req.expires_at.map(Into::into),
 		publish_at: req.publish_at.map(Into::into),
+		// Stamped by this server only: `"api"` when the caller authenticated with a key. The
+		// key's name stays local (it reaches every federated peer otherwise); a client-supplied
+		// `via` never survives.
+		via: auth.api_key.as_ref().map(|_| "api".into()),
 		..req.action
 	};
 	// Defense-in-depth: apkg:publish scoped keys can only create APKG actions
@@ -640,6 +644,31 @@ pub async fn post_action(
 		return Err(Error::ValidationError("conflicting subtype in type and subType".into()));
 	}
 	let sub_typ = action.sub_typ.as_deref().map(str::to_owned).or(embedded_sub);
+	// `messages:post:~room` keys: MSG only, into a listed room of this tenant. Judged on the
+	// effective channel (a reply takes its thread's, as `create_action_as` does), so a listed
+	// `channel` beside a parent in an unlisted room is refused; an unknown context or the open
+	// floor fails closed. Room membership and parent read still apply below.
+	if let Some(set) = auth.scope.as_deref().and_then(types::ScopeSet::parse)
+		&& !set.post_channels.is_empty()
+	{
+		let (_, channel) = helpers::inherit_context(
+			app.meta_adapter.as_ref(),
+			tn_id,
+			None,
+			action.channel.clone(),
+			action.parent_id.as_deref(),
+			action.subject.as_deref(),
+		)
+		.await;
+		let listed = channel.as_deref().is_some_and(|ch| {
+			set.post_channels
+				.iter()
+				.any(|room| *cloudillo_core::channels::absolute_channel(&id_tag, room) == *ch)
+		});
+		if typ != "MSG" || !listed {
+			return Err(Error::PermissionDenied);
+		}
+	}
 	// One spelling for BDG (`type: "BDG"`, `subType: "STD"`): the outbound key is built from the
 	// raw `type` (`task::create_action`), the inbound one from the base type, so a bare
 	// `type: "BDG:STD"` would key as `BDG:STD:STD:…` here and never dedup against its receiver.
@@ -773,7 +802,7 @@ pub async fn post_action(
 	// own fresh draft ('R') when no viewer is named.
 	let mut created =
 		app.meta_adapter.get_action(tn_id, &action_id).await?.ok_or(Error::NotFound)?;
-	if !cloudillo_core::abac::is_tenant_account(&auth, &id_tag) {
+	if !cloudillo_core::abac::is_tenant_self(&auth, &id_tag) {
 		strip_private(&mut created);
 	}
 
@@ -960,7 +989,7 @@ pub async fn get_action_by_id(
 	let action = app.meta_adapter.get_action(tn_id, &action_id).await?;
 	let is_account = maybe_auth
 		.as_ref()
-		.is_some_and(|a| cloudillo_core::abac::is_tenant_account(a, &tenant_id_tag));
+		.is_some_and(|a| cloudillo_core::abac::is_tenant_self(a, &tenant_id_tag));
 
 	match action {
 		Some(a)
@@ -1501,6 +1530,7 @@ pub async fn publish_draft(
 		draft: None,
 		publish_at: None,
 		hat: action.hat.as_ref().map(|h| h.id_tag.clone()),
+		via: action.via.clone(),
 		channel: action.channel.clone(),
 	};
 
@@ -2126,7 +2156,7 @@ pub async fn post_verify_tokens(
 	IdTag(id_tag): IdTag,
 	JsonBody(body): JsonBody<VerifyTokensBody>,
 ) -> ClResult<Json<ApiResponse<Vec<VerifyTokenResult>>>> {
-	if !cloudillo_core::abac::is_tenant_account(&auth, &id_tag) {
+	if !cloudillo_core::abac::is_tenant_self(&auth, &id_tag) {
 		return Err(Error::PermissionDenied);
 	}
 	check_verify_body(&body)?;

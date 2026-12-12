@@ -159,7 +159,7 @@ pub async fn post_export(
 	Auth(auth): Auth,
 	IdTag(id_tag): IdTag,
 ) -> ClResult<(StatusCode, Json<ApiResponse<ExportStatus>>)> {
-	cloudillo_core::abac::require_tenant_account(&auth, &id_tag)?;
+	cloudillo_core::abac::require_tenant_self(&auth, &id_tag, "tenant account")?;
 	let status = request_export(&app, auth.tn_id).await?;
 	audit::record_event(
 		&app,
@@ -207,7 +207,7 @@ pub async fn get_export(
 	Auth(auth): Auth,
 	IdTag(id_tag): IdTag,
 ) -> ClResult<(StatusCode, Json<ApiResponse<ExportStatus>>)> {
-	cloudillo_core::abac::require_tenant_account(&auth, &id_tag)?;
+	cloudillo_core::abac::require_tenant_self(&auth, &id_tag, "tenant account")?;
 	let status = read_status(&app, auth.tn_id).await?.ok_or(Error::NotFound)?;
 	Ok((StatusCode::OK, Json(ApiResponse::new(status))))
 }
@@ -220,7 +220,7 @@ pub async fn get_export_download(
 	Auth(auth): Auth,
 	IdTag(id_tag): IdTag,
 ) -> ClResult<Response> {
-	cloudillo_core::abac::require_tenant_account(&auth, &id_tag)?;
+	cloudillo_core::abac::require_tenant_self(&auth, &id_tag, "tenant account")?;
 	let tn_id = auth.tn_id;
 	if !read_status(&app, tn_id).await?.is_some_and(|s| s.status == ExportState::Ready) {
 		return Err(Error::NotFound);

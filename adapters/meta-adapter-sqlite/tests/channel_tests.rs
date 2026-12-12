@@ -76,6 +76,7 @@ async fn setup() -> (MetaAdapterSqlite, TempDir) {
 					x: None,
 					hat_tag: None,
 					channel,
+					via: None,
 				},
 				None,
 			)

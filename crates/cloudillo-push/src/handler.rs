@@ -182,7 +182,7 @@ pub async fn get_vapid_public_key(
 
 /// The caller's `for_role` filter, or refusal.
 ///
-/// - The tenant account (or SADM), and on reads a key carrying `notifications:read` (minted
+/// - The tenant account, and on reads a key carrying `notifications:read` (minted
 ///   only by the owner, never via access-token; the key middleware binds it to this tenant):
 ///   `None`, every row.
 /// - An unscoped community member (the route tier already demands `moderator`): its own roles.

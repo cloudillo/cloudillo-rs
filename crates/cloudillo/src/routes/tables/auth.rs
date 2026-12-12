@@ -30,6 +30,7 @@
 //! | `/api/auth/passkeys/{passkeyId}`     | | | | `owner_credentials()` ᵀ |
 //! | `/api/auth/api-keys`                 | `owner_credentials()` ᵀ | `owner_credentials()` ᵀ | | |
 //! | `/api/auth/api-keys/{apiKeyId}`      | `owner_credentials()` ᵀ | | `owner_credentials()` ᵀ | `owner_credentials()` ᵀ |
+//! | `/api/auth/api-keys/{apiKeyId}/roll` | | `owner_credentials()` ᵀ | | |
 //! | `/api/auth/current-api-key`          | | | | `session()` ᴱ |
 //! | `/api/auth/signing-keys`             | `owner_credentials()` ᵀ | | | |
 //! | `/api/auth/signing-keys/rotate`      | | `owner_credentials()` ᵀ | | |
@@ -57,7 +58,7 @@
 
 use axum::{
 	Router,
-	routing::{delete, get, post},
+	routing::{delete, get, patch, post},
 };
 
 use crate::auth::{api_key, audit, handler, keys, qr_login, qr_pair, totp, webauthn};
@@ -81,7 +82,7 @@ pub(crate) fn session() -> Router<App> {
 	Router::new()
 		.route("/api/auth/logout", post(handler::post_logout))
 		.route("/api/auth/password", post(handler::post_password))
-		// Owner-only: gated inside the handler (`is_tenant_account`).
+		// Owner-only: gated inside the handler (`is_tenant_self`).
 		.route("/api/auth/audit", get(audit::get_audit))
 		.route("/api/auth/proxy-token", post(handler::post_proxy_token))
 		// Handler lives in `cloudillo-push`; here, not in `misc`, which is leader-only.
@@ -89,7 +90,7 @@ pub(crate) fn session() -> Router<App> {
 		.route("/api/onboarding/complete", post(handler::post_complete_onboarding))
 		.route("/api/auth/login/qr/{sessionId}/details", get(qr_login::get_details))
 		.route("/api/auth/login/qr/{sessionId}/respond", post(qr_login::post_respond))
-		// Pairing approval: the handlers require `is_tenant_account` and the session's tenant.
+		// Pairing approval: the handlers require `is_tenant_self` and the session's tenant.
 		.route("/api/auth/pair/{sessionId}/details", get(qr_pair::get_pair_details))
 		.route("/api/auth/pair/{sessionId}/respond", post(qr_pair::post_pair_respond))
 		// A tenant API key deleting itself — any scope may (see `scope_permits`), so not in
@@ -119,15 +120,34 @@ pub(crate) fn owner_credentials() -> Router<App> {
 				.patch(api_key::update_api_key)
 				.delete(api_key::delete_api_key),
 		)
-		// Rotate/revoke also require `is_tenant_account` (SADM uses the admin twins).
+		.route("/api/auth/api-keys/{apiKeyId}/roll", post(api_key::roll_api_key))
+		// Signing keys: SADM uses the `/api/admin/tenants/{idTag}/*` twins.
 		.route("/api/auth/signing-keys", get(keys::list_keys))
 		.route("/api/auth/signing-keys/rotate", post(keys::post_rotate))
 		.route("/api/auth/signing-keys/{keyId}/revoke", post(keys::post_revoke))
 }
 
+/// Community API keys, mounted with `require_leader`: a community leader mints a scoped key that
+/// acts as them (member-bound, roles re-read live on each use) or as the community
+/// (community-owned, any leader manages it). The handlers refuse the account itself, SADM,
+/// hatted and scoped callers, and re-read the caller's roles.
+pub(crate) fn member_credentials() -> Router<App> {
+	Router::new()
+		.route(
+			"/api/auth/member-api-keys",
+			get(api_key::list_member_api_keys).post(api_key::create_member_api_key),
+		)
+		.route(
+			"/api/auth/member-api-keys/{apiKeyId}",
+			patch(api_key::update_member_api_key).delete(api_key::delete_member_api_key),
+		)
+		.route("/api/auth/member-api-keys/{apiKeyId}/roll", post(api_key::roll_member_api_key))
+		.route("/api/auth/member-api-keys/{apiKeyId}/audit", get(api_key::get_member_api_key_audit))
+}
+
 /// TOTP enrollment, mounted like [`owner_credentials`] plus the `"auth"` bucket: each wrong
 /// code or password penalizes the IP, and only the ban stops guessing. Handlers also require
-/// `is_tenant_account` (SADM visiting is refused).
+/// `is_tenant_self` (SADM visiting is refused).
 pub(crate) fn owner_totp() -> Router<App> {
 	Router::new()
 		.route("/api/auth/totp", get(totp::get_totp).delete(totp::delete_totp))

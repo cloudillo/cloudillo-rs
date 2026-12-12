@@ -13,7 +13,7 @@ use axum::{
 };
 
 use crate::{abac::Environment, extract::Auth, middleware::PermissionCheckOutput, prelude::*};
-use cloudillo_types::types::{SubjectAttrs, scope_for_log};
+use cloudillo_types::types::{ScopeSet, SubjectAttrs, scope_for_log};
 
 /// Middleware factory for collection permission checks
 ///
@@ -57,9 +57,20 @@ async fn check_create_permission(
 	) {
 		return Ok(next.run(req).await);
 	}
+	// A `messages:post:~room` key is itself the grant for action creation in place of the
+	// contributor role; `post_action` then narrows it to MSG in a listed room (room membership
+	// still applies on top). The policy gates below still run: today no collection policy is
+	// loaded, so this guards against a future one being skipped.
+	let post_key = resource_type == "action"
+		&& action == "create"
+		&& auth_ctx
+			.scope
+			.as_deref()
+			.and_then(ScopeSet::parse)
+			.is_some_and(|set| !set.post_channels.is_empty());
 
 	// Minimum role for creating content: "contributor"
-	if !crate::roles::is_contributor(&auth_ctx.roles) {
+	if !post_key && !crate::roles::is_contributor(&auth_ctx.roles) {
 		warn!(
 			subject = %auth_ctx.id_tag,
 			resource_type = resource_type,

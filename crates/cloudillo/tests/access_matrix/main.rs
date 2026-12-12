@@ -78,10 +78,12 @@ async fn smoke(fx: &Fixture) {
 /// the action layers compare a list against a separate `count=true` call, so they run alone.
 static FIXTURE_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
-/// Shared fixture with the smoke precondition checked.
+static SMOKED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+/// The fixture, with the `smoke` precondition checked once per process.
 async fn setup() -> &'static Fixture {
 	let fx = fixture().await;
-	smoke(fx).await;
+	SMOKED.get_or_init(|| smoke(fx)).await;
 	fx
 }
 
@@ -1299,6 +1301,7 @@ async fn attachment_audience() {
 					x: None,
 					hat_tag: None,
 					channel: None,
+					via: None,
 				},
 				None,
 			)
@@ -3209,6 +3212,7 @@ async fn fshr_content_key() {
 					x: None,
 					hat_tag: None,
 					channel: None,
+					via: None,
 				},
 				Some(&fshr_key),
 			)
@@ -6895,7 +6899,7 @@ async fn profiles_batch_badges_owner_only() {
 /// `POST /api/actions/verify` (with `sync`, an outbound fetch) is the tenant account's only:
 /// share links and `idp_` credentials carry alice's id_tag without being her.
 ///
-/// The fixture cannot reach the handler's `is_tenant_account` check with a non-owner
+/// The fixture cannot reach the handler's `is_tenant_self` check with a non-owner
 /// credential: `scope_permits` (middleware) already refuses every scoped token here and no
 /// fixture subject is unscoped with alice's id_tag but without the owner roles. These rows pin
 /// the outcome; the handler check is defense in depth.

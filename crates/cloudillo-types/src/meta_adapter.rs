@@ -926,6 +926,8 @@ pub struct Action<S: AsRef<str>> {
 	pub x: Option<serde_json::Value>, // Extensible metadata (x.role for SUBS, etc.)
 	/// Community whose hat the issuer wore (the signed `h` claim).
 	pub hat_tag: Option<S>,
+	/// `"api"` when the action was posted through an access key (the signed `via` claim).
+	pub via: Option<S>,
 	/// Absolute channel (`@tenant~name`); `None` = open floor.
 	pub channel: Option<S>,
 }
@@ -961,6 +963,8 @@ pub struct ActionView {
 	pub subject_profile: Option<ProfileRef>,
 	/// Community whose hat the issuer wore (`actions.hat_tag`), resolved like `issuer`.
 	pub hat: Option<ProfileRef>,
+	/// `"api"` when the action was posted through an access key (the signed `via` claim).
+	pub via: Option<Box<str>>,
 	/// Absolute channel (`@tenant~name`); `None` = open floor.
 	pub channel: Option<Box<str>>,
 	/// Hydrated original action referenced by `subject` (e.g. the post a REPOST
@@ -1043,6 +1047,8 @@ pub struct EntryVersion {
 	pub size: Option<u64>,
 	/// id_tag of the caller who saved this content (`None`: unknown, e.g. older rows).
 	pub saved_by: Option<Box<str>>,
+	/// Name of the access key it was saved through (`None`: none or unknown).
+	pub saved_via: Option<Box<str>>,
 	/// When this content was saved (`None`: unknown).
 	pub saved_at: Option<Timestamp>,
 	/// Version name; named content is exempt from every history cap.
@@ -1521,6 +1527,9 @@ pub struct CreateFile {
 	/// Who saved the new content (uploads only; None: unknown, e.g. a copy or a share-link
 	/// holder). Set ⇒ content_saved_by/at are stamped.
 	pub saved_by: Option<Box<str>>,
+	/// Access key name the content was saved through; recorded only with `saved_by` (also in
+	/// `create_pending_replace`, where it travels to finalize).
+	pub saved_via: Option<Box<str>>,
 	pub preset: Option<Box<str>>,
 	pub content_type: Box<str>,
 	pub file_name: Box<str>,
@@ -1988,6 +1997,31 @@ pub const SEARCH_MAX_OFFSET: u32 = 1000;
 pub const SEARCH_MAX_TAGS: usize = 16;
 pub const SEARCH_MAX_CONTENT_TYPES: usize = 16;
 
+/// One live `file:` root of a delegated token, as search needs it.
+#[derive(Debug, Clone)]
+pub struct SearchRoot {
+	/// The entry the root is bound to: its rows bypass the visibility filter.
+	pub entry_id: Box<str>,
+	/// Its content id (`FileView::index_id`): a tree child's own `'F'` row stays a hit.
+	pub content_id: Box<str>,
+	/// A folder root also grants every entry below it.
+	pub folder: bool,
+}
+
+/// A delegated token's grants, the search mirror of `file_access::scope_resolve`. A row is a
+/// hit when one live entry it stands for is covered by a root (named or below a folder root;
+/// the deep `'D'` parts of a covered document too), or sits in a
+/// listed drive **and** passes the ordinary (unscoped) gate. Empty = matches nothing.
+#[derive(Debug, Clone, Default)]
+pub struct SearchScope {
+	/// Live file roots (share links included).
+	pub roots: Vec<SearchRoot>,
+	/// Drive entries: absolute channels (`@tenant~name`), `None` = the main drive.
+	pub drives: Vec<Option<Box<str>>>,
+	/// A `*` drive entry: every drive.
+	pub all_drives: bool,
+}
+
 /// Search query options. The fields below the marker are server-derived and are
 /// never deserialized from the wire.
 #[derive(Debug, Default)]
@@ -2015,14 +2049,8 @@ pub struct SearchOptions {
 	/// Channels the caller may enter; hits in other rooms are absent. `None` = no filter.
 	pub enterable_channels: Option<Vec<Box<str>>>,
 	pub viewer_id_tag: Option<String>,
-	/// File-scoped token: only this content and its document tree are visible (a content id).
-	pub scope_file_id: Option<String>,
-	/// The **entry id** a delegated (share-link / app) token was scoped to. That entry's own
-	/// rows and, while it is live, the deep `'D'` parts of its document tree bypass the
-	/// visibility filter — the share itself is the grant. A sibling entry of the same content
-	/// gains nothing. Child `'F'` rows in the same tree are never search hits; their container
-	/// stands for them.
-	pub scope_grant_file_id: Option<Box<str>>,
+	/// Delegated token: only its grants are visible ([`SearchScope`]). `None` = unscoped.
+	pub scope: Option<SearchScope>,
 	/// Same as [`ListFileOptions::role_grant`], on `'F'`/`'D'` rows.
 	pub role_grant: bool,
 	/// Same as [`ListFileOptions::share_subject`]: a shared file's row and its `'D'` parts.

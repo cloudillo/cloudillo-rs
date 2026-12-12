@@ -9,19 +9,21 @@
 //! - `scope_target_is_folder` folder gate (M1)
 //! - `check_scope_allows_create_in` create authorization, including the
 //!   document-tree rule and the folder-subtree rule suppressed for non-folders.
+//! - multi-entry scope lists, most specific wins (`scope_match`, `drive_level`): nested roots
+//!   over a drive, disjoint roots, the deepest root, a specific drive over `*`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 
 use cloudillo_core::dir_cache::DirCache;
-use cloudillo_core::file_access;
+use cloudillo_core::file_access::{self, ScopeMatch};
 use cloudillo_meta_adapter_sqlite::MetaAdapterSqlite;
 use cloudillo_types::error::Error;
 use cloudillo_types::meta_adapter::{
 	CreateFile, CreateShareEntry, FileStatus, MetaAdapter, ProfileType, UpsertProfileFields,
 };
 use cloudillo_types::types::Patch;
-use cloudillo_types::types::{AccessLevel, TnId};
+use cloudillo_types::types::{AccessLevel, ScopeSet, TnId};
 use cloudillo_types::worker::WorkerPool;
 use tempfile::TempDir;
 
@@ -690,6 +692,200 @@ async fn drive_scope_matches_only_this_tenants_room() {
 		let r = file_access::check_scope_allows_file(&meta, tn_id, "owner", scope, &view).await;
 		assert_eq!(matches!(r, file_access::ScopeCheck::Allowed(_)), allowed, "{channel}");
 	}
+}
+
+const R: AccessLevel = AccessLevel::Read;
+const W: AccessLevel = AccessLevel::Write;
+
+/// What `scope` decides for entry `id`, placed in `channel` (`None` = main drive): the matched
+/// root's entry id, or `"drive"`, with its level. `None` outside every entry.
+async fn decide(
+	meta: &Arc<dyn MetaAdapter>,
+	cache: &DirCache,
+	scope: &str,
+	id: &str,
+	channel: Option<&str>,
+) -> Option<(String, AccessLevel)> {
+	let tn_id = TnId(1);
+	let set = ScopeSet::parse(scope).expect("valid scope list");
+	let mut roots = Vec::new();
+	for (root_id, level) in set.file_roots() {
+		let root = file_access::resolve_scope_entry(meta, tn_id, root_id).await.expect("root");
+		roots.push((root, level));
+	}
+	let mut view = meta.read_file(tn_id, id).await.unwrap().expect("entry exists");
+	view.channel = channel.map(Into::into);
+	let file = file_access::FileRef::from_view(&view, "owner");
+	match file_access::scope_match(meta, cache, tn_id, "owner", &set, &roots, &file)
+		.await
+		.unwrap()
+	{
+		ScopeMatch::Root { root, level } => Some((root.entry_id.to_string(), level)),
+		ScopeMatch::Drive { level, .. } => Some(("drive".into(), level)),
+		ScopeMatch::None => None,
+	}
+}
+
+#[expect(clippy::unnecessary_wraps, reason = "expected value for decide(), which returns Option")]
+fn hit(name: &str, level: AccessLevel) -> Option<(String, AccessLevel)> {
+	Some((name.into(), level))
+}
+
+async fn create_in(
+	meta: &Arc<dyn MetaAdapter>,
+	cache: &DirCache,
+	scope: &str,
+	parent: Option<&str>,
+	root_id: Option<&str>,
+) -> bool {
+	file_access::check_scope_allows_create_in(
+		meta,
+		cache,
+		TnId(1),
+		"owner",
+		Some(scope),
+		parent,
+		root_id,
+	)
+	.await
+	.is_ok()
+}
+
+/// A folder root inside a listed drive overrides the drive's level in its subtree, down as well
+/// as up; outside the folder the drive entry still narrows.
+#[tokio::test]
+async fn nested_root_lowers_and_raises_the_drive_level() {
+	let (meta, _tn_id, _temp) = seed().await;
+	let cache = DirCache::new(64);
+
+	let lowers = "file:__root__:W,file:F1:R";
+	for (id, want) in [("X", hit("F1", R)), ("F1", hit("F1", R)), ("F0", hit("drive", W))] {
+		assert_eq!(decide(&meta, &cache, lowers, id, None).await, want, "{lowers} on {id}");
+	}
+	// A room is outside a main-drive entry.
+	assert_eq!(decide(&meta, &cache, lowers, "Y", Some("@owner~board")).await, None);
+
+	let raises = "file:__root__:R,file:F1:W";
+	for (id, want) in [("X", hit("F1", W)), ("F0", hit("drive", R)), ("Y", hit("drive", R))] {
+		assert_eq!(decide(&meta, &cache, raises, id, None).await, want, "{raises} on {id}");
+	}
+
+	for (scope, parent, allowed) in [
+		(lowers, Some("F1"), false),
+		(lowers, Some("F0"), true),
+		(lowers, None, true),
+		(raises, Some("F1"), true),
+		(raises, Some("F0"), false),
+		(raises, None, false),
+	] {
+		assert_eq!(
+			create_in(&meta, &cache, scope, parent, None).await,
+			allowed,
+			"{scope} {parent:?}"
+		);
+	}
+}
+
+/// Two unrelated roots each grant their own level, and nothing outside both.
+#[tokio::test]
+async fn two_disjoint_roots_grant_independently() {
+	let (meta, tn_id, _temp) = seed().await;
+	let cache = DirCache::new(64);
+	let scope = "file:F1:W,file:Z:R";
+
+	assert_eq!(decide(&meta, &cache, scope, "X", None).await, hit("F1", W));
+	assert_eq!(decide(&meta, &cache, scope, "Z", None).await.map(|(_, l)| l), Some(R));
+	assert_eq!(decide(&meta, &cache, scope, "Y", None).await, None);
+	assert_eq!(decide(&meta, &cache, scope, "F0", None).await, None);
+
+	assert!(create_in(&meta, &cache, scope, Some("F1"), None).await);
+	assert!(!create_in(&meta, &cache, scope, Some("F0"), None).await);
+	assert!(!create_in(&meta, &cache, scope, None, None).await);
+	// The document root is only `R`: no child in its tree.
+	assert!(!create_in(&meta, &cache, scope, None, Some("Z")).await);
+	assert!(create_in(&meta, &cache, "file:F1:R,file:Z:W", None, Some("Z")).await);
+
+	// Marking (star / pin) follows the named entries only.
+	for (id, allowed) in [("F1", true), ("Y", false)] {
+		let view = meta.read_file(tn_id, id).await.unwrap().unwrap();
+		let r =
+			file_access::check_scope_allows_file(&meta, tn_id, "owner", Some(scope), &view).await;
+		assert_eq!(matches!(r, file_access::ScopeCheck::Allowed(_)), allowed, "{id}");
+	}
+}
+
+/// A document root linking X by an `'F'` share entry and the folder holding X both apply: the
+/// higher level wins, a tie going to the folder.
+#[tokio::test]
+async fn link_and_folder_take_the_higher() {
+	let (meta, tn_id, _temp) = seed().await;
+	let cache = DirCache::new(64);
+	let entry = |id: &'static str| {
+		let meta = meta.clone();
+		async move { meta.read_file(tn_id, id).await.unwrap().expect(id).entry_id }
+	};
+	let (x, z) = (entry("X").await, entry("Z").await);
+	let link = CreateShareEntry {
+		subject_type: 'F',
+		subject_id: z.to_string(),
+		permission: 'W',
+		expires_at: None,
+	};
+	meta.create_share_entry(tn_id, 'F', &x, "owner", &link)
+		.await
+		.expect("link X from Z");
+
+	assert_eq!(decide(&meta, &cache, "file:F0:W,file:Z:R", "X", None).await, hit("F0", W));
+	assert_eq!(decide(&meta, &cache, "file:F0:R,file:Z:W", "X", None).await, hit(&z, W));
+	assert_eq!(decide(&meta, &cache, "file:F0:W,file:Z:W", "X", None).await, hit("F0", W));
+}
+
+/// Nested roots: the deepest one holding the entry wins, whatever the list order.
+#[tokio::test]
+async fn deepest_root_wins() {
+	let (meta, _tn_id, _temp) = seed().await;
+	let cache = DirCache::new(64);
+
+	for scope in ["file:F0:R,file:F1:W", "file:F1:W,file:F0:R"] {
+		for (id, want) in [("X", hit("F1", W)), ("F1", hit("F1", W)), ("F0", hit("F0", R))] {
+			assert_eq!(decide(&meta, &cache, scope, id, None).await, want, "{scope} on {id}");
+		}
+		assert!(create_in(&meta, &cache, scope, Some("F1"), None).await, "{scope}");
+		assert!(!create_in(&meta, &cache, scope, Some("F0"), None).await, "{scope}");
+	}
+	let scope = "file:F0:W,file:F1:R";
+	assert_eq!(decide(&meta, &cache, scope, "X", None).await, hit("F1", R));
+	assert!(!create_in(&meta, &cache, scope, Some("F1"), None).await);
+	assert!(create_in(&meta, &cache, scope, Some("F0"), None).await);
+}
+
+/// A specific drive entry (`__root__`, `~room`) beats `*` on its own drive.
+#[tokio::test]
+async fn a_specific_drive_beats_all_drives() {
+	let (meta, _tn_id, _temp) = seed().await;
+	let cache = DirCache::new(64);
+	let scope = "file:*:W,file:~board:R,file:__root__:R";
+	let set = ScopeSet::parse(scope).unwrap();
+
+	for (channel, want) in [
+		(Some("@owner~board"), Some(R)),
+		(Some("@owner~other"), Some(W)),
+		(None, Some(R)),
+		// Another tenant's room of the same name is only `*`'s.
+		(Some("@other.tld~board"), Some(W)),
+	] {
+		assert_eq!(file_access::drive_level(&set, channel, "owner"), want, "{channel:?}");
+	}
+	let board = ScopeSet::parse("file:~board:W").unwrap();
+	assert_eq!(file_access::drive_level(&board, None, "owner"), None);
+
+	assert_eq!(decide(&meta, &cache, scope, "Y", Some("@owner~board")).await, hit("drive", R));
+	assert_eq!(decide(&meta, &cache, scope, "Y", Some("@owner~other")).await, hit("drive", W));
+
+	assert!(file_access::has_drive_entry(Some("file:F1:W,file:*:R")));
+	assert!(!file_access::has_drive_entry(Some("file:F1:W")));
+	assert!(!file_access::has_drive_entry(Some("not-a-scope")));
+	assert!(!file_access::has_drive_entry(None));
 }
 
 // vim: ts=4

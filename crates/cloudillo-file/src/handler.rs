@@ -40,7 +40,7 @@ use cloudillo_types::meta_adapter;
 use cloudillo_types::meta_adapter::{
 	MANAGED_PARENT_ID, ROOT_PARENT_ID, SHARED_PARENT_ID, ShareSetReader, TRASH_PARENT_ID,
 };
-use cloudillo_types::types::{self, AccessLevel, ApiResponse, delegated_scope};
+use cloudillo_types::types::{self, AccessLevel, ApiResponse};
 use cloudillo_types::utils;
 
 // Utility functions //
@@ -309,6 +309,15 @@ fn serve_file<S: AsRef<str> + Debug>(
 	Ok(response.body(axum::body::Body::from_stream(stream))?)
 }
 
+/// The access key a content write came through, as recorded in `saved_via`: the key's name, or
+/// `key #<id>` when it has none. `None` without a key.
+pub(crate) fn saved_via(auth: &AuthCtx) -> Option<Box<str>> {
+	auth.api_key.as_ref().map(|key| match key.name.as_deref() {
+		Some(name) if !name.is_empty() => name.into(),
+		_ => format!("key #{}", key.key_id).into(),
+	})
+}
+
 /// Sentinel parents that have no real folder row backing them. `ROOT_PARENT_ID`
 /// is intentionally NOT listed here: root rows store `parent_id = NULL` in the
 /// DB, so a `Some("__root__")` value never appears on a `FileView` from the
@@ -483,29 +492,77 @@ pub async fn get_file_list(
 		None => ("", false, &[][..], None),
 	};
 
-	// A drive scope narrows the subject's own listing: everything below runs unscoped (room
-	// gate, share subject, visible levels, never the scoped handoff), then the drive filter.
-	let drive = file_access::drive_scope(scope);
-	let unscoped_auth = drive.as_ref().and(maybe_auth.as_ref()).map(file_access::unscoped_auth);
-	let gate_auth = if drive.is_some() { unscoped_auth.as_ref() } else { maybe_auth.as_ref() };
-	let scope = if drive.is_some() { None } else { scope };
-	if let Some((drive, _)) = &drive {
-		let empty = || Ok((StatusCode::OK, Json(ApiResponse::with_next(Vec::new(), None))));
-		let drive_channel = match drive {
-			types::DriveTarget::Main => Some(String::new()),
-			types::DriveTarget::Room(name) => {
-				Some(cloudillo_core::channels::absolute_channel(&tenant_id_tag, name).into())
-			}
-			types::DriveTarget::All => None,
-		};
+	// Scoped tokens. The listing goes one of two ways:
+	//   - drive mode — the key has a drive entry and the request is no browse inside one of its
+	//     folder roots: the subject's own listing, narrowed. Everything below runs unscoped (room
+	//     gate, share subject, visible levels, never the scoped handoff), then the drive filter
+	//     (any drive entry). A key of file roots and drives lists its drives this way: a top-level,
+	//     by-id or trash listing reaches a root only through a drive holding it.
+	//   - root mode — otherwise: the listing is pushed into the DB query, bounded to the roots.
+	//     A document root (`file:<doc>:*`, single entry) constrains it to that tree via
+	//     `scope_entry_id` (matches the entry or its `root_id`). Folder roots grant their subtrees:
+	//       - `parentId` inside a folder root → browse: `scope_entry_id` stays unset so the
+	//         `parent_id` predicate returns the folder's direct children; outside every root →
+	//         empty.
+	//       - by-id lookup (`fileId`) → keep only the ids that are a folder root, inside one, or a
+	//         document root; drop the rest rather than failing the whole request (folder metadata
+	//         and the breadcrumb ancestor walk).
+	//       - neither: a single root lists its own row (its tree for a document); several roots
+	//         list their live roots' own rows, by id, without parent names or paths.
+	// Shared folder/path resolution reuses the DirCache. Hoisted here so the scope-subtree checks
+	// below and the later with_parent/with_path enrichment share the same memoized parent-chain
+	// hops.
+	let dir_cache = app.ext::<DirCache>()?.clone();
+	let set = scope.and_then(types::ScopeSet::parse);
+	let multi = set.as_ref().is_some_and(|set| set.delegated.len() > 1);
+	// Every file root bound to its entry. An unknown id, or a BLOB content id (bound to no
+	// entry), is dropped: it matches nothing.
+	let has_roots = set.iter().flat_map(types::ScopeSet::file_roots).next().is_some();
+	let roots = match &set {
+		Some(set) => file_access::resolved_roots(&app.meta_adapter, tn_id, set).await,
+		None => Vec::new(),
+	};
+	let is_folder = |r: &meta_adapter::FileView| r.file_tp.as_deref() == Some("FLDR");
+	let browse_root = match opts.parent_id.as_deref() {
+		Some(parent_id) => file_access::nearest_folder_root(
+			&app.meta_adapter,
+			&dir_cache,
+			tn_id,
+			&roots,
+			parent_id,
+			true,
+		)
+		.await?
+		.cloned(),
+		None => None,
+	};
+	let drives = set.as_ref().filter(|set| browse_root.is_none() && set.has_drives());
+	let drive_mode = drives.is_some();
+
+	let unscoped_auth = drives.and(maybe_auth.as_ref()).map(file_access::unscoped_auth);
+	let gate_auth = if drive_mode { unscoped_auth.as_ref() } else { maybe_auth.as_ref() };
+	let scope = if drive_mode { None } else { scope };
+	let empty = || Ok((StatusCode::OK, Json(ApiResponse::with_next(Vec::new(), None))));
+	if let Some(set) = drives {
 		match opts.parent_id.as_deref() {
 			Some(ROOT_PARENT_ID) | None if opts.file_id.is_none() => {
-				// A root or whole-drive listing names a scoped drive (`*`: the room gate decides).
-				if let Some(c) = drive_channel {
+				// A root or whole-drive listing names a scoped drive. With `*` the room gate
+				// decides; one specific drive goes into the query; between several the client may
+				// name one, else the backstop below filters.
+				let mut channels: Vec<String> = Vec::new();
+				let mut all = false;
+				for (drive, _) in set.drives() {
+					match drive.channel(&tenant_id_tag) {
+						Some(channel) => channels.push(channel.map(Into::into).unwrap_or_default()),
+						None => all = true,
+					}
+				}
+				if !all {
 					match &opts.channel {
-						None => opts.channel = Some(c),
-						Some(given) if *given == c => {}
+						Some(given) if channels.contains(given) => {}
 						Some(_) => return empty(),
+						None if channels.len() == 1 => opts.channel = channels.pop(),
+						None => {}
 					}
 					// The adapter applies `channel` to a parentless listing only when recursive;
 					// without a parent both select the same rows.
@@ -517,7 +574,10 @@ pub async fn get_file_list(
 			Some(folder) => {
 				let in_drive = match app.meta_adapter.read_file(tn_id, folder).await {
 					Err(Error::Conflict(_)) => false,
-					r => r?.is_some_and(|f| drive.matches(f.channel.as_deref(), &tenant_id_tag)),
+					r => r?.is_some_and(|f| {
+						file_access::drive_level(set, f.channel.as_deref(), &tenant_id_tag)
+							.is_some()
+					}),
 				};
 				if !in_drive {
 					return empty();
@@ -526,101 +586,85 @@ pub async fn get_file_list(
 		}
 	}
 
-	// For scoped tokens, push the scope constraint into the DB query.
-	//
-	// A document-tree scope (`file:<doc>:*`) constrains the listing to that tree
-	// via `scope_entry_id` (matches the entry or its `root_id`). A folder-share scope
-	// (`file:<folder>:*`) instead grants access across the folder's subtree:
-	//   - `parentId` within the subtree → browse: leave `scope_entry_id` unset so
-	//     the `parent_id` predicate returns the folder's direct children.
-	//   - by-id lookup (`fileId`) → keep only the ids that are the folder or a
-	//     descendant of it and narrow the `file_id` predicate to those; drop the
-	//     out-of-subtree ids rather than failing the whole request (used for
-	//     folder metadata and the breadcrumb ancestor walk).
-	//   - a `parentId` browse outside the subtree → deny (constrain to the scope
-	//     tree, which yields an empty result for unrelated folders).
-	// Shared folder/path resolution reuses the DirCache. Hoisted here so the
-	// scope-subtree checks below and the later with_parent/with_path enrichment
-	// share the same memoized parent-chain hops.
-	let dir_cache = app.ext::<DirCache>()?.clone();
-
 	let mut folder_scope_level: Option<types::AccessLevel> = None;
-	// For folder-share requests, the breadcrumb walk is bounded at this folder so
-	// ancestor names above the share root are not disclosed (set in every folder
-	// branch below).
+	// For folder-root requests, the breadcrumb walk is bounded at this folder so ancestor names
+	// above the root are not disclosed.
 	let mut folder_scope_root: Option<String> = None;
-	// A folder scope (device API key, folder share link) browses its root's subtree.
-	if let Some((scope_fid, scope_access)) = scope
-		.and_then(delegated_scope)
-		.and_then(|ts| ts.file_grant().map(|(id, access)| (id.to_string(), access)))
-	{
-		// The list filter matches entries. An unknown id, or a BLOB content id (bound to no
-		// entry), stays as given and matches nothing.
-		let scope_fid =
-			match file_access::resolve_scope_entry(&app.meta_adapter, tn_id, &scope_fid).await {
-				Some(view) => view.entry_id.into(),
-				None => scope_fid,
-			};
-		let scope_is_folder =
-			file_access::scope_target_is_folder(&app.meta_adapter, &dir_cache, tn_id, &scope_fid)
+	// A several-root by-id or top-level listing: the scope is the read grant on every row, like
+	// `scope_entry_id` (each row's level is still its own entry's).
+	let mut scope_handoff = false;
+	if !drive_mode && has_roots {
+		if roots.is_empty() {
+			// Not one root resolves: nothing is in scope.
+			return empty();
+		} else if let [(root, _)] = roots.as_slice()
+			&& !is_folder(root)
+		{
+			// A single document root: the listing is its tree.
+			opts.scope_entry_id = Some(root.entry_id.to_string());
+		} else if opts.parent_id.is_some() {
+			// Browse: only within a folder root's subtree.
+			let Some((root, access)) = browse_root else { return empty() };
+			folder_scope_root = Some(root.entry_id.to_string());
+			folder_scope_level = Some(access);
+		} else if let Some(ids) = opts.file_id.as_deref().filter(|ids| !ids.is_empty()) {
+			// By-id lookup (one or more): a mixed batch still returns the rows the roots cover.
+			let mut kept_ids: Vec<String> = Vec::with_capacity(ids.len());
+			// The root every kept id is in, while they share one (`None` once they differ).
+			let mut bound: Option<Option<&(meta_adapter::FileView, AccessLevel)>> = None;
+			for id in ids {
+				let folder = file_access::nearest_folder_root(
+					&app.meta_adapter,
+					&dir_cache,
+					tn_id,
+					&roots,
+					id,
+					true,
+				)
 				.await?;
-
-		if scope_is_folder {
-			// Bound breadcrumbs at the share root regardless of which folder
-			// branch (browse / by-id / fallback) handles the request.
-			folder_scope_root = Some(scope_fid.clone());
-			if let Some(parent_id) = opts.parent_id.as_deref() {
-				// Browse case: only within the shared folder's subtree.
-				if parent_id == scope_fid
-					|| file_access::is_descendant_of(
-						&app.meta_adapter,
-						&dir_cache,
-						tn_id,
-						parent_id,
-						&scope_fid,
-					)
-					.await?
-				{
-					folder_scope_level = Some(scope_access);
-				} else {
-					// parentId outside the shared subtree — deny enumeration.
-					let response = ApiResponse::with_next(Vec::new(), None);
-					return Ok((StatusCode::OK, Json(response)));
+				let root = match folder {
+					Some(root) => Some(root),
+					None => roots.iter().find(|(r, _)| !is_folder(r) && *r.entry_id == **id),
+				};
+				if let Some(root) = root {
+					kept_ids.push(id.clone());
+					bound = match bound {
+						None => Some(Some(root)),
+						Some(Some(b)) if b.0.entry_id == root.0.entry_id => Some(Some(b)),
+						Some(_) => Some(None),
+					};
 				}
-			} else if let Some(ids) = opts.file_id.as_deref().filter(|ids| !ids.is_empty()) {
-				// By-id lookup (one or more): keep only ids that are the scoped
-				// folder itself or a descendant of it. Out-of-subtree ids are
-				// dropped rather than failing the whole request, so a mixed batch
-				// still returns the rows the share link legitimately covers.
-				let mut in_subtree: Vec<String> = Vec::with_capacity(ids.len());
-				for id in ids {
-					if id.as_str() == scope_fid
-						|| file_access::is_descendant_of(
-							&app.meta_adapter,
-							&dir_cache,
-							tn_id,
-							id,
-							&scope_fid,
-						)
-						.await?
-					{
-						in_subtree.push(id.clone());
-					}
-				}
-				if in_subtree.is_empty() {
-					// No requested id falls within the shared subtree.
-					let response = ApiResponse::with_next(Vec::new(), None);
-					return Ok((StatusCode::OK, Json(response)));
-				}
-				opts.file_id = Some(in_subtree);
-				folder_scope_level = Some(scope_access);
-			} else {
-				// No parentId / fileId: fall back to the scope-tree constraint
-				// (returns only the folder's own row, matching document-scope).
-				opts.scope_entry_id = Some(scope_fid);
 			}
+			let Some(bound) = bound else { return empty() };
+			if let Some((root, access)) = bound {
+				folder_scope_root = Some(root.entry_id.to_string());
+				folder_scope_level = Some(*access);
+			} else {
+				// Ids under different roots: no single breadcrumb bound, so no parent names or
+				// paths at all.
+				opts.with_parent = false;
+				opts.with_path = false;
+				scope_handoff = true;
+			}
+			opts.file_id = Some(kept_ids);
+		} else if let [(root, _)] = roots.as_slice() {
+			// A single folder root, no parentId / fileId: its own row, like a document root.
+			folder_scope_root = Some(root.entry_id.to_string());
+			opts.scope_entry_id = Some(root.entry_id.to_string());
 		} else {
-			opts.scope_entry_id = Some(scope_fid);
+			// Several roots, no parentId / fileId: the live roots' own rows.
+			let mut ids: Vec<String> = Vec::new();
+			if let Some(set) = &set {
+				let live = file_access::live_roots(&app, tn_id, set).await?;
+				ids = live.into_iter().map(|(root, _)| root.entry_id.into()).collect();
+			}
+			if ids.is_empty() {
+				return empty();
+			}
+			opts.file_id = Some(ids);
+			opts.with_parent = false;
+			opts.with_path = false;
+			scope_handoff = true;
 		}
 	}
 
@@ -700,15 +744,15 @@ pub async fn get_file_list(
 	}
 	// A scope-tree listing is confined to that tree by `scope_entry_id`, and the scope is the
 	// read grant there, so it bypasses visibility the same way.
-	if inherited_share.is_some() || opts.scope_entry_id.is_some() {
+	if inherited_share.is_some() || opts.scope_entry_id.is_some() || scope_handoff {
 		opts.visible_levels = None;
 		// The room never gates a deliberate handoff. A recursive listing reaches below the
 		// share root, so there only the browsed folder's own room is let through.
 		// Without a parentId the listing is the scope tree, which is the handoff itself.
-		// A drive scope is no handoff: it keeps the subject's own room gate.
-		if drive.is_none() && (!opts.recursive || opts.parent_id.is_none()) {
+		// Drive mode is no handoff: it keeps the subject's own room gate.
+		if !drive_mode && (!opts.recursive || opts.parent_id.is_none()) {
 			opts.enterable_channels = None;
-		} else if drive.is_none()
+		} else if !drive_mode
 			&& let Some(channels) = opts.enterable_channels.as_mut()
 			&& let Some(parent_id) = opts.parent_id.as_deref()
 		{
@@ -732,19 +776,20 @@ pub async fn get_file_list(
 	let limit = opts.limit.unwrap_or(30) as usize; // clamped to 1..=200 at the top
 	let sort_field = opts.sort.as_deref().unwrap_or("created");
 
-	let mut files = app.meta_adapter.list_files(tn_id, &opts).await?;
-	// Drive-scope backstop for what the SQL drive filter cannot express (trash, managed, by-id).
-	// post-filter may shorten a trash page; push a drive filter into the adapter if so.
-	if let Some((drive, _)) = &drive {
-		files.retain(|f| drive.matches(f.channel.as_deref(), &tenant_id_tag));
-	}
+	let files = app.meta_adapter.list_files(tn_id, &opts).await?;
 
 	// Compute access_level (Read/Write) for each file
 	// (visibility is already filtered at SQL level via visible_levels)
 	let access_ctx = file_access::FileAccessCtx::from_auth(maybe_auth.as_ref(), &tenant_id_tag);
 	// A recursive listing under a user share reaches subfolders with grants of their own, so each
 	// row resolves its closest grant instead of taking the browsed folder's. A link is one level.
-	let floor = if opts.recursive && folder_scope_level.is_none() { None } else { inherited_share };
+	// Under several entries a row's own level is its most specific entry's (nested roots may
+	// lower it), so a root's level is no floor.
+	let floor = if (multi && !drive_mode) || (opts.recursive && folder_scope_level.is_none()) {
+		None
+	} else {
+		inherited_share
+	};
 	let mut filtered =
 		filter::compute_file_access_levels(&app, tn_id, &access_ctx, floor, files).await?;
 
@@ -821,8 +866,16 @@ pub async fn get_file_list(
 	// `next`, not on an empty page. An owner filter in SQL would drop Admin-level grantees' rows.
 	// A recursive listing has no access floor, so a row below a subfolder whose own grant has
 	// lapsed can resolve to `None`; it is dropped here, same short-page caveat.
+	// Drive-mode backstop for what the SQL drive filter cannot express (trash, managed, by-id,
+	// a root listing over several drives): only rows in a scoped drive (any entry). Same
+	// short-page caveat; push a channel set into the adapter if that matters.
 	let mut kept = Vec::with_capacity(filtered.len());
 	for f in filtered {
+		if drives.is_some_and(|set| {
+			file_access::drive_level(set, f.channel.as_deref(), &tenant_id_tag).is_none()
+		}) {
+			continue;
+		}
 		if opts.recursive && f.access_level == Some(AccessLevel::None) {
 			continue;
 		}
@@ -1714,7 +1767,9 @@ pub(crate) async fn resolve_upload_channel(
 /// the caller needs Write on the folder, an explicit differing `channel` is a 400, and the
 /// inherited room must pass [`resolve_upload_channel`] (a folder-scoped token is a deliberate
 /// handoff the room does not gate). At the root it is the explicit `channel`, validated the same
-/// way, or the main drive. A drive-scoped caller gets no handoff, and the drive must be scoped.
+/// way, or the main drive. A caller whose key has a drive entry gets no handoff, and the landing
+/// drive must be scoped — except under a real parent when the key also has file roots: the
+/// parent's own Write check (a W root it is in, or a W drive) already vouched for it.
 pub(crate) async fn resolve_child_channel(
 	app: &App,
 	tn_id: TnId,
@@ -1723,11 +1778,19 @@ pub(crate) async fn resolve_child_channel(
 	parent_id: Option<&str>,
 	channel: Option<&str>,
 ) -> ClResult<Option<Box<str>>> {
-	let drive = file_access::drive_scope(auth.scope.as_deref());
+	let set = auth.scope.as_deref().and_then(types::ScopeSet::parse);
 	let channel =
 		resolve_child_channel_in(app, tn_id, tenant_id_tag, auth, parent_id, channel).await?;
-	match drive {
-		Some((drive, _)) if !drive.matches(channel.as_deref(), tenant_id_tag) => {
+	let real_parent = parent_id.is_some_and(|p| !is_terminal_parent(p) && p != ROOT_PARENT_ID);
+	match set {
+		Some(set)
+			if set.has_drives()
+				&& !(real_parent && set.file_roots().next().is_some())
+				// At a drive root nothing vouched for the landing drive: it must be writable.
+				// Under a real parent `resolve_placement` already checked W on the parent.
+				&& !file_access::drive_level(&set, channel.as_deref(), tenant_id_tag)
+					.is_some_and(|l| real_parent || l.can_write()) =>
+		{
 			Err(Error::PermissionDenied)
 		}
 		_ => Ok(channel),
@@ -1757,7 +1820,7 @@ async fn resolve_child_channel_in(
 	if channel.is_some_and(|c| inherited.as_deref() != Some(c)) {
 		return Err(Error::ValidationError("channel must match the parent folder's drive".into()));
 	}
-	if auth.scope.is_some() && file_access::drive_scope(auth.scope.as_deref()).is_none() {
+	if auth.scope.is_some() && !file_access::has_drive_entry(auth.scope.as_deref()) {
 		return Ok(inherited);
 	}
 	resolve_upload_channel(app, tn_id, tenant_id_tag, auth, inherited.as_deref()).await
@@ -1878,6 +1941,7 @@ pub async fn post_file(
 				root_id: req.root_id.map(Into::into),
 				owner_tag: Some(auth.id_tag.clone()),
 				saved_by: auth.holder_tag().map(Into::into),
+				saved_via: saved_via(&auth),
 				content_type: content_type.into(),
 				file_name: req.file_name.clone().unwrap_or_else(|| "file".into()).into(),
 				file_tp: Some(req.file_tp.clone().into()),
@@ -2423,9 +2487,9 @@ pub async fn post_blob_check(
 			message: format!("at most {BLOB_CHECK_MAX_IDS} ids per request"),
 		});
 	}
-	// A drive scope narrows the unscoped rule: the subject must be the tenant itself.
-	let drive = file_access::drive_scope(auth.scope.as_deref());
-	if drive.is_some() {
+	// A drive entry narrows the unscoped rule: the subject must be the tenant itself.
+	let drive = file_access::has_drive_entry(auth.scope.as_deref());
+	if drive {
 		abac::require_tenant_self(
 			&file_access::unscoped_auth(&auth),
 			&tenant_id_tag,
@@ -2448,7 +2512,7 @@ pub async fn post_blob_check(
 
 	// Channel gate like a recursive scoped listing: rooms the caller may enter, plus the
 	// browsed folder's own room. The tenant itself (unscoped or drive-scoped) is never gated.
-	let rooms = if auth.scope.is_some() && drive.is_none() {
+	let rooms = if auth.scope.is_some() && !drive {
 		let rooms = cloudillo_core::channels::reader_enterable_channels(
 			&app,
 			tn_id,
@@ -2579,9 +2643,9 @@ pub async fn get_file_changes(
 	Query(q): Query<FileChangesQuery>,
 ) -> ClResult<Json<ApiResponse<FileChangesResponse>>> {
 	let scope = auth.scope.as_deref();
-	// A drive scope narrows the unscoped subject: its gates run on the unscoped form.
-	let drive = file_access::drive_scope(scope);
-	let unscoped = drive.as_ref().map(|_| file_access::unscoped_auth(&auth));
+	// Drive entries narrow the unscoped subject: its gates run on the unscoped form.
+	let drives = scope.and_then(types::ScopeSet::parse).filter(types::ScopeSet::has_drives);
+	let unscoped = drives.as_ref().map(|_| file_access::unscoped_auth(&auth));
 	let gate_auth = unscoped.as_ref().unwrap_or(&auth);
 	// Share links and via-embed tokens name no holder: refused. A folder key is confined to its
 	// own folder below; an unscoped credential naming the tenant without being it (`idp_` key)
@@ -2597,7 +2661,7 @@ pub async fn get_file_changes(
 	if q.root == "*" {
 		return Err(Error::ValidationError("root must be one drive or folder".into()));
 	}
-	if let Some((drive, _)) = &drive {
+	if let Some(set) = &drives {
 		let drive_root = if q.root == ROOT_PARENT_ID {
 			Some(None)
 		} else {
@@ -2605,7 +2669,9 @@ pub async fn get_file_changes(
 				.strip_prefix('~')
 				.map(|name| Some(cloudillo_core::channels::absolute_channel(&tenant_id_tag, name)))
 		};
-		if drive_root.is_some_and(|c| !drive.matches(c.as_deref(), &tenant_id_tag)) {
+		if drive_root
+			.is_some_and(|c| file_access::drive_level(set, c.as_deref(), &tenant_id_tag).is_none())
+		{
 			return Err(Error::PermissionDenied);
 		}
 	}
@@ -2613,7 +2679,7 @@ pub async fn get_file_changes(
 
 	// A folder-scoped caller follows only its own folder: the scope root or a folder inside it.
 	let root = if scope.is_some()
-		&& drive.is_none()
+		&& drives.is_none()
 		&& (q.root == ROOT_PARENT_ID || q.root.starts_with('~'))
 	{
 		return Err(Error::PermissionDenied);
@@ -2646,12 +2712,14 @@ pub async fn get_file_changes(
 		if !root.access_level.can_read() {
 			return Err(Error::PermissionDenied);
 		}
-		// Not just any folder the scope rung reaches (an `'F'` share link): its own subtree.
-		// A drive scope's access check above already confined the folder to a scoped drive.
+		// Not just any folder the scope rung reaches (an `'F'` share link): inside a file root,
+		// or in a scoped drive (any drive entry).
 		if let Some(scope) = scope
-			&& drive.is_none()
-			&& !file_access::within_scope_folder(&app, tn_id, scope, &root.file_view.entry_id)
-				.await?
+			&& !drives.as_ref().is_some_and(|set| {
+				file_access::drive_level(set, root.file_view.channel.as_deref(), &tenant_id_tag)
+					.is_some()
+			}) && !file_access::within_scope_folder(&app, tn_id, scope, &root.file_view.entry_id)
+			.await?
 		{
 			return Err(Error::PermissionDenied);
 		}
@@ -2927,6 +2995,7 @@ pub async fn post_file_blob(
 		preset: Some(preset_name.into()),
 		owner_tag: Some(auth.id_tag.clone()),
 		saved_by: auth.holder_tag().map(Into::into),
+		saved_via: saved_via(&auth),
 		file_name: file_name.into(),
 		file_tp: Some("BLOB".into()),
 		created_at: query.created_at.map(Into::into),
@@ -3366,6 +3435,8 @@ pub async fn put_file_content(
 		preset: Some(preset.name.clone().into()),
 		file_tp: Some("BLOB".into()),
 		root_id: file.root_id.clone(),
+		// Reaches `pending_replaces.saved_via`; finalize stamps it with `replaced_by`.
+		saved_via: saved_via(&auth),
 		..Default::default()
 	};
 	let replace = PendingReplace {

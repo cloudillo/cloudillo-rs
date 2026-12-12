@@ -21,7 +21,8 @@ use cloudillo_types::{
 		Action, ActionId, CreateFile, CreateShareEntry, ENTRY_PART_KIND, FileStatus,
 		FinalizeActionOptions, ListActionOptions, ListFileOptions, ListProfileOptions,
 		MANAGED_PARENT_ID, MetaAdapter, ProfileRelation, ProfileType, SearchObject, SearchOptions,
-		SearchPart, SearchRow, TRASH_PARENT_ID, UpdateFileOptions, UpsertProfileFields,
+		SearchPart, SearchRoot, SearchRow, SearchScope, TRASH_PARENT_ID, UpdateFileOptions,
+		UpsertProfileFields,
 	},
 	types::{Patch, Timestamp, TnId},
 	worker::WorkerPool,
@@ -85,6 +86,17 @@ async fn create_test_adapter() -> (MetaAdapterSqlite, TempDir) {
 
 fn opts(q: &str, fts_cl: bool) -> SearchOptions {
 	SearchOptions { q: q.into(), limit: 20, fts_cl, ..Default::default() }
+}
+
+/// A live scope root bound to `entry_id`, placing `content_id`.
+fn root(entry_id: &str, content_id: &str, folder: bool) -> SearchRoot {
+	SearchRoot { entry_id: entry_id.into(), content_id: content_id.into(), folder }
+}
+
+/// A delegated scope of file roots only (`Option` to drop straight into `SearchOptions.scope`).
+#[allow(clippy::unnecessary_wraps)]
+fn scope_of(roots: Vec<SearchRoot>) -> Option<SearchScope> {
+	Some(SearchScope { roots, ..Default::default() })
 }
 
 /// Index one deep-document part with the given body.
@@ -245,6 +257,7 @@ async fn publish_action(adapter: &MetaAdapterSqlite, tn_id: TnId, a: NewAction<'
 				x: None,
 				hat_tag: None,
 				channel: None,
+				via: None,
 			},
 			None,
 		)
@@ -538,7 +551,11 @@ one_mode! {
 
 		assert_eq!(find(&adapter, tn_id, "token", fts_cl).await.len(), 3);
 
-		let scoped = SearchOptions { scope_file_id: Some("f1~doc".into()), ..opts("token", fts_cl) };
+		let doc = back_file(&adapter, tn_id, "f1~doc", Some('P'), None).await;
+		let scoped = SearchOptions {
+			scope: scope_of(vec![root(&doc, "f1~doc", false)]),
+			..opts("token", fts_cl)
+		};
 		let hits = adapter.search(tn_id, &scoped).await.expect("search");
 		assert_eq!(hits.len(), 2);
 		assert!(hits.iter().all(|h| &*h.obj_id == "f1~doc"));
@@ -546,12 +563,11 @@ one_mode! {
 }
 
 one_mode! {
-	/// A scope **narrows**; it is not a grant. `get_search` derives
-	/// `visible_levels` for every caller and only then applies `scope_file_id`, so
-	/// a share-link guest holding `file:R:R` sees the tree's *Public* rows and no
-	/// more. Handing such a caller `visible_levels = None` — the tenant-owner
-	/// setting — would leak titles, tags and highlighted snippets for exactly the
-	/// Direct children `GET /api/files` denies them.
+	/// A scope with no bound root (and no drive) matches **nothing**: `get_search` binds
+	/// every root through `live_root`, and a key whose roots all failed to bind must not
+	/// fall back to the unscoped search its `visible_levels` would allow. Nor does a scope
+	/// widen the levels: the caller keeps its derived `visible_levels`, so only the roots
+	/// themselves are granted, never the Direct rows `GET /api/files` denies it.
 	async fn a_scope_does_not_widen_the_visibility_levels(fts_cl: bool) {
 		let (adapter, _dir) = create_test_adapter().await;
 		let tn_id = TnId(1);
@@ -589,17 +605,21 @@ one_mode! {
 			.await
 			.expect("index");
 
-		// A share-link guest: inside the scope, but only at Public level.
+		// A scope whose roots all failed to bind (trashed, BLOB content id): it matches
+		// nothing, never the Public rows an unscoped guest would see.
 		let guest = SearchOptions {
-			scope_file_id: Some("f1~root".into()),
+			scope: Some(SearchScope::default()),
 			visible_levels: Some(vec!['P']),
 			viewer_id_tag: Some("guest".into()),
 			..opts("token", fts_cl)
 		};
-		let hits = adapter.search(tn_id, &guest).await.expect("search");
-		assert_eq!(hits.len(), 1, "the Direct child leaked to a scoped guest");
+		assert!(adapter.search(tn_id, &guest).await.expect("search").is_empty());
+		assert_eq!(adapter.count_search(tn_id, &guest).await.expect("count"), 0);
+		// The same caller unscoped finds the Public container only.
+		let unscoped = SearchOptions { scope: None, ..guest };
+		let hits = adapter.search(tn_id, &unscoped).await.expect("search");
+		assert_eq!(hits.len(), 1, "the Direct child leaked to a guest");
 		assert_eq!(&*hits[0].obj_id, "f1~root");
-		assert_eq!(adapter.count_search(tn_id, &guest).await.expect("count"), 1);
 
 		// The tenant owner, unscoped, still finds both.
 		assert_eq!(find(&adapter, tn_id, "token", fts_cl).await.len(), 2);
@@ -878,6 +898,7 @@ one_mode! {
 					x: None,
 					hat_tag: None,
 					channel: None,
+					via: None,
 				},
 				None,
 			)
@@ -2696,8 +2717,7 @@ one_mode! {
 		// What the regression actually broke: the share-link grant.
 		let granted = SearchOptions {
 			visible_levels: Some(vec!['P']),
-			scope_file_id: Some("f1~note".into()),
-			scope_grant_file_id: Some(entry_id),
+			scope: scope_of(vec![root(&entry_id, "f1~note", false)]),
 			..opts("oldal", fts_cl)
 		};
 		assert_eq!(
@@ -2707,7 +2727,7 @@ one_mode! {
 		);
 		// The grant is keyed by the granting entry, never the content id.
 		let by_content =
-			SearchOptions { scope_grant_file_id: Some("f1~note".into()), ..granted };
+			SearchOptions { scope: scope_of(vec![root("f1~note", "f1~note", false)]), ..granted };
 		assert_eq!(adapter.search(tn_id, &by_content).await.expect("search").len(), 0);
 	}
 
@@ -2967,10 +2987,10 @@ one_mode! {
 			.entry_id;
 
 		// The shared container itself: Direct (NULL visibility).
-		let root = SearchObject {
+		let root_obj = SearchObject {
 			obj_tp: 'F', obj_id: "f1~doc", fts_cl, ..Default::default()
 		};
-		index_row(&adapter, tn_id, &root, "").await;
+		index_row(&adapter, tn_id, &root_obj, "").await;
 		// Its own deep part.
 		let root_part = SearchObject {
 			obj_tp: 'D', obj_id: "f1~doc", root_id: Some("f1~doc"),
@@ -2994,8 +3014,7 @@ one_mode! {
 
 		let granted = SearchOptions {
 			visible_levels: Some(vec!['P']),
-			scope_file_id: Some("f1~doc".into()),
-			scope_grant_file_id: Some(doc_entry),
+			scope: scope_of(vec![root(&doc_entry, "f1~doc", false)]),
 			..opts("kozos", fts_cl)
 		};
 		let mut got: Vec<(char, String)> = adapter
@@ -3017,15 +3036,14 @@ one_mode! {
 		);
 		assert_eq!(adapter.count_search(tn_id, &granted).await.expect("count"), 3);
 
-		// Same query without the grant: a Public-level caller sees no Direct row.
-		let ungranted = SearchOptions { scope_grant_file_id: None, ..granted };
+		// Same query with no bound root: nothing.
+		let ungranted = SearchOptions { scope: scope_of(vec![]), ..granted };
 		assert!(adapter.search(tn_id, &ungranted).await.expect("search").is_empty());
 
 		// A share of the tree child itself: its own `'F'` row is exempt from the
 		// tree-children exclusion, or the scoped search would find nothing.
 		let child_scope = SearchOptions {
-			scope_file_id: Some("f1~child".into()),
-			scope_grant_file_id: Some(child_entry),
+			scope: scope_of(vec![root(&child_entry, "f1~child", false)]),
 			..ungranted
 		};
 		let mut got: Vec<(char, String)> = adapter
@@ -3037,6 +3055,123 @@ one_mode! {
 			.collect();
 		got.sort();
 		assert_eq!(got, vec![('D', "f1~child".to_string()), ('F', "f1~child".to_string())]);
+	}
+}
+
+/// A live file in `channel` (`None` = the main drive), indexed by its name; returns its entry id.
+#[allow(clippy::too_many_arguments)]
+async fn create_drive_file(
+	adapter: &MetaAdapterSqlite,
+	tn_id: TnId,
+	file_id: &str,
+	file_tp: &str,
+	parent_id: Option<&str>,
+	channel: Option<&str>,
+	visibility: Option<char>,
+	fts_cl: bool,
+) -> Box<str> {
+	let entry_id = adapter
+		.create_file(
+			tn_id,
+			CreateFile {
+				file_id: Some(file_id.into()),
+				parent_id: parent_id.map(Into::into),
+				channel: channel.map(Into::into),
+				content_type: "text/plain".into(),
+				file_name: format!("titok {file_id}").into(),
+				file_tp: Some(file_tp.into()),
+				status: Some(FileStatus::Active),
+				visibility,
+				..Default::default()
+			},
+		)
+		.await
+		.expect("create file")
+		.entry_id;
+	index_file(adapter, tn_id, file_id, fts_cl).await;
+	entry_id
+}
+
+/// The sorted `obj_id`s of a search's hits.
+async fn hit_ids(adapter: &MetaAdapterSqlite, tn_id: TnId, o: &SearchOptions) -> Vec<String> {
+	let mut ids: Vec<String> = adapter
+		.search(tn_id, o)
+		.await
+		.expect("search")
+		.iter()
+		.map(|h| h.obj_id.to_string())
+		.collect();
+	ids.sort_unstable();
+	ids
+}
+
+one_mode! {
+	/// A multi-entry key searches the union of its roots, and nothing else.
+	async fn two_roots_search_both_trees_and_no_third(fts_cl: bool) {
+		let (adapter, _dir) = create_test_adapter().await;
+		let tn_id = TnId(1);
+		adapter.create_tenant(tn_id, "alice").await.ok();
+		let a = create_drive_file(&adapter, tn_id, "f1~a", "BLOB", None, None, None, fts_cl).await;
+		let b = create_drive_file(&adapter, tn_id, "f1~b", "BLOB", None, None, None, fts_cl).await;
+		create_drive_file(&adapter, tn_id, "f1~c", "BLOB", None, None, None, fts_cl).await;
+
+		let scoped = SearchOptions {
+			visible_levels: Some(vec!['P']),
+			scope: scope_of(vec![root(&a, "f1~a", false), root(&b, "f1~b", false)]),
+			..opts("titok", fts_cl)
+		};
+		assert_eq!(hit_ids(&adapter, tn_id, &scoped).await, ["f1~a", "f1~b"]);
+		assert_eq!(adapter.count_search(tn_id, &scoped).await.expect("count"), 2);
+	}
+}
+
+one_mode! {
+	/// A drive entry narrows the ordinary gate to its room; a nested root in another drive
+	/// grants its own subtree whatever the levels say (`file_access::scope_resolve`).
+	async fn a_drive_plus_a_nested_root_search_exactly_their_grants(fts_cl: bool) {
+		let (adapter, _dir) = create_test_adapter().await;
+		let tn_id = TnId(1);
+		adapter.create_tenant(tn_id, "alice").await.ok();
+		let ops = Some("@alice~ops");
+
+		let fold = create_drive_file(&adapter, tn_id, "f1~fold", "FLDR", None, None, None, fts_cl).await;
+		create_drive_file(&adapter, tn_id, "f1~inner", "BLOB", Some(&fold), None, None, fts_cl).await;
+		create_drive_file(&adapter, tn_id, "f1~outside", "BLOB", None, None, Some('P'), fts_cl).await;
+		create_drive_file(&adapter, tn_id, "f1~opspub", "BLOB", None, ops, Some('P'), fts_cl).await;
+		create_drive_file(&adapter, tn_id, "f1~opsdir", "BLOB", None, ops, None, fts_cl).await;
+
+		let scoped = SearchOptions {
+			visible_levels: Some(vec!['P', 'V', 'F']),
+			scope: Some(SearchScope {
+				roots: vec![root(&fold, "f1~fold", true)],
+				drives: vec![ops.map(Into::into)],
+				all_drives: false,
+			}),
+			..opts("titok", fts_cl)
+		};
+		// The folder root itself, its Direct child, and the room's Public file; never the
+		// room's Direct file nor a main-drive Public file outside the root.
+		assert_eq!(hit_ids(&adapter, tn_id, &scoped).await, ["f1~fold", "f1~inner", "f1~opspub"]);
+	}
+}
+
+one_mode! {
+	/// A main-drive-only key, even held by the owner, never reaches a room's files.
+	async fn a_main_drive_key_excludes_room_files(fts_cl: bool) {
+		let (adapter, _dir) = create_test_adapter().await;
+		let tn_id = TnId(1);
+		adapter.create_tenant(tn_id, "alice").await.ok();
+		create_drive_file(&adapter, tn_id, "f1~main", "BLOB", None, None, None, fts_cl).await;
+		create_drive_file(&adapter, tn_id, "f1~room", "BLOB", None, Some("@alice~ops"), None, fts_cl)
+			.await;
+
+		let scoped = SearchOptions {
+			scope: Some(SearchScope { drives: vec![None], ..Default::default() }),
+			..opts("titok", fts_cl)
+		};
+		assert_eq!(hit_ids(&adapter, tn_id, &scoped).await, ["f1~main"]);
+		// Unscoped, the owner finds both.
+		assert_eq!(hit_ids(&adapter, tn_id, &opts("titok", fts_cl)).await, ["f1~main", "f1~room"]);
 	}
 }
 
@@ -3755,8 +3890,7 @@ one_mode! {
 
 		let link = SearchOptions {
 			visible_levels: Some(vec!['P']),
-			scope_file_id: Some("f1~blob".into()),
-			scope_grant_file_id: Some(linked.clone()),
+			scope: scope_of(vec![root(&linked, "f1~blob", false)]),
 			..opts("kozos", fts_cl)
 		};
 		let hits = adapter.search(tn_id, &link).await.expect("search");

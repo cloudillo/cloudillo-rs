@@ -530,7 +530,7 @@ pub async fn ws_file_access(
 /// connects to its own tenant's bus. A member, a visitor, a scoped token or an API key (`cl_`,
 /// `idp_`; no `exp`) is refused.
 pub fn ws_bus_admission(a: &cloudillo_types::auth_adapter::AuthCtx, tenant_id_tag: &str) -> bool {
-	a.exp.is_some() && cloudillo_core::abac::is_tenant_account(a, tenant_id_tag)
+	a.exp.is_some() && cloudillo_core::abac::is_tenant_self(a, tenant_id_tag)
 }
 
 /// WebSocket upgrade handler for the notification bus; admission is [`ws_bus_admission`].
@@ -587,16 +587,19 @@ pub fn ws_bus_recheck(app: &crate::app::App, auth: &AuthCtx, tenant_id_tag: &str
 	})
 }
 
-/// Who may open `/ws/file-changes`: an API key (no `exp`) of the host tenant whose scope has a
-/// file or drive entry. Sessions and share links (`exp`), unscoped, `idp_`, DAV, notification,
-/// `apkg:` and `rfile:` keys are refused. The tenant test compares id_tags directly:
-/// `abac::is_tenant_account` requires an unscoped credential, so it rejects every scoped key.
-/// Hints are confined to the key's scope ([`hint_in_scope`]).
-pub fn ws_file_changes_admission(a: &AuthCtx, tenant_id_tag: &str) -> bool {
+/// Who may open `/ws/file-changes`: an API key (no `exp`) whose scope holds at least one
+/// delegated entry, and every delegated entry a file root or drive (capabilities and post rooms
+/// may ride along) — the account's own key or a member-bound one (the middleware already bound
+/// it to the host tenant). Sessions and share links (`exp`), unscoped, `idp_`, DAV,
+/// notification, `apkg:` and `rfile:` keys are refused. Hints are confined to the key's scope
+/// ([`hint_in_scope`]).
+pub fn ws_file_changes_admission(a: &AuthCtx) -> bool {
 	a.exp.is_none()
-		&& &*a.id_tag == tenant_id_tag
 		&& a.scope.as_deref().and_then(ScopeSet::parse).is_some_and(|s| {
-			matches!(s.delegated, Some(TokenScope::File { .. } | TokenScope::Drive { .. }))
+			!s.delegated.is_empty()
+				&& s.delegated
+					.iter()
+					.all(|e| matches!(e, TokenScope::File { .. } | TokenScope::Drive { .. }))
 		})
 }
 
@@ -617,7 +620,7 @@ pub async fn get_ws_file_changes(
 		warn!("File-changes WebSocket rejected - no authentication");
 		return ws_close_unauthenticated(ws);
 	};
-	if !ws_file_changes_admission(&auth_ctx, &tenant_id_tag) {
+	if !ws_file_changes_admission(&auth_ctx) {
 		warn!(subject = %auth_ctx.id_tag, "File-changes WebSocket rejected - not a scoped tenant key");
 		return ws_close_for_deny(ws, &WsDeny::Access(FileAccessError::AccessDenied));
 	}
@@ -642,7 +645,8 @@ pub async fn get_ws_file_changes(
 const KEY_RECHECK: std::time::Duration = std::time::Duration::from_mins(5);
 
 /// Whether a `filesChanged` broadcast (`data.entries`) concerns a key scoped by `auth.scope`:
-/// some entry lies in a `file:` scope's live folder, or is readable under a drive scope.
+/// some entry lies in a live folder of one of its `file:` roots, or, when it has a drive entry,
+/// is readable under the whole scope (`check_file_access` resolves roots and drives alike).
 /// No entries means "location unknown": true. Errors and NotFound fail closed.
 async fn hint_in_scope(
 	app: &crate::app::App,
@@ -660,19 +664,16 @@ async fn hint_in_scope(
 	let Some(scope) = auth.scope.as_deref() else { return false };
 	// one ancestry walk per hint per socket (DirCache memoized); batch if
 	// file-change sockets get numerous.
-	if file_access::drive_scope(Some(scope)).is_some() {
-		let ctx = file_access::FileAccessCtx::from_auth(Some(auth), tenant_id_tag);
-		for id in entries {
-			if let Ok(r) = file_access::check_file_access(app, auth.tn_id, id, &ctx, None).await
-				&& r.access_level.can_read()
-			{
-				return true;
-			}
-		}
-		return false;
-	}
+	let drives = file_access::has_drive_entry(Some(scope));
+	let ctx = file_access::FileAccessCtx::from_auth(Some(auth), tenant_id_tag);
 	for id in entries {
 		if matches!(file_access::within_scope_folder(app, auth.tn_id, scope, id).await, Ok(true)) {
+			return true;
+		}
+		if drives
+			&& let Ok(r) = file_access::check_file_access(app, auth.tn_id, id, &ctx, None).await
+			&& r.access_level.can_read()
+		{
 			return true;
 		}
 	}
@@ -722,9 +723,10 @@ async fn handle_file_changes_connection(
 				if last_checked.elapsed() >= KEY_RECHECK {
 					// the key check is a hash verify on the worker pool, so it runs at
 					// most every 5 minutes, and a revoked key keeps its socket up to that long.
-					let live = app.auth_adapter.validate_api_key(&token).await.is_ok_and(|v| {
-						v.tn_id == tn_id && v.scopes == auth_ctx.scope
-					});
+					// The shared resolver also drops a member key whose member lost `leader`.
+					let live = cloudillo_core::middleware::resolve_api_key(&app, &token, tn_id)
+						.await
+						.is_ok_and(|v| v.scopes == auth_ctx.scope);
 					if !live {
 						break;
 					}
@@ -1154,14 +1156,13 @@ mod tests {
 
 	fn ctx(scope: Option<&str>, exp: Option<Timestamp>, roles: &[&str]) -> AuthCtx {
 		AuthCtx {
-			tn_id: TnId(1),
-			id_tag: "alice.idp.test".into(),
-			roles: roles.iter().map(|r| Box::from(*r)).collect(),
 			scope: scope.map(Box::from),
-			anonymous: false,
-			hat: None,
 			exp,
-			auth_time: None,
+			..AuthCtx::subject(
+				TnId(1),
+				"alice.idp.test",
+				roles.iter().map(|r| Box::from(*r)).collect(),
+			)
 		}
 	}
 
@@ -1182,19 +1183,18 @@ mod tests {
 	}
 
 	#[test]
-	fn file_changes_admits_only_scoped_tenant_keys() {
+	fn file_changes_admits_only_scoped_keys() {
 		let exp = Some(Timestamp::from_now(60));
-		let host = "alice.idp.test";
-		// File- and drive-scoped API keys of the tenant (no expiry).
+		// File- and drive-scoped API keys (no expiry); the middleware bound them to the host.
 		for s in ["file:f1~x:R", "file:*:R", "file:__root__:W", "file:*:R,notifications:read"] {
-			assert!(ws_file_changes_admission(&ctx(Some(s), None, &["leader"]), host), "{s}");
+			assert!(ws_file_changes_admission(&ctx(Some(s), None, &["leader"])), "{s}");
 		}
 		// A share link and a session carry `exp`.
-		assert!(!ws_file_changes_admission(&ctx(Some("file:f1~x:R"), exp, &[]), host));
-		assert!(!ws_file_changes_admission(&ctx(None, exp, &["leader"]), host));
+		assert!(!ws_file_changes_admission(&ctx(Some("file:f1~x:R"), exp, &[])));
+		assert!(!ws_file_changes_admission(&ctx(None, exp, &["leader"])));
 		// An unscoped tenant key; an `idp_` key (no scope, no expiry, no roles).
-		assert!(!ws_file_changes_admission(&ctx(None, None, &["leader"]), host));
-		assert!(!ws_file_changes_admission(&ctx(None, None, &[]), host));
+		assert!(!ws_file_changes_admission(&ctx(None, None, &["leader"])));
+		assert!(!ws_file_changes_admission(&ctx(None, None, &[])));
 		// Keys without a file or drive entry, and a malformed scope.
 		for s in [
 			"carddav:read",
@@ -1204,10 +1204,8 @@ mod tests {
 			"bogus",
 			"",
 		] {
-			assert!(!ws_file_changes_admission(&ctx(Some(s), None, &["leader"]), host), "{s}");
+			assert!(!ws_file_changes_admission(&ctx(Some(s), None, &["leader"])), "{s}");
 		}
-		// Another tenant's key.
-		assert!(!ws_file_changes_admission(&ctx(Some("file:*:R"), None, &["leader"]), "club.test"));
 	}
 
 	fn query(q: &str) -> AccessQuery {

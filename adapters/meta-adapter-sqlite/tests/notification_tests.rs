@@ -106,6 +106,7 @@ async fn count_unread_unseen_pending() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 	a.create_action(TN, &action, None).await.unwrap();
 	let status = UpdateActionDataOptions { status: Patch::Value('C'), ..Default::default() };
@@ -215,6 +216,7 @@ async fn action_at(a: &MetaAdapterSqlite, id: &str, status: char) {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 	a.create_action(TN, &action, None).await.unwrap();
 	let opts = UpdateActionDataOptions { status: Patch::Value(status), ..Default::default() };

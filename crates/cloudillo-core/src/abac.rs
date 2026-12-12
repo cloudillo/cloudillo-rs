@@ -266,7 +266,8 @@ pub fn is_admin(auth: &AuthCtx) -> bool {
 	auth.roles.iter().any(|r| r.as_ref() == "SADM")
 }
 
-/// Require that the caller IS the tenant account (or SADM, which outranks it).
+/// Require that the caller IS the tenant account. SADM gets no power inside any tenant: on its
+/// own base tenant it is the account anyway, elsewhere it is refused.
 ///
 /// Deliberately stronger than a leader check: on a community tenant `leader` is held by
 /// ordinary member profiles, who are not the account. Anything that confers power *over*
@@ -293,28 +294,16 @@ pub fn require_tenant_self(auth: &AuthCtx, tenant_id_tag: &str, what: &str) -> C
 	}
 }
 
-/// Require the tenant account itself, SADM excluded: for routes acting on the account's own
-/// credentials (signing keys, TOTP, export). SADM has its `/api/admin/tenants/{idTag}/*` twins.
-pub fn require_tenant_account(auth: &AuthCtx, id_tag: &str) -> ClResult<()> {
-	if is_tenant_account(auth, id_tag) { Ok(()) } else { Err(Error::PermissionDenied) }
-}
-
-/// Whether `auth` is the tenant account itself (or SADM): [`require_tenant_self`]'s test.
-/// Use it for every "is this the owner" check — a bare `auth.id_tag == tenant` also admits a
-/// share-link or via-embed token.
+/// Whether `auth` is the tenant account itself: [`require_tenant_self`]'s test. Unscoped, its
+/// own id_tag, holding `leader`. Use it for every "is this the owner" check — a bare
+/// `auth.id_tag == tenant` also admits a share-link or via-embed token.
 pub fn is_tenant_self(auth: &AuthCtx, tenant_id_tag: &str) -> bool {
 	auth.scope.is_none()
-		&& ((auth.id_tag.as_ref() == tenant_id_tag && crate::roles::is_leader(&auth.roles))
-			|| is_admin(auth))
+		&& auth.id_tag.as_ref() == tenant_id_tag
+		&& crate::roles::is_leader(&auth.roles)
 }
 
-/// The account itself — unlike [`is_tenant_self`], SADM does not count: unscoped, its own
-/// id_tag, holding the owner roles.
-pub fn is_tenant_account(auth: &AuthCtx, tenant_id_tag: &str) -> bool {
-	is_tenant_self(auth, tenant_id_tag) && auth.id_tag.as_ref() == tenant_id_tag
-}
-
-/// An unscoped credential holding `leader` on the host: the owner, a community leader, SADM.
+/// An unscoped credential holding `leader` on the host: the owner or a community leader.
 pub fn is_unscoped_leader(auth: &AuthCtx) -> bool {
 	auth.scope.is_none() && crate::roles::is_leader(&auth.roles)
 }
@@ -903,16 +892,7 @@ mod tests {
 	}
 
 	fn plain_subject() -> AuthCtx {
-		AuthCtx {
-			tn_id: TnId(1),
-			id_tag: "alice.example.com".into(),
-			roles: Box::new([]),
-			scope: None,
-			anonymous: false,
-			hat: None,
-			exp: None,
-			auth_time: None,
-		}
+		AuthCtx::subject(TnId(1), "alice.example.com", Box::new([]))
 	}
 
 	#[test]
@@ -1127,7 +1107,7 @@ mod tests {
 	/// `require_tenant_self` is the gate on credentials that ARE the account. `leader`
 	/// must not reach it — on a community tenant ordinary members hold it.
 	#[test]
-	fn require_tenant_self_admits_only_the_account_and_sadm() {
+	fn require_tenant_self_admits_only_the_account() {
 		// The account: its own id_tag AND `leader`, which `build_tenant_owner_roles` always adds.
 		let account = AuthCtx { roles: Box::new(["leader".into()]), ..plain_subject() };
 		assert!(require_tenant_self(&account, "alice.example.com", "test").is_ok());
@@ -1135,8 +1115,9 @@ mod tests {
 		let leader = AuthCtx { roles: Box::new(["leader".into()]), ..plain_subject() };
 		assert!(require_tenant_self(&leader, "community.example.com", "test").is_err());
 
+		// SADM has no power inside a tenant it is not.
 		let sadm = AuthCtx { roles: Box::new(["SADM".into()]), ..plain_subject() };
-		assert!(require_tenant_self(&sadm, "community.example.com", "test").is_ok());
+		assert!(require_tenant_self(&sadm, "community.example.com", "test").is_err());
 
 		// A delegated token is never the account, even when its id_tag is the tenant's.
 		let scoped = AuthCtx { scope: Some("file:f1~abc:W".into()), ..plain_subject() };

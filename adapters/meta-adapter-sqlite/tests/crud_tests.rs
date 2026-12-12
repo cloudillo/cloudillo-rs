@@ -400,6 +400,7 @@ async fn test_list_actions_exclude_issuer_profile_status() {
 			x: None,
 			hat_tag: None,
 			channel: None,
+			via: None,
 		};
 		adapter.create_action(tn_id, &action, None).await.expect("create action");
 	}
@@ -467,6 +468,7 @@ async fn test_list_actions_status_filter_active_excludes_rejected_and_confirmati
 			x: None,
 			hat_tag: None,
 			channel: None,
+			via: None,
 		};
 		adapter.create_action(tn_id, &action, None).await.expect("create action");
 	}
@@ -550,6 +552,7 @@ async fn test_retired_invitation_excluded_from_pending_lookup() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 	adapter.create_action(tn_id, &action, None).await.expect("create action");
 
@@ -647,6 +650,7 @@ async fn test_create_action_redelivered_soft_deleted_is_idempotent() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 
 	// First inbound STAT for the shared key.
@@ -722,6 +726,7 @@ async fn test_get_action_by_key_skips_soft_deleted() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 
 	// First inbound STAT for the shared key.
@@ -1406,6 +1411,7 @@ fn hatted_post<'a>(action_id: &'a str, issuer: &'a str, hat: Option<&'a str>) ->
 		x: None,
 		hat_tag: hat,
 		channel: None,
+		via: None,
 	}
 }
 
@@ -1639,6 +1645,7 @@ async fn test_conn_upd_keeps_the_conn_row_and_orders_by_created_at() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 	let (conn_key, upd_key) = ("CONN:alice:owner", "CONN:UPD:alice:owner");
 	adapter
@@ -1695,6 +1702,7 @@ async fn test_failed_newer_row_does_not_retire_older_inbound() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 	let key = "CONN:UPD:alice:owner";
 	adapter
@@ -1776,6 +1784,7 @@ async fn test_reader_state() {
 		x,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 	let unread = async |kind, ref_| {
 		adapter.recompute_reader_unread(tn_id, kind, ref_).await.unwrap();
@@ -1896,6 +1905,7 @@ async fn test_reader_state_thread_unread() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 	// A post, two foreign comments around a read marker, and the reader's own comment.
 	for a in [
@@ -1952,6 +1962,7 @@ async fn test_auto_track_reads_history() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 	for a in [act("p1", "POST", "alice", None, 10), act("c1", "CMNT", "bob", Some("p1"), 20)] {
 		adapter.create_action(tn_id, &a, None).await.unwrap();
@@ -1992,6 +2003,7 @@ async fn test_reader_state_same_second_unread() {
 			x: None,
 			hat_tag: None,
 			channel: None,
+			via: None,
 		};
 		adapter.create_action(tn_id, &m, None).await.unwrap();
 		let patch = PatchReaderState { read_at: Some(Timestamp(now + 100)), ..Default::default() };
@@ -2032,6 +2044,7 @@ async fn test_reader_state_future_dated_unread() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 	adapter.create_action(tn_id, &m, None).await.unwrap();
 	let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -2074,6 +2087,7 @@ async fn test_reader_state_join_reads_history() {
 			x: None,
 			hat_tag: None,
 			channel: None,
+			via: None,
 		};
 		adapter.create_action(tn_id, &m, None).await.unwrap();
 	}
@@ -2121,6 +2135,7 @@ async fn test_reader_state_late_arrival_unread() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 	adapter.create_action(tn_id, &m, None).await.unwrap();
 	let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -2271,6 +2286,7 @@ async fn test_reader_state_patch() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 	adapter.create_action(tn_id, &post, None).await.unwrap();
 	adapter.auto_track_action(tn_id, "nope").await.unwrap();
@@ -2366,6 +2382,7 @@ async fn test_list_actions_container() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 	let conv = "a1~conv";
 	let rows = [

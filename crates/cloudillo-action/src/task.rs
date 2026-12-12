@@ -505,6 +505,7 @@ pub async fn create_action_as(
 		flags: action.flags.as_deref(),
 		x: action.x.clone(),
 		hat_tag: action.hat.as_deref(),
+		via: action.via.as_deref(),
 		channel: action.channel.as_deref(),
 	};
 
@@ -645,6 +646,7 @@ async fn create_ephemeral_action(
 		visibility: action.visibility,
 		channel: action.channel.clone(),
 		flags,
+		via: action.via.clone(),
 		x: None, // Ephemeral actions don't use x metadata
 		..Default::default()
 	};
@@ -954,6 +956,7 @@ impl Task<App> for ActionCreatorTask {
 			flags: action_with_resolved.flags.clone(),
 			x: action_with_resolved.x.clone(),
 			hat_tag: action_with_resolved.hat.clone(),
+			via: action_with_resolved.via.clone(),
 			channel: action_with_resolved.channel.clone(),
 		};
 
@@ -1082,6 +1085,7 @@ async fn generate_action_token(
 		channel: action.channel.clone(),
 		flags,
 		hat: action.hat.clone(),
+		via: action.via.clone(),
 		x: None, // x is stored in DB but not in JWT token
 		..Default::default()
 	};
@@ -1243,6 +1247,7 @@ impl Task<App> for DraftPublishTask {
 			draft: None,
 			publish_at: None,
 			hat: action_view.hat.as_ref().map(|h| h.id_tag.clone()),
+			via: action_view.via.clone(),
 			channel: action_view.channel.clone(),
 		};
 

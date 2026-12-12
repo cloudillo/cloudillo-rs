@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::http::{Method, StatusCode};
 use serde_json::Value;
 
-use cloudillo::meta_adapter::{InstallApp, ProfileConnectionStatus, ProfileType};
+use cloudillo::meta_adapter::{InstallApp, ProfileConnectionStatus, ProfileStatus, ProfileType};
 use cloudillo::settings::SettingValue;
 use cloudillo::types::Patch;
 
@@ -533,7 +533,7 @@ mod sx {
 	use super::*;
 	use crate::fixture::{RemoteId, remote};
 	use cloudillo::auth_adapter::ActionToken;
-	use cloudillo::meta_adapter::{ProfileStatus, UpsertProfileFields};
+	use cloudillo::meta_adapter::UpsertProfileFields;
 	use cloudillo::types::Timestamp;
 
 	pub async fn status(fx: &Fixture, id: &str) -> Option<ProfileStatus> {
@@ -895,6 +895,7 @@ async fn apkg_requiring_shell_is_refused() {
 				x: None,
 				hat_tag: None,
 				channel: None,
+				via: None,
 			},
 			None,
 		)
@@ -961,7 +962,9 @@ async fn qr_login_respond() {
 	assert_eq!(st, StatusCode::FORBIDDEN, "leader answers club's QR login: {b}");
 }
 
-/// The account's API keys: created, renamed and deleted by the owner.
+/// The account's API keys: created, renamed, re-tiered, rolled and deleted by the owner. An
+/// update is audited; a key minted at `bulk` stores it. Rolling the unscoped key needs re-auth;
+/// afterwards the old secret is refused and the new one works.
 #[tokio::test]
 async fn owner_api_key_crud() {
 	let _g = FIXTURE_LOCK.write().await;
@@ -971,13 +974,665 @@ async fn owner_api_key_crud() {
 	let (st, b) = send(fx, owner, Method::POST, "/api/auth/api-keys", &body).await;
 	assert!(st.is_success(), "create: {st} {b}");
 	let id = b["data"]["id"].as_str().and_then(|s| s.parse::<i64>().ok()).expect("id");
+	let old = find_str(&b, "plaintextKey").expect("plaintextKey");
 	let uri = format!("/api/auth/api-keys/{id}");
 	let (st, b) = send(fx, fx.subject("stranger@alice.test"), Method::DELETE, &uri, "").await;
 	assert_eq!(status_class(st), Actual::Deny, "stranger deletes the key: {st} {b}");
 	let (st, b) = send(fx, owner, Method::PATCH, &uri, r#"{"name":"zqm-crud2"}"#).await;
 	assert!(st.is_success(), "rename: {st} {b}");
+	let (st, b) = send(fx, owner, Method::PATCH, &uri, r#"{"rateTier":"bulk"}"#).await;
+	assert_eq!(st, StatusCode::OK, "owner sets bulk: {b}");
+	assert_eq!(b["data"]["rateTier"], "bulk", "tier after PATCH: {b}");
+	let (st, b) = send(fx, owner, Method::GET, &format!("/api/auth/audit?keyId={id}"), "").await;
+	assert_eq!(st, StatusCode::OK, "key audit: {b}");
+	let events = b["data"]["events"].as_array().expect("audit list");
+	assert!(events.iter().any(|e| e["event"] == "auth.apikey.update"), "update row: {b}");
+	// Minted at `bulk`: stored in the same write, read back as such.
+	let body = r#"{"name":"zqm-crud-bulk","scopes":"file:__root__:R","rateTier":"bulk"}"#;
+	let (st, b) = send(fx, owner, Method::POST, "/api/auth/api-keys", body).await;
+	assert_eq!(st, StatusCode::CREATED, "bulk mint: {b}");
+	let bulk = format!("/api/auth/api-keys/{}", b["data"]["id"].as_str().expect("id"));
+	let (st, b) = send(fx, owner, Method::GET, &bulk, "").await;
+	assert_eq!(b["data"]["rateTier"], "bulk", "minted tier: {st} {b}");
+	let (st, b) = send(fx, owner, Method::DELETE, &bulk, "").await;
+	assert!(st.is_success(), "delete bulk key: {st} {b}");
+	let files = |key: String| async move {
+		call(&fx.api, req(ALICE, Method::GET, "/api/files", Some(&key), Body::empty())).await
+	};
+	let roll = format!("{uri}/roll");
+	let (st, b) = send(fx, owner, Method::POST, &roll, "{}").await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "unscoped roll without reauth: {b}");
+	let body = format!(r#"{{"reauth":{{"password":"{PASSWORD}"}}}}"#);
+	let (st, b) = send(fx, owner, Method::POST, &roll, &body).await;
+	assert_eq!(st, StatusCode::OK, "roll: {b}");
+	let new = find_str(&b, "plaintextKey").expect("rolled plaintextKey");
+	let (st, b) = files(old).await;
+	assert_eq!(status_class(st), Actual::Deny, "old secret after roll: {st} {b}");
+	let (st, b) = files(new).await;
+	assert_eq!(st, StatusCode::OK, "new secret after roll: {b}");
 	let (st, b) = send(fx, owner, Method::DELETE, &uri, "").await;
 	assert!(st.is_success(), "delete: {st} {b}");
+}
+
+/// `messages:post:~room` keys: a post-only member key mints over HTTP and posts a MSG into its
+/// room. The stored action and its signed token carry `via` (`"api"`, never the key name), a
+/// client-supplied `via` is overwritten, a scheduled post (`publishAt`, `ActionCreatorTask`)
+/// keeps it, and a session's post carries none. The gates are CH-153..166.
+#[tokio::test]
+async fn post_key_via() {
+	use base64::Engine;
+	use cloudillo::action::task::ActionCreatorTask;
+	use cloudillo::types::Timestamp;
+	use cloudillo_core::scheduler::Task;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	let leader = fx.subject("m-leader@club.test");
+	let body = r#"{"name":"zqm-post","scopes":"messages:post:~open-contrib"}"#;
+	let (st, b) = send(fx, leader, Method::POST, "/api/auth/member-api-keys", body).await;
+	assert_eq!(st, StatusCode::CREATED, "post-only member key mint: {b}");
+	let key = find_str(&b, "plaintextKey").expect("plaintextKey");
+	let key_id = b["data"]["id"].as_str().expect("id").to_owned();
+	let post = |v: &Value| {
+		let r = req(CLUB, Method::POST, "/api/actions", Some(&key), Body::from(v.to_string()));
+		call(&fx.api, r)
+	};
+	let via = |id: String| async move {
+		let a = fx.app.meta_adapter.get_action(club, &id).await.unwrap().expect("stored action");
+		a.via.map(String::from)
+	};
+	let msg = serde_json::json!({
+		"type": "MSG",
+		"content": "zqm",
+		"channel": "@club.test~open-contrib",
+		"via": "zqm-forged",
+	});
+
+	// Immediate post: `via` is `"api"`, stored and signed; the client's value is dropped.
+	let (st, b) = post(&msg).await;
+	assert!(st.is_success(), "post key MSG into its room: {st} {b}");
+	let id = find_str(&b, "id").expect("action id");
+	assert_eq!(via(id.clone()).await.as_deref(), Some("api"), "stored via");
+	// `id` is the pre-signing `@{a_id}`; the fixture runs no scheduler, so the queued creator
+	// task signs here, as it would, and the token is read under the final action id.
+	let a_id = format!("\"a_id\":{}", id.trim_start_matches('@'));
+	let task = fx
+		.app
+		.meta_adapter
+		.list_tasks(cloudillo::meta_adapter::ListTaskOptions::default())
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|t| &*t.kind == ActionCreatorTask::kind() && t.input.contains(&a_id))
+		.expect("creator task queued");
+	ActionCreatorTask::build(task.task_id, &task.input)
+		.unwrap()
+		.run(&fx.app)
+		.await
+		.unwrap();
+	let a = fx.app.meta_adapter.get_action(club, &id).await.unwrap().expect("signed action");
+	let token = fx
+		.app
+		.meta_adapter
+		.get_action_token(club, &a.action_id)
+		.await
+		.unwrap()
+		.expect("token");
+	let payload = token.split('.').nth(1).expect("jwt payload");
+	let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).unwrap();
+	let claims: Value = serde_json::from_slice(&payload).unwrap();
+	assert_eq!(claims["via"], "api", "signed via: {claims}");
+
+	// Scheduled post: persisted through the task, `via` survives to the stored action.
+	let mut sched = msg.clone();
+	sched["publishAt"] = Timestamp::from_now(86400).to_iso_string().into();
+	let (st, b) = post(&sched).await;
+	assert!(st.is_success(), "post key schedules a MSG: {st} {b}");
+	let id = find_str(&b, "id").expect("scheduled id");
+	assert_eq!(via(id).await.as_deref(), Some("api"), "scheduled via");
+
+	// A session carries no key: a client-supplied `via` never sticks.
+	let (st, b) = send(fx, leader, Method::POST, "/api/actions", &msg.to_string()).await;
+	assert!(st.is_success(), "leader session MSG: {st} {b}");
+	let id = find_str(&b, "id").expect("action id");
+	assert_eq!(via(id).await, None, "session post via");
+
+	let uri = format!("/api/auth/member-api-keys/{key_id}");
+	let (st, b) = send(fx, leader, Method::DELETE, &uri, "").await;
+	assert!(st.is_success(), "delete post key: {st} {b}");
+}
+
+/// Member-bound keys: a leader mints one over HTTP (it acts as them, the account sees it with
+/// its `sub`, the leader deletes it), never deletes another member's. A key whose member is
+/// demoted, loses every role or is blocked is refused on the next use, and works again once
+/// `leader` is restored: the roles are re-read on every use.
+#[tokio::test]
+async fn member_api_keys() {
+	use cloudillo::auth_adapter::CreateApiKeyOptions;
+	use cloudillo::types::Timestamp;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	let leader = fx.subject("m-leader@club.test");
+	let files = |key: String| async move {
+		call(&fx.api, req(CLUB, Method::GET, "/api/files", Some(&key), Body::empty())).await
+	};
+
+	// Mint over HTTP; the key works and names its member.
+	let body = r#"{"name":"zqm-mkey","scopes":"file:*:W"}"#;
+	let (st, b) = send(fx, leader, Method::POST, "/api/auth/member-api-keys", body).await;
+	assert_eq!(st, StatusCode::CREATED, "mint: {b}");
+	let key = find_str(&b, "plaintextKey").expect("plaintextKey");
+	let id = b["data"]["id"].as_str().expect("id").to_owned();
+	let (st, b) = files(key.clone()).await;
+	assert_eq!(st, StatusCode::OK, "member key GET /api/files: {b}");
+	// Never exchanged for an access token: a JWT would freeze the member's live roles.
+	let body = Body::from(format!(r#"{{"apiKey":"{key}"}}"#));
+	let (st, b) =
+		call(&fx.api, req(CLUB, Method::POST, "/api/auth/access-token", None, body)).await;
+	assert_eq!(status_class(st), Actual::Deny, "member key exchanged: {st} {b}");
+	let (st, b) = send(fx, leader, Method::GET, "/api/auth/member-api-keys", "").await;
+	assert!(st.is_success() && b.to_string().contains(&id), "own list: {st} {b}");
+	assert!(!b.to_string().contains("zqmatrix-club"), "own list shows the account's key: {b}");
+	let owner = fx.subject("owner@club");
+	let (st, b) = send(fx, owner, Method::GET, "/api/auth/api-keys", "").await;
+	assert!(st.is_success() && b.to_string().contains("m-leader.test"), "account list: {b}");
+
+	// Another member's key is not the leader's to delete.
+	let opts = CreateApiKeyOptions {
+		name: Some("zqm-other"),
+		scopes: Some("file:*:R"),
+		sub: Some("m-moderator.test"),
+		..Default::default()
+	};
+	let other = fx.app.auth_adapter.create_api_key(club, opts).await.unwrap();
+	let uri = format!("/api/auth/member-api-keys/{}", other.info.key_id);
+	let (st, b) = send(fx, leader, Method::DELETE, &uri, "").await;
+	assert_eq!(status_class(st), Actual::Deny, "deletes another member's key: {st} {b}");
+	// m-moderator is no leader: its key is refused outright.
+	let (st, b) = files(other.plaintext_key.to_string()).await;
+	assert_eq!(status_class(st), Actual::Deny, "a moderator's member key: {st} {b}");
+	fx.app.auth_adapter.delete_api_key(club, other.info.key_id).await.unwrap();
+
+	// An expired member key of a live leader is refused.
+	let opts = CreateApiKeyOptions {
+		name: Some("zqm-expired"),
+		scopes: Some("file:*:R"),
+		expires_at: Some(Timestamp::from_now(-60)),
+		sub: Some("m-leader.test"),
+		..Default::default()
+	};
+	let expired = fx.app.auth_adapter.create_api_key(club, opts).await.unwrap();
+	let (st, b) = files(expired.plaintext_key.to_string()).await;
+	assert_eq!(status_class(st), Actual::Deny, "expired member key: {st} {b}");
+	fx.app.auth_adapter.delete_api_key(club, expired.info.key_id).await.unwrap();
+
+	// Liveness, on a fresh leader so the shared m-leader profile is never touched.
+	let member = "zqm-mkey-leader.test";
+	let set = |roles: Patch<Vec<Box<str>>>, status: ProfileStatus| {
+		let mut f = prof(ProfileType::Person);
+		f.roles = roles.map(Some);
+		f.status = Patch::Value(status);
+		async move { fx.app.meta_adapter.upsert_profile(club, member, &f).await.unwrap() }
+	};
+	set(Patch::Value(vec!["leader".into()]), ProfileStatus::Active).await;
+	let opts = CreateApiKeyOptions {
+		name: Some("zqm-live"),
+		scopes: Some("file:*:R"),
+		sub: Some(member),
+		..Default::default()
+	};
+	let live = fx.app.auth_adapter.create_api_key(club, opts).await.unwrap();
+	let live_key = live.plaintext_key.to_string();
+	let (st, b) = files(live_key.clone()).await;
+	assert_eq!(st, StatusCode::OK, "fresh leader's key: {b}");
+	for (what, roles, status) in [
+		("demoted", Patch::Value(vec!["moderator".into()]), ProfileStatus::Active),
+		("roles cleared", Patch::Null, ProfileStatus::Active),
+		("blocked", Patch::Value(vec!["leader".into()]), ProfileStatus::Blocked),
+	] {
+		set(roles, status).await;
+		let (st, b) = files(live_key.clone()).await;
+		assert_eq!(status_class(st), Actual::Deny, "{what} leader's key: {st} {b}");
+		set(Patch::Value(vec!["leader".into()]), ProfileStatus::Active).await;
+		let (st, b) = files(live_key.clone()).await;
+		assert_eq!(st, StatusCode::OK, "restored after {what}: {b}");
+	}
+	// The owner routes do not edit or roll a member key.
+	let uri = format!("/api/auth/api-keys/{}", live.info.key_id);
+	let (st, b) = send(fx, owner, Method::PATCH, &uri, r#"{"scopes":"carddav:read"}"#).await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "owner re-scopes a member key: {b}");
+	let (st, b) = send(fx, owner, Method::POST, &format!("{uri}/roll"), "{}").await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "owner rolls a member key: {b}");
+	// Re-scoped to a capability behind the routes' back, the key fails closed (a member key
+	// takes file, drive and post entries only).
+	fx.app
+		.auth_adapter
+		.update_api_key(club, live.info.key_id, None, Some("carddav:read"), None, None)
+		.await
+		.unwrap();
+	let (st, b) = files(live_key.clone()).await;
+	assert_eq!(status_class(st), Actual::Deny, "re-scoped member key: {st} {b}");
+	fx.app.auth_adapter.delete_api_key(club, live.info.key_id).await.unwrap();
+
+	// A file root follows the member's live access: off the closed room's roster, its root is
+	// dropped (the drive entry still works); a root the member never reached grants nothing.
+	let cw = fx
+		.objs
+		.iter()
+		.find_map(|o| match o {
+			crate::objects::Obj::File(f)
+				if f.spec.tn == CLUB && f.spec.name == "cur-chan-closed-w-file" =>
+			{
+				Some(f.entry_id.clone())
+			}
+			_ => None,
+		})
+		.expect("cur-chan-closed-w-file@club");
+	let seed = |scopes: String| async move {
+		let opts = CreateApiKeyOptions {
+			name: Some("zqm-mkey-root"),
+			scopes: Some(&scopes),
+			sub: Some("m-leader.test"),
+			..Default::default()
+		};
+		fx.app.auth_adapter.create_api_key(club, opts).await.unwrap()
+	};
+	let get = |key: String, uri: String| async move {
+		call(&fx.api, req(CLUB, Method::GET, &uri, Some(&key), Body::empty())).await
+	};
+	let cw_uri = format!("/api/files/{cw}");
+	fx.app
+		.meta_adapter
+		.add_channel_member(club, "closed-w", "m-leader.test")
+		.await
+		.unwrap();
+	let k = seed(format!("file:{cw}:W,file:__root__:R")).await;
+	let root_key = k.plaintext_key.to_string();
+	let (st, b) = get(root_key.clone(), cw_uri.clone()).await;
+	assert_eq!(status_class(st), Actual::Allow, "rostered member's file root: {st} {b}");
+	fx.app
+		.meta_adapter
+		.remove_channel_member(club, "closed-w", "m-leader.test")
+		.await
+		.unwrap();
+	let (st, b) = get(root_key.clone(), cw_uri.clone()).await;
+	assert_eq!(status_class(st), Actual::Deny, "file root after leaving the room: {st} {b}");
+	let (st, b) = files(root_key).await;
+	assert_eq!(st, StatusCode::OK, "drive entry after the root is dropped: {b}");
+	fx.app.auth_adapter.delete_api_key(club, k.info.key_id).await.unwrap();
+	let k = seed(format!("file:{cw}:R")).await;
+	let (st, b) = get(k.plaintext_key.to_string(), cw_uri).await;
+	assert_eq!(status_class(st), Actual::Deny, "root the member never reached: {st} {b}");
+	fx.app.auth_adapter.delete_api_key(club, k.info.key_id).await.unwrap();
+
+	// The leader rolls its own key: the old secret is refused, the new one works.
+	let uri = format!("/api/auth/member-api-keys/{id}");
+	let (st, b) =
+		send(fx, owner, Method::POST, &format!("/api/auth/api-keys/{id}/roll"), "{}").await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "owner rolls the leader's member key: {b}");
+	let (st, b) = send(fx, leader, Method::POST, &format!("{uri}/roll"), "").await;
+	assert_eq!(st, StatusCode::OK, "roll own member key: {b}");
+	let rolled = find_str(&b, "plaintextKey").expect("rolled plaintextKey");
+	let (st, b) = files(key).await;
+	assert_eq!(status_class(st), Actual::Deny, "old member key secret after roll: {st} {b}");
+	let key = rolled;
+	let (st, b) = files(key.clone()).await;
+	assert_eq!(st, StatusCode::OK, "new member key secret after roll: {b}");
+
+	// A PATCH response hides the last-use IP, as the list does.
+	let key_id: i64 = id.parse().expect("numeric key id");
+	fx.app.auth_adapter.touch_api_key(key_id, Some("192.0.2.7")).await.unwrap();
+	let (st, b) = send(fx, leader, Method::PATCH, &uri, r#"{"name":"zqm-mkey-2"}"#).await;
+	assert_eq!(st, StatusCode::OK, "rename own member key: {b}");
+	assert!(b["data"]["lastUsedIp"].is_null(), "PATCH leaks lastUsedIp: {b}");
+
+	// A leader holds at most 20 member keys (each has its own rate bucket): the next mint is 400.
+	let held = fx
+		.app
+		.auth_adapter
+		.list_api_keys(club, cloudillo::auth_adapter::ApiKeyListFilter::Leader("m-leader.test"))
+		.await
+		.unwrap()
+		.len();
+	let mut extra = Vec::new();
+	for _ in held..20 {
+		let body = r#"{"name":"zqm-mkey-cap","scopes":"file:*:R"}"#;
+		let (st, b) = send(fx, leader, Method::POST, "/api/auth/member-api-keys", body).await;
+		assert_eq!(st, StatusCode::CREATED, "mint under the cap: {b}");
+		extra.push(b["data"]["id"].as_str().expect("id").to_owned());
+	}
+	let body = r#"{"name":"zqm-mkey-over","scopes":"file:*:R"}"#;
+	let (st, b) = send(fx, leader, Method::POST, "/api/auth/member-api-keys", body).await;
+	assert_eq!(st, StatusCode::BAD_REQUEST, "mint over the member-key cap: {b}");
+	for x in extra {
+		let (st, b) =
+			send(fx, leader, Method::DELETE, &format!("/api/auth/member-api-keys/{x}"), "").await;
+		assert_eq!(st, StatusCode::NO_CONTENT, "delete cap key: {b}");
+	}
+
+	// The leader deletes its own key; it is gone.
+	let (st, b) = send(fx, leader, Method::DELETE, &uri, "").await;
+	assert_eq!(st, StatusCode::NO_CONTENT, "delete own key: {b}");
+	let (st, _) = files(key).await;
+	assert_eq!(status_class(st), Actual::Deny, "deleted key still works: {st}");
+}
+
+/// [`send`] on club with a raw bearer, for a session minted inside a flow.
+async fn send_tok(
+	fx: &Fixture,
+	tok: &str,
+	m: Method,
+	uri: &str,
+	body: &str,
+) -> (StatusCode, Value) {
+	let body = if body.is_empty() { Body::empty() } else { Body::from(body.to_owned()) };
+	call(&fx.api, req(CLUB, m, uri, Some(tok), body)).await
+}
+
+/// Community-owned keys. Leader B (a fresh member) mints one over HTTP: it acts as club and
+/// names B as its creator. Once B is demoted the key still works, B can no longer manage it, and
+/// leader A (m-leader) lists, PATCHes and deletes it. A widening PATCH notifies the leaders
+/// (`security.apikey.widen`), a narrowing one does not, and dropping a folder root that lowered
+/// the drive (drive W + folder R → drive W) widens. `file:*`, a capability, a root beyond the
+/// leader's reach, an expiry beyond a year or none are refused on PATCH too. Adapter-seeded
+/// community rows whose scope fails `key_scope_ok` are refused at use. A member key
+/// of one leader is invisible to and unmanageable by another (404); a member-key PATCH re-runs
+/// the reach check (403) and the shape check (400).
+///
+/// Not driven: a `file:__root__:W` community key refused for a leader whose roles miss the main
+/// drive at W — a leader's role level is always Admin, so B's `__root__:W` mint below is the
+/// positive side.
+#[tokio::test]
+async fn community_api_keys() {
+	use cloudillo::auth_adapter::{API_KEY_KIND_COMMUNITY, ActionToken, CreateApiKeyOptions};
+	use cloudillo::meta_adapter::ListNotificationOptions;
+	use cloudillo::types::Timestamp;
+	const MKEYS: &str = "/api/auth/member-api-keys";
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	let a = fx.subject("m-leader@club.test");
+	let files = |key: String| async move {
+		call(&fx.api, req(CLUB, Method::GET, "/api/files", Some(&key), Body::empty())).await
+	};
+	let widen_rows = || async {
+		let opts = ListNotificationOptions {
+			kind_prefix: Some("security.apikey.widen".into()),
+			limit: Some(100),
+			..Default::default()
+		};
+		fx.app.meta_adapter.list_notifications(club, &opts).await.unwrap().len()
+	};
+	let folder = fx
+		.app
+		.meta_adapter
+		.read_file(club, &crate::objects::canon_folder(CLUB))
+		.await
+		.unwrap()
+		.unwrap()
+		.entry_id;
+
+	// Leader B: a fresh connected member with a PROXY-minted session.
+	let b = crate::fixture::remote("zqm-ckey-leader");
+	let b_id = b.id_tag.as_str();
+	fx.app
+		.meta_adapter
+		.add_profile_public_key(b_id, &b.key_id, &b.spki_b64, None)
+		.await
+		.unwrap();
+	let set_b = |role: &str| {
+		let mut f = prof(ProfileType::Person);
+		f.connected = Patch::Value(ProfileConnectionStatus::Connected);
+		f.roles = Patch::Value(Some(vec![role.into()]));
+		f.status = Patch::Value(ProfileStatus::Active);
+		async move { fx.app.meta_adapter.upsert_profile(club, b_id, &f).await.unwrap() }
+	};
+	set_b("leader").await;
+	let proxy = sign(
+		&b,
+		&ActionToken {
+			iss: b_id.into(),
+			k: b.key_id.as_str().into(),
+			t: "PROXY".into(),
+			aud: Some(CLUB.into()),
+			iat: Timestamp::now(),
+			exp: Some(Timestamp::from_now(60)),
+			..Default::default()
+		},
+	);
+	let uri = format!("/api/auth/access-token?token={proxy}");
+	let (st, r) = call(&fx.api, post_q(CLUB, &uri, None)).await;
+	let b_tok = find_str(&r, "token").unwrap_or_else(|| panic!("leader B session: {st} {r}"));
+
+	// B mints: the main drive at W (a leader always reaches it) with a read-only folder inside.
+	let exp = Timestamp::from_now(30 * 86400).to_iso_string();
+	let body = format!(
+		r#"{{"name":"zqm-ckey","owner":"community","scopes":"file:__root__:W,file:{folder}:R","expiresAt":"{exp}"}}"#
+	);
+	let (st, r) = send_tok(fx, &b_tok, Method::POST, MKEYS, &body).await;
+	assert_eq!(st, StatusCode::CREATED, "community mint: {r}");
+	let key = find_str(&r, "plaintextKey").expect("plaintextKey");
+	let id = r["data"]["id"].as_str().expect("id").to_owned();
+	let uri = format!("{MKEYS}/{id}");
+	let (st, r) = files(key.clone()).await;
+	assert_eq!(st, StatusCode::OK, "community key GET /api/files: {r}");
+	// B's own member key, for the cross-leader checks.
+	let body = format!(r#"{{"name":"zqm-ckey-mkey","scopes":"file:{folder}:R"}}"#);
+	let (st, r) = send_tok(fx, &b_tok, Method::POST, MKEYS, &body).await;
+	assert_eq!(st, StatusCode::CREATED, "B's member key: {r}");
+	let b_mkey = r["data"]["id"].as_str().expect("id").to_owned();
+
+	// A sees the community key with its creator, never B's member key, and cannot touch it.
+	let (st, r) = send(fx, a, Method::GET, MKEYS, "").await;
+	assert!(st.is_success(), "A's list: {st} {r}");
+	let list = r["data"].as_array().expect("list");
+	let row = list
+		.iter()
+		.find(|k| k["id"].as_str() == Some(id.as_str()))
+		.expect("community key listed");
+	assert_eq!(row["kind"], "community", "kind: {row}");
+	assert_eq!(row["createdBy"].as_str(), Some(b_id), "createdBy: {row}");
+	assert!(!list.iter().any(|k| k["id"].as_str() == Some(b_mkey.as_str())), "B's member key: {r}");
+	let b_uri = format!("{MKEYS}/{b_mkey}");
+	let (st, r) = send(fx, a, Method::PATCH, &b_uri, r#"{"name":"zqm"}"#).await;
+	assert_eq!(st, StatusCode::NOT_FOUND, "A patches B's member key: {r}");
+	let (st, r) = send(fx, a, Method::DELETE, &b_uri, "").await;
+	assert_eq!(st, StatusCode::NOT_FOUND, "A deletes B's member key: {r}");
+	let (st, r) = send(fx, a, Method::POST, &format!("{b_uri}/roll"), "").await;
+	assert_eq!(st, StatusCode::NOT_FOUND, "A rolls B's member key: {r}");
+	let (st, r) = send(fx, a, Method::GET, &format!("{b_uri}/audit"), "").await;
+	assert_eq!(st, StatusCode::NOT_FOUND, "A reads B's member key audit: {r}");
+
+	// B demoted: the key acts as club, not as B, so it keeps working; B manages nothing.
+	set_b("moderator").await;
+	let (st, r) = files(key.clone()).await;
+	assert_eq!(st, StatusCode::OK, "community key after its creator's demotion: {r}");
+	let (st, r) = send_tok(fx, &b_tok, Method::GET, MKEYS, "").await;
+	assert_eq!(status_class(st), Actual::Deny, "demoted B lists: {st} {r}");
+
+	// A edits it: narrowing is silent; widening, and dropping the folder root that held its
+	// subtree at R below the drive's W, each notify.
+	let n0 = widen_rows().await;
+	for (scopes, want, what) in [
+		(format!("file:__root__:R,file:{folder}:R"), n0, "narrowing"),
+		(format!("file:__root__:W,file:{folder}:R"), n0 + 1, "widening"),
+		("file:__root__:W".to_owned(), n0 + 2, "folder root removal"),
+	] {
+		let body = format!(r#"{{"scopes":"{scopes}"}}"#);
+		let (st, r) = send(fx, a, Method::PATCH, &uri, &body).await;
+		assert_eq!(st, StatusCode::OK, "{what} PATCH: {r}");
+		assert_eq!(widen_rows().await, want, "{what}: security.apikey.widen rows");
+	}
+	// Refused on PATCH: every drive, a capability, an expiry beyond a year or none, a root the
+	// leader cannot reach. None of them notifies.
+	for (body, want) in [
+		(r#"{"scopes":"file:*:R"}"#, StatusCode::BAD_REQUEST),
+		(r#"{"scopes":"file:__root__:R,caldav:read"}"#, StatusCode::BAD_REQUEST),
+		(r#"{"expiresAt":"2099-01-01T00:00:00Z"}"#, StatusCode::BAD_REQUEST),
+		(r#"{"expiresAt":null}"#, StatusCode::BAD_REQUEST),
+		(r#"{"scopes":"file:f1~zqm-missing:R"}"#, StatusCode::FORBIDDEN),
+	] {
+		let (st, r) = send(fx, a, Method::PATCH, &uri, body).await;
+		assert_eq!(st, want, "community PATCH {body}: {r}");
+	}
+	assert_eq!(widen_rows().await, n0 + 2, "a refused PATCH notified");
+	// A creates one with a root beyond its reach: refused.
+	let body =
+		format!(r#"{{"owner":"community","scopes":"file:f1~zqm-missing:R","expiresAt":"{exp}"}}"#);
+	let (st, r) = send(fx, a, Method::POST, MKEYS, &body).await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "community mint beyond reach: {r}");
+	// A rolls the community key B minted: the old secret is refused, the new one works, and
+	// the key's audit (no `ip`) carries the roll.
+	let (st, r) = send(fx, a, Method::POST, &format!("{uri}/roll"), "").await;
+	assert_eq!(st, StatusCode::OK, "A rolls the community key: {r}");
+	let rolled = find_str(&r, "plaintextKey").expect("rolled plaintextKey");
+	let (st, r) = files(key).await;
+	assert_eq!(status_class(st), Actual::Deny, "old community secret after roll: {st} {r}");
+	let key = rolled;
+	let (st, r) = files(key.clone()).await;
+	assert_eq!(st, StatusCode::OK, "new community secret after roll: {r}");
+	let (st, r) = send(fx, a, Method::GET, &format!("{uri}/audit"), "").await;
+	assert_eq!(st, StatusCode::OK, "community key audit: {r}");
+	let events = r["data"].as_array().expect("audit list");
+	assert!(events.iter().any(|e| e["event"] == "auth.apikey.roll"), "roll row: {r}");
+	assert!(events.iter().all(|e| e.get("ip").is_none_or(Value::is_null)), "ip shown: {r}");
+	// The owner routes do not roll or edit a community key.
+	let owner_uri = format!("/api/auth/api-keys/{id}");
+	let owner = fx.subject("owner@club");
+	let (st, r) = send(fx, owner, Method::POST, &format!("{owner_uri}/roll"), "{}").await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "owner rolls a community key: {r}");
+	let (st, r) = send(fx, owner, Method::PATCH, &owner_uri, r#"{"expiresAt":null}"#).await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "owner drops a community key's expiry: {r}");
+	// A community key beyond A's reach (B minted it for a room A is off the roster of): A may
+	// rename it, but not roll it (the secret would hand A the room) or extend it.
+	let opts = CreateApiKeyOptions {
+		name: Some("zqm-ckey-far"),
+		scopes: Some("file:~closed-w:R"),
+		expires_at: Some(Timestamp::from_now(86400)),
+		kind: Some(API_KEY_KIND_COMMUNITY),
+		created_by: Some(b_id),
+		..Default::default()
+	};
+	let far = fx.app.auth_adapter.create_api_key(club, opts).await.unwrap();
+	let far_uri = format!("{MKEYS}/{}", far.info.key_id);
+	let (st, r) = send(fx, a, Method::POST, &format!("{far_uri}/roll"), "").await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "A rolls a key beyond its reach: {r}");
+	let (st, r) = send(fx, a, Method::PATCH, &far_uri, r#"{"name":"zqm"}"#).await;
+	assert_eq!(st, StatusCode::OK, "A renames a key beyond its reach: {r}");
+	let exp2 = Timestamp::from_now(2 * 86400).to_iso_string();
+	let body = format!(r#"{{"expiresAt":"{exp2}"}}"#);
+	let (st, r) = send(fx, a, Method::PATCH, &far_uri, &body).await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "A extends a key beyond its reach: {r}");
+	fx.app.auth_adapter.delete_api_key(club, far.info.key_id).await.unwrap();
+	let (st, r) = send(fx, a, Method::DELETE, &uri, "").await;
+	assert_eq!(st, StatusCode::NO_CONTENT, "A deletes the community key: {r}");
+	let (st, _) = files(key).await;
+	assert_eq!(status_class(st), Actual::Deny, "deleted community key still works: {st}");
+	let b_mkey: i64 = b_mkey.parse().unwrap();
+	fx.app.auth_adapter.delete_api_key(club, b_mkey).await.unwrap();
+
+	// A member-key PATCH re-runs the mint rules: reach (403) and shape (400).
+	let body = format!(r#"{{"name":"zqm-ckey-own","scopes":"file:{folder}:R"}}"#);
+	let (st, r) = send(fx, a, Method::POST, MKEYS, &body).await;
+	assert_eq!(st, StatusCode::CREATED, "A's member key: {r}");
+	let own = format!("{MKEYS}/{}", r["data"]["id"].as_str().expect("id"));
+	let (st, r) = send(fx, a, Method::PATCH, &own, r#"{"scopes":"file:f1~zqm-missing:R"}"#).await;
+	assert_eq!(st, StatusCode::FORBIDDEN, "member PATCH beyond reach: {r}");
+	let (st, r) = send(fx, a, Method::PATCH, &own, r#"{"scopes":"carddav:read"}"#).await;
+	assert_eq!(st, StatusCode::BAD_REQUEST, "member PATCH to a capability: {r}");
+	let (st, r) = send(fx, a, Method::DELETE, &own, "").await;
+	assert_eq!(st, StatusCode::NO_CONTENT, "A deletes its member key: {r}");
+
+	// Community rows that bypassed the mint (adapter seed) with a shape the use-time guard
+	// refuses: every drive, a capability.
+	for scope in ["file:*:R", "file:__root__:R,caldav:read"] {
+		let opts = CreateApiKeyOptions {
+			name: Some("zqm-ckey-bad"),
+			scopes: Some(scope),
+			expires_at: Some(Timestamp::from_now(86400)),
+			kind: Some(API_KEY_KIND_COMMUNITY),
+			created_by: Some("m-leader.test"),
+			..Default::default()
+		};
+		let k = fx.app.auth_adapter.create_api_key(club, opts).await.unwrap();
+		let (st, r) = files(k.plaintext_key.to_string()).await;
+		assert_eq!(status_class(st), Actual::Deny, "seeded community key {scope}: {st} {r}");
+		fx.app.auth_adapter.delete_api_key(club, k.info.key_id).await.unwrap();
+	}
+}
+
+/// A scoped key refused on three routes leaves one `auth.apikey.refused` row (dedupe window, per
+/// key), and its stored path is capped at 128 bytes. The key is fresh: the process-wide dedupe
+/// cache may hold the seeded keys' refusals.
+#[tokio::test]
+async fn api_key_refusal_audited_once() {
+	use cloudillo::auth_adapter::{AuditQuery, CreateApiKeyOptions};
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let opts = CreateApiKeyOptions {
+		name: Some("zqm-refused"),
+		scopes: Some("carddav:read"),
+		..Default::default()
+	};
+	let k = fx.app.auth_adapter.create_api_key(alice, opts).await.unwrap();
+	let key = k.plaintext_key.to_string();
+	let long = format!("/api/files/{}", "x".repeat(300));
+	for uri in [long.as_str(), "/api/settings", "/api/auth/api-keys"] {
+		let r = req(ALICE, Method::GET, uri, Some(&key), Body::empty());
+		let (st, b) = call(&fx.api, r).await;
+		assert_eq!(status_class(st), Actual::Deny, "{uri}: {st} {b}");
+	}
+	let q = AuditQuery {
+		tn_id: Some(alice),
+		event_prefix: Some("auth.apikey.refused".into()),
+		key_id: Some(k.info.key_id),
+		..Default::default()
+	};
+	let rows = fx.app.auth_adapter.list_audit_events(&q).await.unwrap();
+	assert_eq!(rows.len(), 1, "refusal rows: {rows:?}");
+	let ev = &rows[0].event;
+	assert_eq!(&*ev.outcome, "fail", "outcome: {ev:?}");
+	let path = ev.details.as_ref().and_then(|d| d["path"].as_str()).unwrap_or_default();
+	assert!(path.starts_with("/api/files/xxx") && path.len() <= 128, "stored path: {path}");
+	fx.app.auth_adapter.delete_api_key(alice, k.info.key_id).await.unwrap();
+}
+
+/// A key expiring within 14 days gets one `security.apikey.expiring` notification across two
+/// cleanup runs. The run also deletes expired keys (seeded `apikey-expired@alice` included,
+/// whose rows stay Deny either way).
+#[tokio::test]
+async fn api_key_expiry_warned_once() {
+	use cloudillo::auth::cleanup::AuthCleanupTask;
+	use cloudillo::auth_adapter::CreateApiKeyOptions;
+	use cloudillo::meta_adapter::ListNotificationOptions;
+	use cloudillo::scheduler::Task;
+	use cloudillo::types::Timestamp;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let opts = CreateApiKeyOptions {
+		name: Some("zqm-expiring"),
+		scopes: Some("carddav:read"),
+		expires_at: Some(Timestamp::from_now(7 * 86400)),
+		..Default::default()
+	};
+	let id = fx.app.auth_adapter.create_api_key(alice, opts).await.unwrap().info.key_id;
+	let warned = || async {
+		let opts = ListNotificationOptions {
+			kind_prefix: Some("security.apikey.expiring".into()),
+			limit: Some(100),
+			..Default::default()
+		};
+		let rows = fx.app.meta_adapter.list_notifications(alice, &opts).await.unwrap();
+		rows.iter().filter(|n| n.data["keyId"] == id).count()
+	};
+	for run in 0..2 {
+		AuthCleanupTask.run(&fx.app).await.unwrap();
+		assert_eq!(warned().await, 1, "expiry warnings after run {run}");
+	}
+	fx.app.auth_adapter.delete_api_key(alice, id).await.unwrap();
 }
 
 /// SADM manages proxy sites end to end (never the fixture's site 1); the email test is its.
@@ -1172,14 +1827,9 @@ async fn sign_out_everywhere() {
 	let fx = setup().await;
 	let alice = fx.tenants.alice.tn_id;
 	let owner_ctx = |auth_time: i64| AuthCtx {
-		tn_id: alice,
-		id_tag: ALICE.into(),
-		roles: vec![Box::from("leader")].into(),
-		scope: None,
-		anonymous: false,
-		hat: None,
 		exp: Some(Timestamp::from_now(600)),
 		auth_time: Some(Timestamp(auth_time)),
+		..AuthCtx::subject(alice, ALICE, vec![Box::from("leader")].into())
 	};
 	let cutoff = || async {
 		fx.app.auth_adapter.get_sessions_valid_after(alice).await.unwrap().map(|t| t.0)
@@ -1269,11 +1919,8 @@ async fn password_and_onboarding() {
 	let owner_scoped = mint(Some("file:f1~zqm-trash-cut:R")).await;
 	// A remembered-device key dies with the change; a user-created key survives.
 	let key = |name: &'static str| async move {
-		let opts = cloudillo::auth_adapter::CreateApiKeyOptions {
-			name: Some(name),
-			scopes: None,
-			expires_at: None,
-		};
+		let opts =
+			cloudillo::auth_adapter::CreateApiKeyOptions { name: Some(name), ..Default::default() };
 		fx.app.auth_adapter.create_api_key(trash, opts).await.unwrap().info.key_id
 	};
 	let remembered = key("zqm-remembered").await;
@@ -1427,8 +2074,8 @@ async fn password_and_onboarding() {
 
 	// MG-458..460, MG-496..499: the tenant's own welcome ref is the account's to finish with, not a
 	// visitor's, a link's, an `idp_` key's or a narrowed session's that names the tenant.
-	// SADM visiting another tenant (`is_tenant_self` admits it, `is_tenant_account` does not)
-	// has no fixture subject: SADM sessions here live on `admin` only.
+	// SADM visiting another tenant is refused by `is_tenant_self`; it has no fixture subject
+	// here: SADM sessions live on `admin` only.
 	meta.create_ref(fx.tenants.alice.tn_id, "zqref-alice-onboard", &welcome())
 		.await
 		.unwrap();
@@ -1610,7 +2257,7 @@ async fn suspension_expiry_and_mfa() {
 	let sadm = fx.subject("owner-sadm@admin");
 	let susp = "zqm-susp.test";
 	let tn = crate::fixture::tenant(&fx.app, susp, None).await.tn_id;
-	let opts = CreateApiKeyOptions { name: Some("zqm-susp"), scopes: None, expires_at: None };
+	let opts = CreateApiKeyOptions { name: Some("zqm-susp"), ..Default::default() };
 	let key = fx.app.auth_adapter.create_api_key(tn, opts).await.unwrap().plaintext_key;
 	let post = |uri: &'static str, body: String| {
 		call(&fx.api, req(susp, Method::POST, uri, None, Body::from(body)))
@@ -1697,7 +2344,7 @@ async fn suspension_expiry_and_mfa() {
 	let scoped = CreateApiKeyOptions {
 		name: Some("zqm-mfa-scoped"),
 		scopes: Some("carddav:read"),
-		expires_at: None,
+		..Default::default()
 	};
 	let id = fx.app.auth_adapter.create_api_key(tn, scoped).await.unwrap().info.key_id;
 	let body = format!(r#"{{"scopes":null,"reauth":{{"password":"{PASSWORD}"}}}}"#);
@@ -2208,7 +2855,7 @@ async fn api_key_unscoped_lifetime() {
 	let scoped = CreateApiKeyOptions {
 		name: Some("zqm-unscope"),
 		scopes: Some("carddav:read"),
-		expires_at: None,
+		..Default::default()
 	};
 	let unscope_id = fx.app.auth_adapter.create_api_key(alice, scoped).await.unwrap().info.key_id;
 	created.push(unscope_id);
@@ -2263,7 +2910,7 @@ async fn api_key_unscoped_lifetime() {
 	// gate: MG-748).
 	let dev_scope = fx.subject("device@alice").facts.scope.clone().unwrap_or_default();
 	let file_scope = format!("file:{}:W", scope_root(&dev_scope));
-	let mk = |scopes| CreateApiKeyOptions { name: Some("zqm-chain"), scopes, expires_at: None };
+	let mk = |scopes| CreateApiKeyOptions { name: Some("zqm-chain"), scopes, ..Default::default() };
 	for scopes in [
 		Some(file_scope.as_str()),
 		Some("rfile:peer.test:f1~zqm-remote:W"),
@@ -2374,7 +3021,7 @@ async fn device_key_manages_push_subscription() {
 	let opts = CreateApiKeyOptions {
 		name: Some("zqm-device"),
 		scopes: Some("notifications:push"),
-		expires_at: None,
+		..Default::default()
 	};
 	let created = fx.app.auth_adapter.create_api_key(alice, opts).await.unwrap();
 	let key = &*created.plaintext_key;
@@ -2801,8 +3448,11 @@ async fn remote_file_and_legacy_device_keys() {
 	let dev_scope = fx.subject("device@alice").facts.scope.clone().unwrap_or_default();
 	let root = scope_root(&dev_scope);
 	let old = format!("device:{root}");
-	let opts =
-		CreateApiKeyOptions { name: Some("zqm-old-device"), scopes: Some(&old), expires_at: None };
+	let opts = CreateApiKeyOptions {
+		name: Some("zqm-old-device"),
+		scopes: Some(&old),
+		..Default::default()
+	};
 	let created = fx.app.auth_adapter.create_api_key(alice, opts).await.unwrap();
 	let key = created.plaintext_key.to_string();
 	let mut got = Vec::new();
@@ -2859,7 +3509,7 @@ async fn drive_scoped_keys_and_tokens() {
 		let opts = CreateApiKeyOptions {
 			name: Some("zqm-drive-bad"),
 			scopes: Some(bad),
-			expires_at: None,
+			..Default::default()
 		};
 		let created = fx.app.auth_adapter.create_api_key(alice, opts).await.unwrap();
 		let key = created.plaintext_key.to_string();
@@ -3999,7 +4649,7 @@ async fn qr_pair_approve() {
 	let opts = CreateApiKeyOptions {
 		name: Some("zqm-pair-dav"),
 		scopes: Some("carddav:read"),
-		expires_at: None,
+		..Default::default()
 	};
 	let dav = fx.app.auth_adapter.create_api_key(alice, opts).await.unwrap();
 	keys.push(("carddav:read".to_owned(), dav.plaintext_key.to_string()));
@@ -4011,6 +4661,134 @@ async fn qr_pair_approve() {
 			let (st, b) = call(&fx.api, r).await;
 			assert_eq!(st, want, "{scope} key deletes itself: {b}");
 		}
+	}
+}
+
+/// Scope lists whose entries differ in level (curated `mixed@alice` aside, keys are minted here
+/// and deleted at the end). A drive root takes a new entry only from a `W` drive entry, never an
+/// `R` one next to a `W` room (POST /api/files and blob upload, no parent). A duplicate
+/// whose source is reached through an `R` file root is refused even with a `W` drive entry in
+/// the list; one reached through the `W` drive is allowed. Under nested folder roots
+/// `file:F0:R,file:F1:W`, browsing F1 is bounded at F1 (the deepest root): its breadcrumb omits F0.
+#[tokio::test]
+async fn mixed_level_scope_entries() {
+	use cloudillo::auth_adapter::CreateApiKeyOptions;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let owner = fx.subject("owner@alice");
+	let mixed = fx.subject("mixed@alice");
+	let mint = |scopes: String| async move {
+		let opts = CreateApiKeyOptions {
+			name: Some("zqm-mixlvl"),
+			scopes: Some(&scopes),
+			..Default::default()
+		};
+		let k = fx.app.auth_adapter.create_api_key(alice, opts).await.unwrap();
+		(k.info.key_id, k.plaintext_key.to_string())
+	};
+	let as_key = |key: String, m: Method, uri: String, body: String| async move {
+		call(&fx.api, req(ALICE, m, &uri, Some(&key), Body::from(body))).await
+	};
+	let entry = |name: &'static str| async move {
+		let id = crate::objects::file_id(ALICE, name);
+		fx.app
+			.meta_adapter
+			.read_file(alice, &id)
+			.await
+			.unwrap()
+			.unwrap()
+			.entry_id
+			.to_string()
+	};
+	// The new entry's placement id: `entryId` (upload) or `id` (create, duplicate).
+	let entry_of = |b: &Value| find_str(b, "entryId").or_else(|| find_str(b, "id"));
+	let mut made: Vec<String> = Vec::new();
+	let mut keys: Vec<i64> = Vec::new();
+
+	// A drive root: the landing drive's own entry must be W.
+	let room = "@alice.test~close-friends";
+	let doc = |chan: Option<&str>| {
+		let mut d = serde_json::json!({
+			"fileType": "CRDT", "contentType": "cloudillo/quillo", "fileName": "zqm-mixlvl",
+		});
+		if let Some(c) = chan {
+			d["channel"] = c.into();
+		}
+		d.to_string()
+	};
+	for (scopes, chan, ok) in [
+		("file:__root__:R,file:~close-friends:W", None, false),
+		("file:__root__:R,file:~close-friends:W", Some(room), true),
+		("file:__root__:W,file:~close-friends:R", Some(room), false),
+		("file:__root__:W,file:~close-friends:R", None, true),
+	] {
+		let (id, key) = mint(scopes.to_owned()).await;
+		keys.push(id);
+		let (st, b) = as_key(key.clone(), Method::POST, "/api/files".into(), doc(chan)).await;
+		let want = if ok { Actual::Allow } else { Actual::Deny };
+		assert_eq!(status_class(st), want, "{scopes} creates at {chan:?}: {st} {b}");
+		made.extend(entry_of(&b).filter(|_| ok));
+		let ch = chan.map(|c| format!("&channel={c}")).unwrap_or_default();
+		let uri = format!("/api/uploads/standard?name=zqm-mixlvl.txt{ch}");
+		let (st, b) = as_key(key, Method::POST, uri, "zqm-mixlvl".into()).await;
+		assert_eq!(status_class(st), want, "{scopes} uploads at {chan:?}: {st} {b}");
+		made.extend(entry_of(&b).filter(|_| ok));
+	}
+
+	// Duplicate (`mixed@alice` = main drive W + canonical folder R) into another main-drive
+	// folder: a source in the R root is refused, a source in the W drive is copied.
+	let dest = entry("folder-blob-p-active").await;
+	let body = format!(r#"{{"parentId":"{dest}"}}"#);
+	for (src, want) in [
+		("folderchild-blob-d-active", Actual::Deny),
+		("tenant-blob-d-active", Actual::Allow),
+	] {
+		let uri = format!("/api/files/{}/duplicate", entry(src).await);
+		let (st, b) = send(fx, mixed, Method::POST, &uri, &body).await;
+		assert_eq!(status_class(st), want, "mixed@alice duplicates {src}: {st} {b}");
+		made.extend(entry_of(&b).filter(|_| want == Actual::Allow));
+	}
+
+	// Nested folder roots: F1 inside F0, a file inside F1.
+	let mk_dir = |name: &'static str, parent: Option<String>| async move {
+		let d = serde_json::json!({ "fileType": "FLDR", "fileName": name, "parentId": parent });
+		let (st, b) = send(fx, owner, Method::POST, "/api/files", &d.to_string()).await;
+		entry_of(&b).unwrap_or_else(|| panic!("{name}: {st} {b}"))
+	};
+	let f0 = mk_dir("zqm-mixlvl-f0", None).await;
+	made.push(f0.clone());
+	let f1 = mk_dir("zqm-mixlvl-f1", Some(f0.clone())).await;
+	let leaf = crate::seed_blob(fx, alice, "mixlvl-leaf", "zqm-mixlvl.txt", None, None, None).await;
+	let (st, b) = send(
+		fx,
+		owner,
+		Method::PATCH,
+		&format!("/api/files/{leaf}"),
+		&format!(r#"{{"parentId":"{f1}"}}"#),
+	)
+	.await;
+	assert!(st.is_success(), "owner moves {leaf} into F1: {st} {b}");
+	let (id, key) = mint(format!("file:{f0}:R,file:{f1}:W")).await;
+	keys.push(id);
+	// Rows keep their own level (no floor under several roots); the browse root bounds the
+	// breadcrumb, so F0 (the shallower root) must not appear in it.
+	let uri = format!("/api/files?parentId={f1}&include=path&limit=5");
+	let (st, b) = as_key(key, Method::GET, uri, String::new()).await;
+	assert!(st.is_success(), "list F1: {st} {b}");
+	let levels: Vec<_> = crate::ops::rows(&b).iter().map(|r| r["accessLevel"].clone()).collect();
+	assert_eq!(levels, vec![Value::from("write")], "F1's rows carry F1's level: {b}");
+	assert!(!b.to_string().contains("zqm-mixlvl-f0"), "breadcrumb bounded at F1: {b}");
+
+	for id in keys {
+		fx.app.auth_adapter.delete_api_key(alice, id).await.unwrap();
+	}
+	for id in made {
+		let uri = format!("/api/files/{id}");
+		let (st, b) = send(fx, owner, Method::DELETE, &uri, "").await;
+		assert!(st.is_success(), "owner trashes {id}: {st} {b}");
+		let (st, b) = send(fx, owner, Method::DELETE, &format!("{uri}?permanent=true"), "").await;
+		assert!(st.is_success(), "owner purges {id}: {st} {b}");
 	}
 }
 

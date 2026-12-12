@@ -1184,6 +1184,7 @@ async fn exclude_sub_typ_filters_before_the_limit() {
 		x: None,
 		hat_tag: None,
 		channel: None,
+		via: None,
 	};
 
 	// The invitation is the oldest row; the revocations sort ahead of it (created_at DESC).

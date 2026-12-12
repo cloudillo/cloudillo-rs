@@ -1275,6 +1275,7 @@ async fn insert_entry(
 ) -> ClResult<()> {
 	let created_at = opts.created_at.unwrap_or_else(Timestamp::now);
 	let saved_by = f_id.and(opts.saved_by.as_deref());
+	let saved_via = saved_by.and(opts.saved_via.as_deref());
 	// A reference (upstream set, no local file) carries the upstream content on the entry.
 	let reference = f_id.is_none() && opts.upstream_tag.is_some();
 	let r = |v| if reference { v } else { None };
@@ -1282,8 +1283,8 @@ async fn insert_entry(
 		"INSERT INTO entries (tn_id, entry_id, f_id, status, owner_tag, upstream_tag, file_name, \
 		 tags, visibility, hidden, parent_id, channel, action_id, created_at, \
 		 ref_file_id, ref_file_tp, ref_content_type, ref_x, ref_preset, \
-		 content_saved_by, content_saved_at) \
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		 content_saved_by, content_saved_via, content_saved_at) \
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 	)
 	.bind(tn_id.0)
 	.bind(entry_id)
@@ -1307,6 +1308,7 @@ async fn insert_entry(
 	// Content with a known saver (`saved_by`, set on uploads) is stamped at creation time;
 	// otherwise (a copy, a share-link holder) neither is recorded.
 	.bind(saved_by)
+	.bind(saved_via)
 	.bind(saved_by.map(|_| created_at.0))
 	.execute(&mut *tx)
 	.await
@@ -1713,10 +1715,11 @@ pub(crate) async fn finalize_file(
 	Ok(())
 }
 
-/// Who saved a content, and when (`None`: unknown).
+/// Who saved a content, through which access key (`via`), and when (`None`: unknown).
 #[derive(Clone, Copy)]
 struct Saved<'a> {
 	by: Option<&'a str>,
+	via: Option<&'a str>,
 	at: Option<i64>,
 }
 
@@ -1741,8 +1744,9 @@ async fn insert_version(
 		.await
 		.db()?;
 	sqlx::query(
-		"INSERT INTO entry_versions (tn_id, e_id, f_id, replaced_by, size, saved_by, saved_at) \
-		 VALUES(?, ?, ?, ?, ?, ?, ?)",
+		"INSERT INTO entry_versions \
+		 (tn_id, e_id, f_id, replaced_by, size, saved_by, saved_via, saved_at) \
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
 	)
 	.bind(tn_id.0)
 	.bind(e_id)
@@ -1750,6 +1754,7 @@ async fn insert_version(
 	.bind(replaced_by)
 	.bind(size)
 	.bind(saved.by)
+	.bind(saved.via)
 	.bind(saved.at)
 	.execute(&mut *tx)
 	.await
@@ -1796,16 +1801,17 @@ async fn swap_entry_content(
 	max_history_size: Option<i64>,
 	new_saved: Saved<'_>,
 ) -> ClResult<()> {
-	let (old_saved_by, old_saved_at): (OptStr, Option<i64>) = sqlx::query_as(
-		"SELECT content_saved_by, content_saved_at FROM entries \
+	let (old_saved_by, old_saved_via, old_saved_at): (OptStr, OptStr, Option<i64>) =
+		sqlx::query_as(
+			"SELECT content_saved_by, content_saved_via, content_saved_at FROM entries \
 		 WHERE tn_id=? AND e_id=? AND f_id=?",
-	)
-	.bind(tn_id.0)
-	.bind(e_id)
-	.bind(old_f_id)
-	.fetch_one(&mut *tx)
-	.await
-	.db()?;
+		)
+		.bind(tn_id.0)
+		.bind(e_id)
+		.bind(old_f_id)
+		.fetch_one(&mut *tx)
+		.await
+		.db()?;
 	let size: Option<i64> = sqlx::query_scalar(CONTENT_SIZE_SQL)
 		.bind(tn_id.0)
 		.bind(old_f_id)
@@ -1816,15 +1822,17 @@ async fn swap_entry_content(
 	if max_history_size.is_none_or(|max| size.is_none_or(|size| size <= max))
 		|| is_named(tx, tn_id, e_id, old_f_id).await?
 	{
-		let saved = Saved { by: old_saved_by.as_deref(), at: old_saved_at };
+		let saved =
+			Saved { by: old_saved_by.as_deref(), via: old_saved_via.as_deref(), at: old_saved_at };
 		insert_version(tx, tn_id, e_id, old_f_id, replaced_by, size, saved).await?;
 	}
 	sqlx::query(
-		"UPDATE entries SET f_id=?, content_saved_by=?, content_saved_at=? \
+		"UPDATE entries SET f_id=?, content_saved_by=?, content_saved_via=?, content_saved_at=? \
 		 WHERE tn_id=? AND e_id=?",
 	)
 	.bind(new_f_id)
 	.bind(new_saved.by)
+	.bind(new_saved.via)
 	.bind(new_saved.at)
 	.bind(tn_id.0)
 	.bind(e_id)
@@ -1852,16 +1860,16 @@ async fn apply_pending_replace(
 	upload_f_id: i64,
 	file_id: &str,
 ) -> ClResult<()> {
-	let pending: Option<(i64, i64, OptStr, Option<i64>)> = sqlx::query_as(
+	let pending: Option<(i64, i64, OptStr, OptStr, Option<i64>)> = sqlx::query_as(
 		"DELETE FROM pending_replaces WHERE tn_id=? AND f_id=? \
-		 RETURNING e_id, expected_f_id, replaced_by, max_history_size",
+		 RETURNING e_id, expected_f_id, replaced_by, saved_via, max_history_size",
 	)
 	.bind(tn_id.0)
 	.bind(upload_f_id)
 	.fetch_optional(&mut *tx)
 	.await
 	.db()?;
-	let Some((e_id, expected_f_id, replaced_by, max_history_size)) = pending else {
+	let Some((e_id, expected_f_id, replaced_by, saved_via, max_history_size)) = pending else {
 		return Ok(());
 	};
 	let new_f_id: i64 = sqlx::query_scalar(
@@ -1892,7 +1900,11 @@ async fn apply_pending_replace(
 	}
 	// New content that dedups onto non-current content (e.g. a history row) is credited to
 	// this save, now; an identical re-save returned above.
-	let saved = Saved { by: replaced_by.as_deref(), at: Some(Timestamp::now().0) };
+	let saved = Saved {
+		by: replaced_by.as_deref(),
+		via: saved_via.as_deref(),
+		at: Some(Timestamp::now().0),
+	};
 	if live && cur_f_id == Some(expected_f_id) {
 		swap_entry_content(
 			tx,
@@ -1924,7 +1936,7 @@ async fn apply_pending_replace(
 	// history row here: that row keeps its original authorship.
 	let existing = history_row(tx, tn_id, e_id, file_id).await?;
 	let saved = match &existing {
-		Some((_, by, at)) => Saved { by: by.as_deref(), at: *at },
+		Some((_, by, via, at)) => Saved { by: by.as_deref(), via: via.as_deref(), at: *at },
 		None => saved,
 	};
 	insert_version(tx, tn_id, e_id, new_f_id, replaced_by.as_deref(), size, saved).await?;
@@ -2005,14 +2017,16 @@ pub(crate) async fn create_pending_replace(
 	.db()?;
 	sqlx::query(
 		"INSERT INTO pending_replaces \
-		 (tn_id, f_id, e_id, expected_f_id, replaced_by, max_history_size) \
-		 VALUES(?, ?, ?, ?, ?, ?)",
+		 (tn_id, f_id, e_id, expected_f_id, replaced_by, saved_via, max_history_size) \
+		 VALUES(?, ?, ?, ?, ?, ?, ?)",
 	)
 	.bind(tn_id.0)
 	.bind(f_id)
 	.bind(e_id)
 	.bind(cur_f_id)
 	.bind(replaced_by)
+	// Credited only with a saver, as at create time.
+	.bind(replaced_by.and(content.saved_via.as_deref()))
 	.bind(i64::try_from(max_history_size).unwrap_or(i64::MAX))
 	.execute(&mut *tx)
 	.await
@@ -2034,7 +2048,8 @@ pub(crate) async fn list_entry_versions(
 		"SELECT f.file_id AS file_id, \
 		   NULL AS replaced_at, \
 		   NULL AS replaced_by, {size} AS size, \
-		   e.content_saved_by AS saved_by, e.content_saved_at AS saved_at, \
+		   e.content_saved_by AS saved_by, e.content_saved_via AS saved_via, \
+		   e.content_saved_at AS saved_at, \
 		   t.name AS name, t.named_by AS named_by, t.named_at AS named_at, \
 		   1 AS current, NULL AS ord \
 		 FROM entries e JOIN files f ON f.f_id = e.f_id \
@@ -2044,7 +2059,7 @@ pub(crate) async fn list_entry_versions(
 		   AND f.file_id IS NOT NULL \
 		 UNION ALL \
 		 SELECT f.file_id, v.replaced_at, v.replaced_by, v.size, \
-		   v.saved_by, v.saved_at, t.name, t.named_by, t.named_at, 0, v.rowid \
+		   v.saved_by, v.saved_via, v.saved_at, t.name, t.named_by, t.named_at, 0, v.rowid \
 		 FROM entry_versions v \
 		 JOIN entries e ON e.tn_id = v.tn_id AND e.e_id = v.e_id \
 		 JOIN files f ON f.f_id = v.f_id \
@@ -2069,6 +2084,7 @@ pub(crate) async fn list_entry_versions(
 				replaced_by: row.try_get("replaced_by").db()?,
 				size: row.try_get::<Option<i64>, _>("size").db()?.map(i64::cast_unsigned),
 				saved_by: row.try_get("saved_by").db()?,
+				saved_via: row.try_get("saved_via").db()?,
 				saved_at: row.try_get::<Option<i64>, _>("saved_at").db()?.map(Timestamp),
 				name: row.try_get("name").db()?,
 				named_by: row.try_get("named_by").db()?,
@@ -2092,18 +2108,18 @@ async fn entry_version(
 		return Ok((e_id, cur_f_id, true));
 	}
 	let row = history_row(tx, tn_id, e_id, file_id).await?;
-	row.map(|(f_id, _, _)| (e_id, f_id, false)).ok_or(Error::NotFound)
+	row.map(|(f_id, ..)| (e_id, f_id, false)).ok_or(Error::NotFound)
 }
 
-/// Content `file_id`'s history row in entry `e_id`: `(f_id, saved_by, saved_at)`.
+/// Content `file_id`'s history row in entry `e_id`: `(f_id, saved_by, saved_via, saved_at)`.
 async fn history_row(
 	tx: &mut sqlx::SqliteConnection,
 	tn_id: TnId,
 	e_id: i64,
 	file_id: &str,
-) -> ClResult<Option<(i64, OptStr, Option<i64>)>> {
+) -> ClResult<Option<(i64, OptStr, OptStr, Option<i64>)>> {
 	sqlx::query_as(
-		"SELECT v.f_id, v.saved_by, v.saved_at FROM entry_versions v \
+		"SELECT v.f_id, v.saved_by, v.saved_via, v.saved_at FROM entry_versions v \
 		 JOIN files f ON f.f_id = v.f_id WHERE v.tn_id=? AND v.e_id=? AND f.file_id=?",
 	)
 	.bind(tn_id.0)
@@ -2227,9 +2243,9 @@ pub(crate) async fn restore_entry_version(
 	if expected_file_id.is_some_and(|exp| cur_file_id.as_deref() != Some(exp)) {
 		return Err(Error::PreconditionFailed);
 	}
-	let (version, saved_by, saved_at) =
+	let (version, saved_by, saved_via, saved_at) =
 		history_row(&mut tx, tn_id, e_id, file_id).await?.ok_or(Error::NotFound)?;
-	let saved = Saved { by: saved_by.as_deref(), at: saved_at };
+	let saved = Saved { by: saved_by.as_deref(), via: saved_via.as_deref(), at: saved_at };
 	// No history cap: a restore always keeps the outgoing content, so it can be undone.
 	swap_entry_content(&mut tx, tn_id, e_id, cur_f_id, version, replaced_by, None, saved).await?;
 	tx.commit().await.db()?;

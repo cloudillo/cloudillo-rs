@@ -282,8 +282,13 @@ async fn mint_pair_key(
 	}
 
 	let name = format!("Desktop: {device_name}");
-	let opts = CreateApiKeyOptions { name: Some(&name), scopes: Some(&scope), expires_at };
-	let created = crate::api_key::mint_api_key(app, addr, tn_id, id_tag, opts).await?;
+	let opts = CreateApiKeyOptions {
+		name: Some(&name),
+		scopes: Some(&scope),
+		expires_at,
+		..Default::default()
+	};
+	let created = crate::api_key::mint_api_key(app, addr, tn_id, id_tag, id_tag, opts).await?;
 
 	Ok(PairResult {
 		key_id: created.info.key_id,

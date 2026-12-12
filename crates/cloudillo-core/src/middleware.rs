@@ -13,7 +13,9 @@ use axum::{
 	middleware::Next,
 };
 use cloudillo_types::auth_adapter::AuthCtx;
-use cloudillo_types::types::{AccessLevel, ScopeSet, TokenScope, delegated_scope, scope_for_log};
+use cloudillo_types::types::{
+	AccessLevel, DriveTarget, ScopeSet, TokenScope, delegated_scope, scope_for_log,
+};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -266,33 +268,13 @@ async fn authenticate(
 	let claims = match get_api_key_type(&token) {
 		Some(ApiKeyType::Tenant) => {
 			// Validate tenant API key (cl_ prefix)
-			let validation = state.auth_adapter.validate_api_key(&token).await.map_err(|e| {
+			let validation = resolve_api_key(&state, &token, tn_id).await.map_err(|e| {
 				warn!("Tenant API key validation failed: {:?}", e);
 				Error::PermissionDenied
 			})?;
+			touch_api_key(&state, &validation, req.extensions()).await;
 
-			// Verify API key belongs to requested tenant
-			if validation.tn_id != tn_id {
-				warn!(
-					"API key tenant mismatch: key belongs to {:?} but request is for {:?}",
-					validation.tn_id, tn_id
-				);
-				return Err(Error::PermissionDenied);
-			}
-			if api_key_refused_by_mfa(&state, &validation).await? {
-				return Err(Error::PermissionDenied);
-			}
-
-			AuthCtx {
-				tn_id: validation.tn_id,
-				id_tag: validation.id_tag,
-				roles: validation.roles.map(|r| crate::roles::parse_roles(&r)).unwrap_or_default(),
-				scope: validation.scopes,
-				anonymous: false,
-				hat: None,
-				exp: None,
-				auth_time: validation.auth_time,
-			}
+			AuthCtx::from_api_key(validation)
 		}
 		Some(ApiKeyType::Idp) => {
 			// Validate IDP API key (idp_ prefix)
@@ -330,6 +312,7 @@ async fn authenticate(
 				exp: None,
 				// IdP keys are not session-derived: each use counts as a fresh login
 				auth_time: Some(Timestamp::now()),
+				api_key: None,
 			}
 		}
 		None => {
@@ -350,6 +333,10 @@ async fn authenticate(
 			path = %req.uri().path(),
 			"Scoped token denied access to non-matching endpoint"
 		);
+		let refusal = KeyRefusal::of(&claims, &req);
+		if let Some(refusal) = refusal {
+			refusal.record(&state, &claims).await;
+		}
 		return Err(Error::PermissionDenied);
 	}
 
@@ -383,6 +370,220 @@ pub async fn api_key_refused_by_mfa(
 		);
 	}
 	Ok(refused)
+}
+
+/// A member-bound or `community`-owned key's scope: `file:` (no share-link ref) and drive
+/// entries and/or `messages:post:~{room}` entries, at least one in all, no capabilities. A
+/// community key also refuses `file:*` (it would reach rooms the minting leader never entered).
+/// Checked at mint, on PATCH and on every use; anything else grants nothing (fail closed).
+pub fn key_scope_ok(set: &ScopeSet, community: bool) -> bool {
+	set.caps.is_empty()
+		&& (!set.delegated.is_empty() || !set.post_channels.is_empty())
+		&& set.delegated.iter().all(|ts| match ts {
+			TokenScope::File { ref_id, .. } => ref_id.is_none(),
+			TokenScope::Drive { drive, .. } => !(community && matches!(drive, DriveTarget::All)),
+			_ => false,
+		})
+}
+
+/// The member's live, expanded roles — `Some` only if they still hold `leader`. Read errors and
+/// missing profiles give `None` (fail closed).
+pub async fn live_leader_roles(app: &App, tn_id: TnId, id_tag: &str) -> Option<String> {
+	let roles = app.meta_adapter.read_profile_roles(tn_id, id_tag).await.ok()??;
+	let expanded = crate::roles::expand_roles(&roles);
+	crate::roles::is_leader(&crate::roles::parse_roles(&expanded)).then_some(expanded)
+}
+
+/// Record a resolved key's use with the request's client IP. `ConnectInfo` already holds the
+/// proxy-aware client (`rate_limit::extractors::rewrite_client_ip` runs ahead of routing).
+/// Best effort: the adapter logs a failed write and the request goes on. Takes the request's
+/// extensions, not the request, so the future stays `Send` (`Body` is not `Sync`).
+/// Skips the write (and the writer lock) when the key was touched from the same IP within the
+/// last 60s; the adapter's `WHERE` guard still covers concurrent requests.
+pub async fn touch_api_key(
+	app: &App,
+	key: &cloudillo_types::auth_adapter::ApiKeyValidation,
+	ext: &axum::http::Extensions,
+) {
+	let ip = ext
+		.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+		.map(|c| c.0.ip().to_string());
+	let fresh = key.last_used_at.is_some_and(|t| t.0 >= Timestamp::now().0 - 60)
+		&& key.last_used_ip.as_deref() == ip.as_deref();
+	if !fresh {
+		let _ = app.auth_adapter.touch_api_key(key.key_id, ip.as_deref()).await;
+	}
+}
+
+/// How long one key's refusal suppresses that key's further refusals in the audit.
+const KEY_REFUSAL_DEDUPE: Duration = Duration::from_mins(10);
+
+// Process-local and capped; a restart or >10k distinct refusals re-audits early.
+/// Key id → when its refusal was last audited.
+type KeyRefusalCache = lru::LruCache<i64, std::time::Instant>;
+
+/// Longest request path an `auth.apikey.refused` row stores, in bytes.
+const MAX_REFUSAL_PATH: usize = 128;
+/// Longest request method an `auth.apikey.refused` row stores, in bytes.
+const MAX_REFUSAL_METHOD: usize = 16;
+static KEY_REFUSALS: std::sync::LazyLock<parking_lot::Mutex<KeyRefusalCache>> =
+	std::sync::LazyLock::new(|| {
+		parking_lot::Mutex::new(lru::LruCache::new(
+			std::num::NonZeroUsize::new(10_000).unwrap_or(std::num::NonZeroUsize::MIN),
+		))
+	});
+
+/// A `scope_permits` refusal of an API-key request, copied out of the request so nothing
+/// borrowed from it (`Body` is not `Sync`) lives across the audit write.
+struct KeyRefusal {
+	key_id: i64,
+	method: Box<str>,
+	path: Box<str>,
+	addr: Option<std::net::SocketAddr>,
+}
+
+/// `s` cut to at most `max` bytes, on a char boundary.
+fn clip(s: &str, max: usize) -> &str {
+	let mut i = max.min(s.len());
+	while !s.is_char_boundary(i) {
+		i -= 1;
+	}
+	s.get(..i).unwrap_or_default()
+}
+
+impl KeyRefusal {
+	/// `Some` only for key traffic whose key was not refused in the last [`KEY_REFUSAL_DEDUPE`].
+	/// Path and method are truncated ([`MAX_REFUSAL_PATH`], [`MAX_REFUSAL_METHOD`]).
+	fn of(claims: &AuthCtx, req: &Request<Body>) -> Option<Self> {
+		let key_id = claims.api_key.as_ref()?.key_id;
+		let now = std::time::Instant::now();
+		let mut seen = KEY_REFUSALS.lock();
+		if seen.get(&key_id).is_some_and(|at| now.duration_since(*at) < KEY_REFUSAL_DEDUPE) {
+			return None;
+		}
+		seen.put(key_id, now);
+		drop(seen);
+		let method = req.method().as_str();
+		let path = req.uri().path();
+		let addr = req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>();
+		Some(Self {
+			key_id,
+			method: clip(method, MAX_REFUSAL_METHOD).into(),
+			path: clip(path, MAX_REFUSAL_PATH).into(),
+			addr: addr.map(|c| c.0),
+		})
+	}
+
+	/// Write `auth.apikey.refused` (details `{keyId, method, path}`) under the key's tenant.
+	async fn record(self, app: &App, claims: &AuthCtx) {
+		use cloudillo_types::auth_adapter::{AuditCategory, AuditEvent};
+		let details = serde_json::json!({
+			"keyId": self.key_id,
+			"method": &*self.method,
+			"path": &*self.path,
+		});
+		let ev = AuditEvent {
+			tn_id: Some(claims.tn_id),
+			actor: Some(claims.id_tag.clone()),
+			details: Some(details),
+			..AuditEvent::new(AuditCategory::Auth, "auth.apikey.refused", "fail")
+		};
+		match self.addr {
+			Some(addr) => crate::audit::record_by(app, ev, Some(&claims.id_tag), &addr).await,
+			None => crate::audit::record(app, ev).await,
+		}
+	}
+}
+
+/// Validate a `cl_` key for `host_tn_id`: the one path every key use goes through. Checks the
+/// tenant match and the MFA rule; a member-bound key (`sub`) also needs a valid member scope and
+/// a member who is still `leader` — its roles are re-read from the live profile on every use. A
+/// community-owned key must still pass [`key_scope_ok`]: it is never unscoped. A member key's
+/// file roots are capped at the member's live access ([`member_live_scopes`]).
+pub async fn resolve_api_key(
+	app: &App,
+	token: &str,
+	host_tn_id: TnId,
+) -> ClResult<cloudillo_types::auth_adapter::ApiKeyValidation> {
+	let mut validation = app.auth_adapter.validate_api_key(token).await?;
+	if validation.tn_id != host_tn_id {
+		warn!(
+			"API key tenant mismatch: key belongs to {:?} but request is for {:?}",
+			validation.tn_id, host_tn_id
+		);
+		return Err(Error::PermissionDenied);
+	}
+	if api_key_refused_by_mfa(app, &validation).await? {
+		return Err(Error::PermissionDenied);
+	}
+	let community = &*validation.kind == cloudillo_types::auth_adapter::API_KEY_KIND_COMMUNITY;
+	if community || validation.sub.is_some() {
+		let set = validation.scopes.as_deref().and_then(ScopeSet::parse);
+		if !set.is_some_and(|set| key_scope_ok(&set, community)) {
+			warn!(
+				key_id = validation.key_id,
+				community, "Member/community API key refused: bad scope"
+			);
+			return Err(Error::PermissionDenied);
+		}
+	}
+	if let Some(sub) = validation.sub.clone() {
+		let Some(roles) = live_leader_roles(app, validation.tn_id, &sub).await else {
+			warn!(key_id = validation.key_id, "Member API key refused: member is not a leader");
+			return Err(Error::PermissionDenied);
+		};
+		let parsed = crate::roles::parse_roles(&roles);
+		let Some(scopes) = member_live_scopes(app, &validation, &sub, &parsed).await? else {
+			warn!(key_id = validation.key_id, "Member API key refused: no file root still reached");
+			return Err(Error::PermissionDenied);
+		};
+		validation.scopes = Some(scopes.into());
+		validation.roles = Some(roles.into());
+	}
+	Ok(validation)
+}
+
+/// A member key's scope list, each `file:` root capped at the member's live access to it:
+/// lowered, or dropped once they lost it. Drive and post entries pass as they are (they only
+/// narrow the member). `None` when nothing is left.
+// One access lookup per file root per request; cache per (key, root) if it shows up.
+async fn member_live_scopes(
+	app: &App,
+	validation: &cloudillo_types::auth_adapter::ApiKeyValidation,
+	sub: &str,
+	roles: &[Box<str>],
+) -> ClResult<Option<String>> {
+	use crate::file_access::{self, FileAccessCtx};
+	let scopes = validation.scopes.as_deref().unwrap_or_default();
+	if ScopeSet::parse(scopes).is_some_and(|set| set.file_roots().next().is_none()) {
+		return Ok(Some(scopes.to_owned()));
+	}
+	let tenant_id_tag = app.auth_adapter.read_id_tag(validation.tn_id).await?;
+	let ctx = FileAccessCtx {
+		user_id_tag: sub,
+		tenant_id_tag: &tenant_id_tag,
+		user_roles: roles,
+		hatted: false,
+		scope: None,
+		names_holder: true,
+	};
+	let mut entries = Vec::new();
+	for entry in scopes.split(',').map(str::trim) {
+		match TokenScope::parse(entry) {
+			Some(TokenScope::File { file_id, access, .. }) => {
+				let held =
+					file_access::check_file_access(app, validation.tn_id, &file_id, &ctx, None)
+						.await
+						.ok()
+						.map(|r| r.access_level);
+				if let Some(c) = held.and_then(|h| file_access::scope_char_within(access, h)) {
+					entries.push(format!("file:{file_id}:{c}"));
+				}
+			}
+			_ => entries.push(entry.to_owned()),
+		}
+	}
+	Ok((!entries.is_empty()).then(|| entries.join(",")))
 }
 
 pub async fn require_auth(
@@ -430,7 +631,7 @@ pub async fn require_auth(
 /// `crate::routes::protected::tests::public_data_tier_holds_exactly_the_admitted_tables`
 /// in the `cloudillo` crate. Currently: `GET /api/profiles/batch` — the reduced 4-field
 /// profile projection, which is `GET /api/me` minus `keys`, plus an owner-only `badges`
-/// field the handler fills only for the tenant account itself (`abac::is_tenant_account`),
+/// field the handler fills only for the tenant account itself (`abac::is_tenant_self`),
 /// never for a scoped or share-link token.
 pub async fn require_auth_public_data(
 	State(state): State<App>,
@@ -442,6 +643,7 @@ pub async fn require_auth_public_data(
 
 /// The `(file_id, ref_id, access)` of a share-link token: a `file:` scope carrying a ref id.
 fn share_link_scope(auth: &AuthCtx) -> Option<(String, String, AccessLevel)> {
+	// `delegated_scope` is `ScopeSet::single`: a share link is always the only entry.
 	match auth.scope.as_deref().and_then(delegated_scope)? {
 		TokenScope::File { file_id, ref_id: Some(ref_id), access } => {
 			Some((file_id, ref_id, access))
@@ -589,27 +791,13 @@ pub async fn optional_auth(
 					match get_api_key_type(token) {
 						Some(ApiKeyType::Tenant) => {
 							// Validate tenant API key (cl_ prefix)
+							// Borrow only the extensions: capturing `req` (Body is !Sync)
+							// would make this future !Send.
+							let ext = req.extensions();
 							async {
-								let validation = state.auth_adapter.validate_api_key(token).await?;
-								// Verify API key belongs to requested tenant
-								if validation.tn_id != tn_id
-									|| api_key_refused_by_mfa(&state, &validation).await?
-								{
-									return Ok(Err(Error::PermissionDenied));
-								}
-								Ok(Ok(AuthCtx {
-									tn_id: validation.tn_id,
-									id_tag: validation.id_tag,
-									roles: validation
-										.roles
-										.map(|r| crate::roles::parse_roles(&r))
-										.unwrap_or_default(),
-									scope: validation.scopes,
-									anonymous: false,
-									hat: None,
-									exp: None,
-									auth_time: validation.auth_time,
-								}))
+								let validation = resolve_api_key(&state, token, tn_id).await?;
+								touch_api_key(&state, &validation, ext).await;
+								Ok(Ok(AuthCtx::from_api_key(validation)))
 							}
 							.await
 						}
@@ -634,6 +822,7 @@ pub async fn optional_auth(
 										exp: None,
 										// IdP keys are not session-derived: each use counts as a fresh login
 										auth_time: Some(Timestamp::now()),
+										api_key: None,
 									})),
 									Ok(None) => {
 										warn!(
@@ -680,6 +869,10 @@ pub async fn optional_auth(
 								path = %req.uri().path(),
 								"Scoped token denied access in optional_auth, treating as unauthenticated"
 							);
+							let refusal = KeyRefusal::of(&claims, &req);
+							if let Some(refusal) = refusal {
+								refusal.record(&state, &claims).await;
+							}
 						}
 					}
 					// A presented token that fails validation is a 401, never a
@@ -738,6 +931,82 @@ mod tests {
 	use tower::ServiceExt;
 
 	#[test]
+	fn clip_stops_at_char_boundary() {
+		let path = format!("{}é", "a".repeat(127));
+		assert_eq!(clip(&path, 128).len(), 127);
+		assert_eq!(clip("GET", 16), "GET");
+	}
+
+	#[test]
+	fn member_key_scope_is_file_and_drive_entries() {
+		let member_key_scope_ok =
+			|s: &str| ScopeSet::parse(s).is_some_and(|set| key_scope_ok(&set, false));
+		for ok in [
+			"file:*:W",
+			"file:*:R",
+			"file:__root__:R",
+			"file:~room:W",
+			"file:f1~abc:R",
+			"file:f1~abc:W,file:__root__:R",
+			"file:f1~abc:R,file:f1~def:W",
+			"file:__root__:W,file:~room:R,file:*:R",
+			"messages:post:~general",
+			"messages:post:~general,messages:post:~fin",
+			"file:f1~abc:R,messages:post:~general",
+		] {
+			assert!(member_key_scope_ok(ok), "{ok}");
+		}
+		for bad in [
+			"",
+			"bogus",
+			"carddav:read",
+			"apkg:publish",
+			"rfile:bob.test:f1~abc:R",
+			"file:*:W,notifications:read",
+			"file:*:W,file:*:R",
+			"file:f1~abc:R:refhash",
+			"file:f1~abc:R,notifications:read",
+			"file:f1~abc:R,file:f1~abc:W",
+			"file:f1~abc:R,apkg:publish",
+			"messages:post:~general,notifications:read",
+			"messages:post:~general,apkg:publish",
+			"messages:post:~general,carddav:read",
+			"messages:post:~general,messages:post:~general",
+		] {
+			assert!(!member_key_scope_ok(bad), "{bad}");
+		}
+	}
+
+	#[test]
+	fn community_key_scope_shape() {
+		let ok = |s: &str| ScopeSet::parse(s).is_some_and(|set| key_scope_ok(&set, true));
+		for good in [
+			"file:__root__:R",
+			"file:~room:W",
+			"file:f1~abc:W,file:__root__:R",
+			"messages:post:~general",
+			"file:~room:W,messages:post:~general",
+		] {
+			assert!(ok(good), "{good}");
+		}
+		for bad in [
+			"",
+			"file:*:R",
+			"file:__root__:W,file:*:R",
+			"caldav:read",
+			"file:f1~abc:R,notifications:read",
+			"file:f1~abc:R:refhash",
+			"rfile:bob.test:f1~abc:R",
+			"apkg:publish",
+			"messages:post:~general,notifications:read",
+			"messages:post:~general,apkg:publish",
+			"messages:post:~general,file:*:R",
+		] {
+			assert!(!ok(bad), "{bad}");
+		}
+	}
+
+	#[test]
 	fn idp_key_only_on_its_idp_host() {
 		assert!(idp_key_on_its_host("bob.idp.test", "idp.test"));
 		assert!(!idp_key_on_its_host("idp.test", "idp.test"));
@@ -750,14 +1019,12 @@ mod tests {
 
 	fn auth_ctx(roles: &[&str], scope: Option<&str>) -> AuthCtx {
 		AuthCtx {
-			tn_id: TnId(1),
-			id_tag: "alice.example.com".into(),
-			roles: roles.iter().map(|r| Box::from(*r)).collect(),
 			scope: scope.map(Box::from),
-			anonymous: false,
-			hat: None,
-			exp: None,
-			auth_time: None,
+			..AuthCtx::subject(
+				TnId(1),
+				"alice.example.com",
+				roles.iter().map(|r| Box::from(*r)).collect(),
+			)
 		}
 	}
 

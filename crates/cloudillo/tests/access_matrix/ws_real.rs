@@ -342,8 +342,11 @@ async fn ws_file_changes_scope() {
 	let folder = fx.app.meta_adapter.read_file(alice, &canon_folder(ALICE)).await.unwrap();
 	let folder = folder.unwrap().entry_id;
 	let scopes = format!("file:{folder}:R");
-	let opts =
-		CreateApiKeyOptions { name: Some("zqm-ws-scope"), scopes: Some(&scopes), expires_at: None };
+	let opts = CreateApiKeyOptions {
+		name: Some("zqm-ws-scope"),
+		scopes: Some(&scopes),
+		..Default::default()
+	};
 	let key = fx.app.auth_adapter.create_api_key(alice, opts).await.unwrap();
 	let key = key.plaintext_key.to_string();
 

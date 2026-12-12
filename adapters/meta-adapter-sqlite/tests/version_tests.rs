@@ -451,4 +451,105 @@ async fn trashed_entry_has_no_versions() {
 	assert!(matches!(res, Err(Error::NotFound)), "{res:?}");
 }
 
+/// Replace `entry`'s content `expected` with `new`, saved by `by` through key label `via`.
+async fn replace_via(
+	adapter: &MetaAdapterSqlite,
+	entry: &str,
+	expected: &str,
+	new: &str,
+	by: &str,
+	via: Option<&str>,
+) {
+	let opts = CreateFile { saved_via: via.map(Into::into), ..content() };
+	let f_id = adapter
+		.create_pending_replace(TN, entry, expected, opts, Some(by), u64::MAX)
+		.await
+		.expect("pending replace");
+	adapter.finalize_file(TN, f_id, new).await.expect("finalize");
+}
+
+#[tokio::test]
+async fn upload_through_key_records_via() {
+	let (adapter, _temp) = create_test_adapter().await;
+	let opts = CreateFile {
+		content_type: "text/plain".into(),
+		file_name: "k.txt".into(),
+		file_tp: Some("BLOB".into()),
+		owner_tag: Some("alice".into()),
+		saved_by: Some("alice".into()),
+		saved_via: Some("erp".into()),
+		..Default::default()
+	};
+	let created = adapter.create_file(TN, opts).await.expect("create upload");
+	let FileId::FId(f_id) = created.file_id else { panic!("pending upload has an f_id") };
+	adapter.finalize_file(TN, f_id, "f1~K").await.expect("finalize");
+	let list = adapter
+		.list_entry_versions(TN, &created.entry_id, true)
+		.await
+		.expect("versions");
+	assert_eq!(list[0].saved_by.as_deref(), Some("alice"));
+	assert_eq!(list[0].saved_via.as_deref(), Some("erp"));
+}
+
+#[tokio::test]
+async fn via_without_saver_is_dropped() {
+	let (adapter, _temp) = create_test_adapter().await;
+	let opts = CreateFile {
+		content_type: "text/plain".into(),
+		file_name: "n.txt".into(),
+		file_tp: Some("BLOB".into()),
+		owner_tag: Some("alice".into()),
+		saved_by: None,
+		saved_via: Some("erp".into()),
+		..Default::default()
+	};
+	let created = adapter.create_file(TN, opts).await.expect("create upload");
+	let FileId::FId(f_id) = created.file_id else { panic!("pending upload has an f_id") };
+	adapter.finalize_file(TN, f_id, "f1~N").await.expect("finalize");
+	let list = adapter
+		.list_entry_versions(TN, &created.entry_id, true)
+		.await
+		.expect("versions");
+	assert_eq!(list[0].saved_by, None);
+	assert_eq!(list[0].saved_via, None);
+}
+
+#[tokio::test]
+async fn saved_via_follows_content_on_replace_and_restore() {
+	let (adapter, _temp) = create_test_adapter().await;
+	let entry = make_file(&adapter, "f1~A").await;
+	replace_via(&adapter, &entry, "f1~A", "f1~B", "alice", Some("erp")).await;
+	replace_via(&adapter, &entry, "f1~B", "f1~C", "bob", None).await;
+	let all = adapter.list_entry_versions(TN, &entry, true).await.expect("versions");
+	let row = |id: &str| all.iter().find(|v| &*v.file_id == id).expect("row");
+	assert_eq!(row("f1~B").saved_via.as_deref(), Some("erp"), "history keeps via");
+	assert_eq!(row("f1~C").saved_via, None, "current without key");
+	adapter
+		.restore_entry_version(TN, &entry, "f1~B", Some("f1~C"), Some("carol"))
+		.await
+		.expect("restore");
+	let all = adapter.list_entry_versions(TN, &entry, true).await.expect("versions");
+	let row = |id: &str| all.iter().find(|v| &*v.file_id == id).expect("row");
+	assert!(row("f1~B").current);
+	assert_eq!(row("f1~B").saved_via.as_deref(), Some("erp"), "restore keeps the row's via");
+	assert_eq!(row("f1~C").saved_via, None);
+}
+
+#[tokio::test]
+async fn lost_replace_records_via() {
+	let (adapter, _temp) = create_test_adapter().await;
+	let entry = make_file(&adapter, "f1~A").await;
+	let first = pending(&adapter, &entry, "f1~A").await;
+	let opts = CreateFile { saved_via: Some("erp".into()), ..content() };
+	let second = adapter
+		.create_pending_replace(TN, &entry, "f1~A", opts, Some("bob"), u64::MAX)
+		.await
+		.expect("pending replace");
+	adapter.finalize_file(TN, first, "f1~B").await.expect("finalize first");
+	adapter.finalize_file(TN, second, "f1~C").await.expect("finalize second");
+	let h = adapter.list_entry_versions(TN, &entry, false).await.expect("versions");
+	let lost = h.iter().find(|v| &*v.file_id == "f1~C").expect("lost save in history");
+	assert_eq!(lost.saved_via.as_deref(), Some("erp"));
+}
+
 // vim: ts=4

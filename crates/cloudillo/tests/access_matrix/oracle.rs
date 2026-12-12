@@ -84,8 +84,9 @@ struct Who<'a> {
 	role: usize,
 	vis: u8,
 	grants: &'a [Grant],
-	/// `file:{id}:{R|C|W}` — added on top of the guest view; lists and search stay confined to it.
-	scope: Option<(&'a str, AccessLevel)>,
+	/// `file:{id}:{R|C|W}` roots, comma-separated (validated by [`parse_file_scope`]) — added on
+	/// top of the guest view; lists and search stay confined to them.
+	scope: Option<&'a str>,
 }
 
 impl Who<'_> {
@@ -113,7 +114,7 @@ fn perm_level(c: char) -> AccessLevel {
 }
 
 /// `file:{file_id}:{R|C|W}`; `'A'`, blank ids and anything else are unrecognised.
-fn parse_file_scope(s: &str) -> Option<(&str, AccessLevel)> {
+fn parse_file_entry(s: &str) -> Option<(&str, AccessLevel)> {
 	let mut p = s.split(':');
 	let (Some("file"), Some(id), Some(l), None) = (p.next(), p.next(), p.next(), p.next()) else {
 		return None;
@@ -123,6 +124,16 @@ fn parse_file_scope(s: &str) -> Option<(&str, AccessLevel)> {
 		_ => return None,
 	};
 	(!id.is_empty()).then_some((id, level))
+}
+
+/// A list of `file:` roots (`,`-separated, each per [`parse_file_entry`]); any unrecognised
+/// entry makes the whole scope unrecognised. Drive entries are not modelled.
+fn parse_file_scope(s: &str) -> Option<&str> {
+	s.split(',').all(|e| parse_file_entry(e.trim()).is_some()).then_some(s)
+}
+
+fn scope_entries(s: &str) -> impl Iterator<Item = (&str, AccessLevel)> {
+	s.split(',').filter_map(|e| parse_file_entry(e.trim()))
 }
 
 /// Paths a `file:` scope may reach (`scope.rs` `scope_permits`, re-stated).
@@ -179,16 +190,23 @@ fn vis_need(v: Option<char>) -> Option<u8> {
 // Files
 //*******
 
-/// Scope rung: matching file, doc-tree child, folder child, or `F` link (capped by `.min`).
-fn scope_level(scope: (&str, AccessLevel), f: &FileObj) -> Option<AccessLevel> {
-	let (id, l) = scope;
-	if f.file_id == id || f.root_id.as_deref() == Some(id) || f.parent_id.as_deref() == Some(id) {
-		return Some(l);
-	}
-	f.shares
-		.iter()
-		.find(|s| s.subject_type == 'F' && s.subject_id == id && !s.expired)
-		.map(|s| l.min(perm_level(s.perm)))
+/// Scope rung, most specific root wins (`file_access::scope_match`): a root naming the file or
+/// its doc tree, else the best `F` link (capped by `.min`), else a root that is its folder.
+fn scope_level(scope: &str, f: &FileObj) -> Option<AccessLevel> {
+	let naming = |(id, l): (&str, AccessLevel)| {
+		(f.file_id == id || f.root_id.as_deref() == Some(id)).then_some(l)
+	};
+	let link = |(id, l): (&str, AccessLevel)| {
+		f.shares
+			.iter()
+			.find(|s| s.subject_type == 'F' && s.subject_id == id && !s.expired)
+			.map(|s| l.min(perm_level(s.perm)))
+	};
+	let folder = |(id, l): (&str, AccessLevel)| (f.parent_id.as_deref() == Some(id)).then_some(l);
+	scope_entries(scope)
+		.find_map(naming)
+		.or_else(|| scope_entries(scope).filter_map(link).max())
+		.or_else(|| scope_entries(scope).find_map(folder))
 }
 
 /// The access ladder: scope, ownership, FSHR, roles, visibility. Mirrored rows (`upstream_tag`)
@@ -375,6 +393,8 @@ fn action_listed(w: &Who, a: &ActionObj) -> Expect {
 /// Search hits carry no level.
 fn searched(w: &Who, o: &Obj) -> Expect {
 	match o {
+		// Every root of a multi-root key is searched, each judged like a listing (`scope_level`,
+		// most specific root wins).
 		Obj::File(f) => Expect { level: None, ..file_listed(w, f, true) },
 		Obj::Action(_) if w.scope.is_some() => absent("search.scope.files-only"),
 		Obj::Action(a) if a.spec.life.is_draft() => absent("search.draft"),
@@ -559,6 +579,8 @@ pub fn expected_mint(c: &MintCell) -> Expect {
 		"scope-apkg-m-contributor@club" => deny("mint.apkg.role"),
 		// Capability keys reach PIM routes directly; a scoped key is never exchanged.
 		"xchg-apikey-dav@alice" => deny("mint.capability-key"),
+		// A member key is used directly: an exchanged JWT would freeze the member's live roles.
+		"xchg-mkey-leader@club" => deny("mint.member-key"),
 		// A key, or a ref, is its own tenant's: refused on another host.
 		"xchg-apikey-xtenant@club" | "ref-xtenant@club" | "ref-once-xtenant@club" => {
 			deny("mint.cross-tenant")

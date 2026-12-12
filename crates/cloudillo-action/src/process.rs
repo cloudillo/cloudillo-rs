@@ -206,6 +206,11 @@ pub async fn verify_action_token(
 		.map(|(action, _)| action)
 }
 
+/// The only `via` an inbound action may carry is `"api"` (or none).
+fn via_ok(via: Option<&str>) -> bool {
+	matches!(via, None | Some("api"))
+}
+
 /// [`verify_action_token`], also returning the verifying key's `expires_at` (`None`: the key
 /// declares none; a cached "never" reads as `i64::MAX`).
 async fn verify_action_token_with_expiry(
@@ -217,6 +222,10 @@ async fn verify_action_token_with_expiry(
 	let action_not_validated: ActionToken = decode_jwt_no_verify(token)?;
 	let issuer = &action_not_validated.iss;
 	let key_id = &action_not_validated.k;
+	if !via_ok(action_not_validated.via.as_deref()) {
+		warn!("  rejected: unknown via");
+		return Err(Error::ValidationError("invalid via".into()));
+	}
 	if action_not_validated.iat.0 > Timestamp::now().0 + MAX_IAT_SKEW_SECS {
 		warn!("  rejected: iat {} is in the future", action_not_validated.iat.0);
 		return Err(Error::Unauthorized);
@@ -690,6 +699,7 @@ async fn process_inbound_action_token_inner(
 		flags: action.f.clone(),
 		x: None,
 		hat_tag: action.h.clone(),
+		via: action.via.clone(),
 		channel: channel.clone(),
 	};
 
@@ -1564,6 +1574,7 @@ async fn store_inbound_action(app: &App, ctx: &InboundActionContext<'_>) -> ClRe
 		flags: action.f.as_deref(),
 		x: None,
 		hat_tag: action.h.as_deref(),
+		via: action.via.as_deref(),
 		channel: ctx.channel,
 	};
 

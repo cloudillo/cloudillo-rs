@@ -16,10 +16,11 @@ use tokio::fs;
 use crate::utils::Db;
 use cloudillo_types::{
 	auth_adapter::{
-		AccessToken, ApiKeyInfo, ApiKeyValidation, AuditEvent, AuditEventRow, AuditQuery,
-		AuthAdapter, AuthCtx, AuthKey, AuthLogin, AuthProfile, CertData, CreateApiKeyOptions,
-		CreateProxySiteData, CreateTenantData, CreatedApiKey, KeyInfo, KeyPair, ListTenantsOptions,
-		ProxySiteData, TenantCertRenewalRow, TenantListItem, UpdateProxySiteData, Webauthn,
+		AccessToken, ApiKeyInfo, ApiKeyListFilter, ApiKeyValidation, AuditEvent, AuditEventRow,
+		AuditQuery, AuthAdapter, AuthCtx, AuthKey, AuthLogin, AuthProfile, CertData,
+		CreateApiKeyOptions, CreateProxySiteData, CreateTenantData, CreatedApiKey, KeyInfo,
+		KeyPair, ListTenantsOptions, ProxySiteData, TenantCertRenewalRow, TenantListItem,
+		UpdateProxySiteData, Webauthn,
 	},
 	prelude::*,
 	secret_box::{self, SecretBox},
@@ -458,8 +459,16 @@ impl AuthAdapter for AuthAdapterSqlite {
 		api_key::validate_api_key(&self.db, &self.worker, key).await
 	}
 
-	async fn list_api_keys(&self, tn_id: TnId) -> ClResult<Vec<ApiKeyInfo>> {
-		api_key::list_api_keys(&self.db, tn_id).await
+	async fn touch_api_key(&self, key_id: i64, ip: Option<&str>) -> ClResult<()> {
+		api_key::touch_api_key(&self.db, key_id, ip).await
+	}
+
+	async fn list_api_keys(
+		&self,
+		tn_id: TnId,
+		filter: ApiKeyListFilter<'_>,
+	) -> ClResult<Vec<ApiKeyInfo>> {
+		api_key::list_api_keys(&self.db, tn_id, filter).await
 	}
 
 	async fn read_api_key(&self, tn_id: TnId, key_id: i64) -> ClResult<ApiKeyInfo> {
@@ -473,12 +482,25 @@ impl AuthAdapter for AuthAdapterSqlite {
 		name: Option<&str>,
 		scopes: Option<&str>,
 		expires_at: Option<Timestamp>,
+		rate_tier: Option<&str>,
 	) -> ClResult<ApiKeyInfo> {
-		api_key::update_api_key(&self.db, tn_id, key_id, name, scopes, expires_at).await
+		api_key::update_api_key(&self.db, tn_id, key_id, name, scopes, expires_at, rate_tier).await
 	}
 
 	async fn delete_api_key(&self, tn_id: TnId, key_id: i64) -> ClResult<()> {
 		api_key::delete_api_key(&self.db, tn_id, key_id).await
+	}
+
+	async fn roll_api_key(&self, tn_id: TnId, key_id: i64) -> ClResult<CreatedApiKey> {
+		api_key::roll_api_key(&self.db, tn_id, key_id).await
+	}
+
+	async fn list_api_keys_expiring(&self, before: Timestamp) -> ClResult<Vec<(TnId, ApiKeyInfo)>> {
+		api_key::list_api_keys_expiring(&self.db, before).await
+	}
+
+	async fn mark_api_key_expiry_warned(&self, key_id: i64) -> ClResult<()> {
+		api_key::mark_api_key_expiry_warned(&self.db, key_id).await
 	}
 
 	async fn set_api_key_kind(&self, tn_id: TnId, key_id: i64, kind: &str) -> ClResult<()> {

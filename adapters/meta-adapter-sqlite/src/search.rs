@@ -37,9 +37,9 @@
 use cloudillo_types::{
 	hasher::Hasher,
 	meta_adapter::{
-		ENTRY_PART_KIND, SEARCH_MAX_CONTENT_TYPES, SEARCH_MAX_LIMIT, SEARCH_MAX_OFFSET,
-		SEARCH_MAX_TAGS, SearchMatch, SearchObject, SearchOptions, SearchPart, SearchRow,
-		VISIBLE_ACTION_STATUSES,
+		ENTRY_PART_KIND, MAX_PARENT_DEPTH, SEARCH_MAX_CONTENT_TYPES, SEARCH_MAX_LIMIT,
+		SEARCH_MAX_OFFSET, SEARCH_MAX_TAGS, SearchMatch, SearchObject, SearchOptions, SearchPart,
+		SearchRow, SearchScope, VISIBLE_ACTION_STATUSES,
 	},
 	prelude::*,
 };
@@ -1156,8 +1156,7 @@ pub async fn search(
 	// could name, `'F'`, is exactly the type the handler then runs
 	// `check_scope_allows_file` against, so a corrupt row would come back looking
 	// like a plausible file hit. The page can then be one row shorter than
-	// `count_search` reports — the same tolerance `get_search` already has for its
-	// own scope post-check.
+	// `count_search` reports.
 	Ok(rows
 		.into_iter()
 		.filter_map(|row| {
@@ -1307,19 +1306,32 @@ fn push_search_filters(
 	}
 
 	// Document children (`'F'` rows inside a tree) are never search hits; their
-	// container's row and `'D'` parts stand for them — except a scope's own child row,
+	// container's row and `'D'` parts stand for them — except a scope root's own child row,
 	// which is the one thing a token scoped to it can find.
 	query.push(" AND NOT (d.obj_tp='F' AND d.root_id IS NOT NULL");
-	if opts.scope_grant_file_id.is_some()
-		&& let Some(content) = opts.scope_file_id.as_deref()
-	{
-		query.push(" AND d.obj_id<>").push_bind(content.to_owned());
+	if let Some(scope) = opts.scope.as_ref().filter(|s| !s.roots.is_empty()) {
+		query.push(" AND d.obj_id NOT IN (");
+		let mut sep = query.separated(", ");
+		for root in &scope.roots {
+			sep.push_bind(root.content_id.to_string());
+		}
+		sep.push_unseparated(")");
 	}
 	query.push(")");
 
-	// A file-scoped token and an explicit `fileId` filter narrow the same way:
-	// the container file's own row, plus every row in its document tree.
-	for file_id in [opts.scope_file_id.as_deref(), opts.file_id.as_deref()].into_iter().flatten() {
+	// A delegated token: only rows its grants cover ([`push_gated_entries`] applies the scope
+	// per entry), plus the deep parts of a covered document.
+	if let Some(scope) = &opts.scope {
+		query.push(" AND (EXISTS (");
+		push_gated_entries(query, "1", tn_id, opts);
+		query.push(")");
+		push_scope_doc_parts(query, tn_id, scope);
+		query.push(")");
+	}
+
+	// An explicit `fileId` filter: the container file's own row, plus every row in its
+	// document tree.
+	if let Some(file_id) = opts.file_id.as_deref() {
 		query
 			.push(" AND (d.obj_id=")
 			.push_bind(file_id)
@@ -1365,9 +1377,8 @@ fn push_search_filters(
 	// Direct (NULL visibility).
 	//
 	// For `'F'` and `'D'` rows this is *authoritative*, not a pagination
-	// optimization: no handler-side ABAC pass runs behind it. `get_search`'s
-	// post-pass only re-applies the file-scope rule pushed down here, so any row
-	// admitted here is a row returned.
+	// optimization: no handler-side ABAC pass runs behind it, so any row admitted
+	// here (and by the scope narrowing above) is a row returned.
 	//
 	// Each object type gets the filter its own list endpoint applies:
 	//
@@ -1513,40 +1524,126 @@ fn push_gated_entries(
 		 ELSE (e.f_id=(SELECT f.f_id FROM files f WHERE f.tn_id=d.tn_id AND f.file_id=d.obj_id) \
 		 OR (e.f_id IS NULL AND e.ref_file_id IS NULL AND e.entry_id=d.obj_id)) END) AND "
 	));
-	crate::file::push_entry_gate(
-		query,
-		tn_id,
-		opts.visible_levels.as_deref(),
-		opts.role_grant,
-		opts.enterable_channels.as_deref(),
-		opts.share_subject.as_deref(),
-	);
-	// The scope names one entry: never a sibling placement of the same content.
-	if let Some(grant) = opts.scope_grant_file_id.as_deref() {
-		query.push(" OR e.entry_id=").push_bind(grant.to_owned());
+	let gate = |query: &mut QueryBuilder<Sqlite>| {
+		crate::file::push_entry_gate(
+			query,
+			tn_id,
+			opts.visible_levels.as_deref(),
+			opts.role_grant,
+			opts.enterable_channels.as_deref(),
+			opts.share_subject.as_deref(),
+		);
+	};
+	match &opts.scope {
+		None => {
+			gate(query);
+			query.push(")");
+		}
+		// `(root-covered OR (gate AND in a listed drive))`: a root is the grant itself, a drive
+		// only narrows the ordinary gate. A root names entries: never a sibling placement.
+		Some(scope) => {
+			query.push("(");
+			push_root_covered(query, tn_id, scope);
+			if scope.all_drives || !scope.drives.is_empty() {
+				query.push(" OR (");
+				// `push_entry_gate` leaves its outer paren open; `) AND` closes it.
+				gate(query);
+				query.push(") AND ");
+				push_scope_drives(query, scope);
+				query.push(")");
+			}
+			query.push(")");
+		}
 	}
-	query.push(") ORDER BY e.e_id LIMIT 1");
+	query.push(" ORDER BY e.e_id LIMIT 1");
 }
 
-/// ` OR …` arms that admit a file row past the entry gate. A delegated token's grant (the
-/// scoped entry, live): the deep `'D'` parts of its document tree are visible whatever their
-/// placements say, because the share *is* the permission to read them. The scoped entry's own
-/// rows already pass [`push_gated_entries`]. Child `'F'` rows in the same tree never get here:
-/// tree children are excluded outright. This widens only within the subtree `scope_file_id`
-/// already confined the results to. Then the share arm.
-fn push_file_grants(query: &mut QueryBuilder<Sqlite>, tn_id: TnId, opts: &SearchOptions) {
-	if let (Some(grant), Some(content)) =
-		(opts.scope_grant_file_id.as_deref(), opts.scope_file_id.as_deref())
-	{
+/// `(…)`: entry `e` is covered by a file root of `scope`, as `file_access::scope_match` ranks
+/// it — the root itself or an entry below a folder root. `1=0` without roots. Roots are live
+/// (the handler binds them through `live_root`). Search ignores `'F'` links (narrower, so safe).
+fn push_root_covered(query: &mut QueryBuilder<Sqlite>, tn_id: TnId, scope: &SearchScope) {
+	if scope.roots.is_empty() {
+		query.push("1=0");
+		return;
+	}
+	let push_ids = |query: &mut QueryBuilder<Sqlite>, folders_only: bool| {
+		query.push("(");
+		let mut sep = query.separated(", ");
+		for root in scope.roots.iter().filter(|r| r.folder || !folders_only) {
+			sep.push_bind(root.entry_id.to_string());
+		}
+		sep.push_unseparated(")");
+	};
+	query.push("(e.entry_id IN ");
+	push_ids(query, false);
+	if scope.roots.iter().any(|r| r.folder) {
+		// Every entry below a folder root, at most `MAX_PARENT_DEPTH` hops — the walk
+		// `nearest_folder_root` makes upward.
 		query
-			.push(" OR (d.obj_tp='D' AND d.root_id=")
-			.push_bind(content.to_owned())
-			.push(format!(
-				" AND EXISTS (SELECT 1 FROM entries e WHERE e.tn_id=d.tn_id AND {} AND e.entry_id=",
-				crate::file::LIVE_ENTRY
-			))
-			.push_bind(grant.to_owned())
-			.push("))");
+			.push(
+				" OR e.entry_id IN (WITH RECURSIVE sdsc(id, depth) AS (SELECT c.entry_id, 1 \
+				 FROM entries c WHERE c.tn_id=",
+			)
+			.push_bind(tn_id.0)
+			.push(" AND c.parent_id IN ");
+		push_ids(query, true);
+		query
+			.push(" UNION SELECT c.entry_id, sdsc.depth + 1 FROM sdsc JOIN entries c ON c.tn_id=")
+			.push_bind(tn_id.0)
+			.push(" AND c.parent_id=sdsc.id WHERE sdsc.depth < ")
+			.push_bind(i64::try_from(MAX_PARENT_DEPTH).unwrap_or(i64::MAX))
+			.push(") SELECT id FROM sdsc)");
+	}
+	// Cross-document `'F'` link targets are deliberately not covered: `scope_resolve` admits
+	// them, but a scoped listing never shows them (outside the scope's tree): search stays no wider.
+	query.push(")");
+}
+
+/// `(…)`: entry `e` is in a drive `scope` lists.
+fn push_scope_drives(query: &mut QueryBuilder<Sqlite>, scope: &SearchScope) {
+	if scope.all_drives {
+		query.push("1=1");
+		return;
+	}
+	query.push("(");
+	let mut sep = query.separated(" OR ");
+	for drive in &scope.drives {
+		match drive {
+			None => {
+				sep.push("e.channel IS NULL");
+			}
+			Some(channel) => {
+				sep.push("e.channel=").push_bind_unseparated(channel.to_string());
+			}
+		}
+	}
+	sep.push_unseparated(")");
+}
+
+/// ` OR …`: the deep `'D'` parts of every document a live, root-covered entry places are
+/// visible whatever their own placements say, because the grant *is* the permission to read
+/// them. Child `'F'` rows of the tree never get here: tree children are excluded outright.
+fn push_scope_doc_parts(query: &mut QueryBuilder<Sqlite>, tn_id: TnId, scope: &SearchScope) {
+	if scope.roots.is_empty() {
+		return;
+	}
+	query
+		.push(
+			" OR (d.obj_tp='D' AND d.root_id IN (SELECT COALESCE(f.file_id, e.entry_id) \
+			 FROM entries e LEFT JOIN files f ON f.f_id=e.f_id WHERE e.tn_id=",
+		)
+		.push_bind(tn_id.0)
+		.push(format!(" AND {LIVE_ENTRY} AND "));
+	push_root_covered(query, tn_id, scope);
+	query.push("))");
+}
+
+/// ` OR …` arms that admit a file row past the entry gate: a delegated token's document parts
+/// ([`push_scope_doc_parts`]; its entries already pass [`push_gated_entries`]), then the share
+/// arm.
+fn push_file_grants(query: &mut QueryBuilder<Sqlite>, tn_id: TnId, opts: &SearchOptions) {
+	if let Some(scope) = &opts.scope {
+		push_scope_doc_parts(query, tn_id, scope);
 	}
 	push_share_arm(query, tn_id, opts);
 }

@@ -454,7 +454,7 @@ impl DefaultRelation {
 ///
 /// `badges` is the one exception: which of the profile's badges *this* node verified and
 /// can display reveals the reading tenant's own community memberships, so the batch
-/// handler fills it only for the tenant account itself (`abac::is_tenant_account`) and
+/// handler fills it only for the tenant account itself (`abac::is_tenant_self`) and
 /// every other caller gets the field omitted. It is always `None` on `/me/full` `partners`.
 ///
 /// It is **not** [`ProfileView`], which leaks the reading tenant's private
@@ -997,6 +997,16 @@ impl DriveTarget {
 			Self::All => true,
 		}
 	}
+
+	/// The `channel` value of this drive's entries for tenant `tenant_id_tag`: `Some(None)` for
+	/// the main drive, `Some(Some(abs))` for a room ([`absolute_channel`]), `None` for `All`.
+	pub fn channel(&self, tenant_id_tag: &str) -> Option<Option<Box<str>>> {
+		match self {
+			Self::Main => Some(None),
+			Self::Room(name) => Some(Some(absolute_channel(tenant_id_tag, name))),
+			Self::All => None,
+		}
+	}
 }
 
 impl std::fmt::Display for DriveTarget {
@@ -1126,32 +1136,80 @@ impl Capability {
 	}
 }
 
-/// A parsed scope list: at most one delegated `TokenScope` plus any number of capabilities.
+/// Absolute channel form `@<tenant>~<name>`, as stored on entity `channel` columns.
+pub fn absolute_channel(tenant_id_tag: &str, name: &str) -> Box<str> {
+	format!("@{tenant_id_tag}~{name}").into()
+}
+
+/// The room of a `messages:post:~{room}` scope entry, unvalidated; `None` for any other entry.
+pub fn parse_post_channel(entry: &str) -> Option<&str> {
+	entry.strip_prefix("messages:post:~")
+}
+
+/// A parsed scope list: up to [`ScopeSet::MAX_DELEGATED`] delegated `TokenScope`s, up to
+/// [`ScopeSet::MAX_POST_CHANNELS`] `messages:post:~{room}` rooms, plus any number of
+/// capabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeSet {
-	/// The single delegated entry (`file:…`, `apkg:publish`, `rfile:…`) — the file grant.
-	pub delegated: Option<TokenScope>,
+	/// The delegated entries (`file:…`, `apkg:publish`, `rfile:…`) in list order. File roots
+	/// and drives may mix; `apkg:publish`, `rfile:` and a share-link `file:…:{ref}` are always
+	/// the only entry. No target appears twice.
+	pub delegated: Vec<TokenScope>,
 	/// Capability entries in list order; duplicates are kept.
 	pub caps: Vec<Capability>,
+	/// Bare room names from `messages:post:~{room}` entries, in list order, no duplicates.
+	/// They may mix with file roots and drives, never with a solo delegated entry.
+	pub post_channels: Vec<String>,
 }
 
 impl ScopeSet {
-	/// None = malformed: empty string, blank entry, unknown entry, or >1 delegated entry.
+	/// Most delegated entries a list may hold.
+	pub const MAX_DELEGATED: usize = 10;
+	/// Most `messages:post:~{room}` entries a list may hold.
+	pub const MAX_POST_CHANNELS: usize = 10;
+
+	/// None = malformed: empty string, blank entry, unknown entry, more than
+	/// [`Self::MAX_DELEGATED`] delegated entries, the same target twice, or an `apkg:publish`,
+	/// `rfile:` or share-link entry next to another delegated or post-channel entry, an invalid
+	/// or repeated post room, or more than [`Self::MAX_POST_CHANNELS`] post rooms.
 	/// Entries split on ',' and are trimmed, so `", "` separators are tolerated.
 	/// Callers must treat `None` as "grants nothing", never as unscoped.
 	pub fn parse(s: &str) -> Option<Self> {
-		let mut set = Self { delegated: None, caps: Vec::new() };
+		let mut set = Self { delegated: Vec::new(), caps: Vec::new(), post_channels: Vec::new() };
 		for entry in s.split(',').map(str::trim) {
 			if entry.is_empty() {
 				return None;
 			}
 			if let Some(ts) = TokenScope::parse(entry) {
-				if set.delegated.replace(ts).is_some() {
+				if set.delegated.iter().any(|d| same_target(d, &ts)) {
 					return None;
 				}
+				set.delegated.push(ts);
+			} else if let Some(room) = parse_post_channel(entry) {
+				if !crate::validation::validate_channel_name(room)
+					|| set.post_channels.iter().any(|r| r == room)
+				{
+					return None;
+				}
+				set.post_channels.push(room.to_owned());
 			} else {
 				set.caps.push(Capability::parse(entry)?);
 			}
+		}
+		let solo = |ts: &TokenScope| {
+			matches!(
+				ts,
+				TokenScope::ApkgPublish
+					| TokenScope::RemoteFile { .. }
+					| TokenScope::File { ref_id: Some(_), .. }
+			)
+		};
+		if set.delegated.len() > Self::MAX_DELEGATED
+			|| set.post_channels.len() > Self::MAX_POST_CHANNELS
+			|| ((set.delegated.len() > 1 || !set.post_channels.is_empty())
+				&& set.delegated.iter().any(solo))
+		{
+			return None;
 		}
 		Some(set)
 	}
@@ -1160,12 +1218,53 @@ impl ScopeSet {
 	pub fn has(&self, c: Capability) -> bool {
 		self.caps.contains(&c)
 	}
+
+	/// The delegated entry when there is exactly one; `None` for zero or several.
+	pub fn single(&self) -> Option<&TokenScope> {
+		match self.delegated.as_slice() {
+			[ts] => Some(ts),
+			_ => None,
+		}
+	}
+
+	/// Every file-root entry (`file:{id}:{R|W}`, share links included) with its level.
+	pub fn file_roots(&self) -> impl Iterator<Item = (&str, AccessLevel)> {
+		self.delegated.iter().filter_map(TokenScope::file_grant)
+	}
+
+	/// Every drive entry (`file:__root__|~{room}|*:{R|W}`) with its level.
+	pub fn drives(&self) -> impl Iterator<Item = (&DriveTarget, AccessLevel)> {
+		self.delegated.iter().filter_map(|ts| match ts {
+			TokenScope::Drive { drive, access } => Some((drive, *access)),
+			_ => None,
+		})
+	}
+
+	/// Whether the list holds any drive entry.
+	pub fn has_drives(&self) -> bool {
+		self.drives().next().is_some()
+	}
+}
+
+/// Whether two delegated entries name the same target, whatever their levels.
+pub fn same_target(a: &TokenScope, b: &TokenScope) -> bool {
+	match (a, b) {
+		(TokenScope::File { file_id: x, .. }, TokenScope::File { file_id: y, .. }) => x == y,
+		(TokenScope::Drive { drive: x, .. }, TokenScope::Drive { drive: y, .. }) => x == y,
+		(TokenScope::ApkgPublish, TokenScope::ApkgPublish) => true,
+		(
+			TokenScope::RemoteFile { id_tag: t1, file_id: f1, .. },
+			TokenScope::RemoteFile { id_tag: t2, file_id: f2, .. },
+		) => t1 == t2 && f1 == f2,
+		_ => false,
+	}
 }
 
 /// Shorthand for the many sites that only want the file grant: the delegated entry of a valid
-/// list. `None` for a malformed list and for a capability-only list alike.
+/// list **when it is the only one**. `None` for a malformed list, a capability-only list and a
+/// multi-entry list alike, so a caller not taught about several entries fails closed.
 pub fn delegated_scope(s: &str) -> Option<TokenScope> {
-	ScopeSet::parse(s)?.delegated
+	ScopeSet::parse(s)?.single().cloned()
 }
 
 /// `scope` without a share link's trailing `:{ref_id}`, for logging: logs must not print the ref.
@@ -1556,41 +1655,125 @@ mod access_level_tests {
 		assert_eq!(
 			ScopeSet::parse("file:abc:W,notifications:read,notifications:push"),
 			Some(ScopeSet {
-				delegated: Some(TokenScope::File {
+				delegated: vec![TokenScope::File {
 					file_id: "abc".to_string(),
 					access: AccessLevel::Write,
 					ref_id: None
-				}),
+				}],
 				caps: vec![Capability::NotificationsRead, Capability::NotificationsPush],
+				post_channels: vec![],
 			})
 		);
 		assert_eq!(
 			ScopeSet::parse("carddav:read, caldav:read"),
 			Some(ScopeSet {
-				delegated: None,
+				delegated: vec![],
 				caps: vec![Capability::CardDavRead, Capability::CalDavRead],
+				post_channels: vec![],
 			})
 		);
 		assert_eq!(
 			ScopeSet::parse("file:f1~a:R"),
 			Some(ScopeSet {
-				delegated: Some(TokenScope::File {
+				delegated: vec![TokenScope::File {
 					file_id: "f1~a".to_string(),
 					access: AccessLevel::Read,
 					ref_id: None
-				}),
+				}],
 				caps: vec![],
+				post_channels: vec![],
 			})
 		);
+		// Post channels: alone, or next to file roots, drives and capabilities.
+		assert_eq!(
+			ScopeSet::parse("messages:post:~general"),
+			Some(ScopeSet {
+				delegated: vec![],
+				caps: vec![],
+				post_channels: vec!["general".to_string()],
+			})
+		);
+		let set = ScopeSet::parse(
+			"file:a:R,messages:post:~general,file:~ops:W,messages:post:~fin-2,notifications:read",
+		);
+		assert_eq!(set.as_ref().map(|s| s.delegated.len()), Some(2));
+		assert_eq!(set.as_ref().map(|s| s.caps.len()), Some(1));
+		assert_eq!(
+			set.as_ref().map(|s| s.post_channels.clone()),
+			Some(vec!["general".to_string(), "fin-2".to_string()])
+		);
+		// Post entries do not count against the delegated cap, and ten rooms is allowed.
+		let ten_posts = (0..10).map(|i| format!("messages:post:~r{i}")).collect::<Vec<_>>();
+		assert!(ScopeSet::parse(&ten_posts.join(",")).is_some());
+		let ten_files = (0..10).map(|i| format!("file:f{i}:R")).collect::<Vec<_>>().join(",");
+		assert!(ScopeSet::parse(&format!("{ten_files},messages:post:~general")).is_some());
+		// Several file roots and drives mix, each with its own level.
+		let set = ScopeSet::parse("file:a:W,file:f1~b:R,file:__root__:R,file:~ops:W,file:*:R");
+		assert_eq!(set.as_ref().map(|s| s.delegated.len()), Some(5));
+		assert_eq!(
+			set.as_ref().map(|s| s.file_roots().collect::<Vec<_>>()),
+			Some(vec![("a", AccessLevel::Write), ("f1~b", AccessLevel::Read)])
+		);
+		assert_eq!(
+			set.as_ref().map(|s| s.drives().collect::<Vec<_>>()),
+			Some(vec![
+				(&DriveTarget::Main, AccessLevel::Read),
+				(&DriveTarget::Room("ops".into()), AccessLevel::Write),
+				(&DriveTarget::All, AccessLevel::Read),
+			])
+		);
+		assert_eq!(set.as_ref().and_then(ScopeSet::single), None);
 		// Duplicate capabilities are tolerated.
 		assert!(ScopeSet::parse("caldav:read,caldav:read").is_some());
 	}
 
 	#[test]
 	fn scope_set_rejects_malformed_lists() {
-		for bad in ["file:a:W,file:f1~b:R", "file:a:W,bogus", "", ",", "file:a:W,", " "] {
+		for bad in ["file:a:W,bogus", "", ",", "file:a:W,", " "] {
 			assert_eq!(ScopeSet::parse(bad), None, "{bad:?}");
 		}
+		// The same target twice, whatever the levels.
+		for bad in [
+			"file:a:W,file:a:R",
+			"file:a:R,file:a:R",
+			"file:*:W,file:*:R",
+			"file:~x:R,file:~x:W",
+		] {
+			assert_eq!(ScopeSet::parse(bad), None, "{bad:?}");
+		}
+		// apkg:publish, rfile: and share-link entries must stand alone.
+		for bad in [
+			"apkg:publish,file:a:R",
+			"file:__root__:W,apkg:publish",
+			"rfile:club.example:f1:R,file:a:R",
+			"rfile:club.example:f1:R,rfile:club.example:f2:R",
+			"file:a:R:ref1,file:b:R",
+			"file:__root__:R,file:a:R:ref1",
+		] {
+			assert_eq!(ScopeSet::parse(bad), None, "{bad:?}");
+		}
+		// More than ten delegated entries.
+		let eleven = (0..11).map(|i| format!("file:f{i}:R")).collect::<Vec<_>>().join(",");
+		assert_eq!(ScopeSet::parse(&eleven), None);
+		// Post channels: invalid or repeated rooms, more than ten, or next to a solo entry.
+		for bad in [
+			"messages:post:~",
+			"messages:post:general",
+			"messages:post:~General",
+			"messages:post:~-x",
+			"messages:post:~a~b",
+			"messages:post:~a,b",
+			"messages:post:~*",
+			"messages:post",
+			"messages:post:~x,messages:post:~x",
+			"apkg:publish,messages:post:~x",
+			"messages:post:~x,rfile:club.example:f1:R",
+			"messages:post:~x,file:a:R:ref1",
+		] {
+			assert_eq!(ScopeSet::parse(bad), None, "{bad:?}");
+		}
+		let eleven = (0..11).map(|i| format!("messages:post:~r{i}")).collect::<Vec<_>>().join(",");
+		assert_eq!(ScopeSet::parse(&eleven), None);
 	}
 
 	#[test]
@@ -1600,6 +1783,9 @@ mod access_level_tests {
 		assert!(set.as_ref().is_some_and(|s| !s.has(Capability::CardDavRead)));
 		assert_eq!(delegated_scope("carddav:read,caldav:write"), None);
 		assert_eq!(delegated_scope("file:a:W,bogus"), None);
+		assert_eq!(delegated_scope("file:a:W,file:b:R"), None);
+		assert_eq!(delegated_scope("file:a:W,file:__root__:R"), None);
+		assert_eq!(delegated_scope("messages:post:~general"), None);
 		assert_eq!(
 			delegated_scope("file:abc:W, carddav:read"),
 			Some(TokenScope::File {

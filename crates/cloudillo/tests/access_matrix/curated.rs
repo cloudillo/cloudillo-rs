@@ -534,6 +534,18 @@ pub const FC: &[Row] = &[
 	("FC-124", "apkg-publish@alice", "tenant-blob-d-active@alice", Search, "Absent"),
 	("FC-125", "sharelink-a@alice", "root@alice", Search, "Present"),
 	("FC-126", "sharelink-a@alice", "post-p-tenant-active@alice", Search, "Absent"),
+	// Multi-root and drive keys search every grant they hold, and nothing outside it.
+	("FC-290", "multi@alice", "folder-blob-d-active@alice", Search, "Present"),
+	("FC-291", "multi@alice", "folder-blob-p-active@alice", Search, "Present"),
+	("FC-292", "multi@alice", "tenant-blob-d-active@alice", Search, "Absent"),
+	("FC-282", "mixed@alice", "tenant-blob-d-active@alice", Search, "Present"),
+	("FC-283", "mixed@alice", "cur-chan-close-friends-file@alice", Search, "Absent"),
+	("FC-284", "drive-main@alice", "tenant-blob-d-active@alice", Search, "Present"),
+	("FC-285", "drive-main@alice", "cur-chan-close-friends-file@alice", Search, "Absent"),
+	("FC-286", "drive-room@alice", "cur-chan-close-friends-file@alice", Search, "Present"),
+	("FC-287", "drive-room@alice", "tenant-blob-d-active@alice", Search, "Absent"),
+	("FC-288", "mkey-multi@club", "folder-blob-p-active@club", Search, "Present"),
+	("FC-289", "mkey-multi@club", "tenant-blob-d-active@club", Search, "Absent"),
 	// A lapsed `F` link opens nothing; the live one beside it does.
 	("FC-127", "sharelink-r@alice", "cur-linktarget-expired@alice", FileMeta, "Deny"),
 	("FC-128", "sharelink-r@alice", "linktarget-blob-d-active@alice", FileMeta, "Allow@Read"),
@@ -1168,6 +1180,19 @@ const IDP_REG_POST: Route = Call(
 	"/api/actions",
 	r#"{"type":"IDP:REG","audienceTag":"connected.test","content":{"idTag":"zqm.connected.test"}}"#,
 );
+/// A root MSG into a room (`channel`), for the `messages:post:~open-contrib` key rows.
+const MSG_OC: Route = Call(
+	"POST",
+	"/api/actions",
+	r#"{"type":"MSG","content":"zqm","channel":"@club.test~open-contrib"}"#,
+);
+const MSG_MODS: Route =
+	Call("POST", "/api/actions", r#"{"type":"MSG","content":"zqm","channel":"@club.test~mods"}"#);
+const MSG_CW: Route = Call(
+	"POST",
+	"/api/actions",
+	r#"{"type":"MSG","content":"zqm","channel":"@club.test~closed-w"}"#,
+);
 /// A root POST into a room (`channel`), one literal per room.
 const POST_OC: Route = Call(
 	"POST",
@@ -1312,6 +1337,14 @@ pub const WS: &[Row] = &[
 	("WS-101", "stranger@alice", "", WS_FILE_CHANGES, "Deny"),
 	("WS-102", "follower@alice", "", WS_FILE_CHANGES, "Deny"),
 	("WS-103", "anon@alice", "", WS_FILE_CHANGES, "Deny"),
+	// Member-bound keys get hints too (their own scope); not on another tenant's host.
+	("WS-104", "mkey-leader@club", "", WS_FILE_CHANGES, "Allow"),
+	("WS-105", "mkey-folder@club", "", WS_FILE_CHANGES, "Allow"),
+	("WS-106", "mkey-leader@alice", "", WS_FILE_CHANGES, "Deny"),
+	// Multi-entry keys: every entry a File or Drive scope, so admitted.
+	("WS-107", "multi@alice", "", WS_FILE_CHANGES, "Allow"),
+	("WS-108", "mixed@alice", "", WS_FILE_CHANGES, "Allow"),
+	("WS-109", "mkey-multi@club", "", WS_FILE_CHANGES, "Allow"),
 	// An `s~` store row is created on first connect only by an unscoped contributor or above;
 	// for anyone else the missing row is refused (`store_rows_only_for_creators`).
 	("WS-53", "owner@alice", "s~zqm-store-a", WsRtdb(None), "Allow"),
@@ -1654,10 +1687,50 @@ const APPS_INSTALLED: Route = Call("GET", "/api/apps/installed", "");
 const APPS_INSTALL: Route = Call("POST", "/api/apps/install", "{}");
 const REF_FIELDS: Route = Fields("/api/refs/zqref-alice-r", &["resourceId", "accessLevel"]);
 
+/// `POST /api/auth/member-api-keys` with `scopes` = the argument.
+macro_rules! mkey_mint {
+	($scope:literal) => {
+		Call("POST", "/api/auth/member-api-keys", concat!(r#"{"scopes":""#, $scope, r#""}"#))
+	};
+}
+const MKEY_MINT: Route = mkey_mint!("file:*:W");
+/// `POST /api/auth/member-api-keys` minting a community-owned key with `scopes` = the first
+/// argument and `expiresAt` = the second (RFC 3339). A static row cannot name an expiry within
+/// a year of the run, so every row using it is a refusal; the allowed mint is in
+/// `management_flows::community_api_keys`.
+macro_rules! ckey_mint {
+	($scope:literal, $exp:literal) => {
+		Call(
+			"POST",
+			"/api/auth/member-api-keys",
+			concat!(
+				r#"{"owner":"community","scopes":""#,
+				$scope,
+				r#"","expiresAt":""#,
+				$exp,
+				r#""}"#
+			),
+		)
+	};
+}
+const CKEY_MINT: Route = ckey_mint!("file:__root__:R", "2099-01-01T00:00:00Z");
+const MKEYS: &str = "/api/auth/member-api-keys";
+/// PATCH / DELETE of community key 19 (`ckey-folder@club`).
+const CKEY_PATCH: Route = Call("PATCH", "/api/auth/member-api-keys/19", r#"{"name":"zqm"}"#);
+const CKEY_DELETE: Route = Call("DELETE", "/api/auth/member-api-keys/19", "");
+/// Roll and audit of community key 19. No Allow roll row: it would kill a shared fixture secret;
+/// the allowed rolls are in `management_flows`.
+const CKEY_ROLL: Route = Call("POST", "/api/auth/member-api-keys/19/roll", "");
+const CKEY_AUDIT: Route = Get("/api/auth/member-api-keys/19/audit");
+/// Roll of alice's unscoped key 1: needs a session with `reauth`, so every row is a refusal.
+const API_KEY_ROLL: Route = Call("POST", "/api/auth/api-keys/1/roll", "{}");
+/// An entry's metadata, for the folder-bound member key rows.
+const FILE_META: Route = Call("GET", "/api/files/{obj}/metadata", "");
+
 /// Management routes: admin, settings writes, profile writes and settings, tags, doc formats,
 /// the `require_leader` and `require_tenant_self` groups, session helpers, IdP, file shares and
 /// refs. Allow rows run in table order, so a write precedes the delete that clears it.
-/// Ids are grouped by topic, not number. Next free id: MG-975 (bump when adding; the
+/// Ids are grouped by topic, not number. Next free id: MG-1086 (bump when adding; the
 /// [`GRIDS`] route tables such as `OWNER_CRED_ROUTES` draw from the same sequence).
 pub const MG: &[Row] = &[
 	// `/api/admin/*`: SADM only.
@@ -1766,7 +1839,7 @@ pub const MG: &[Row] = &[
 	("MG-545", "follower@alice", "", GET_TILES, "Allow"),
 	("MG-579", "stranger@alice", "", GET_COMMUNITY, "Allow"),
 	("MG-580", "stranger@alice", "", GET_TILES, "Allow"),
-	// A member's own settings: the member itself (or SADM), not the community's leaders.
+	// A member's own settings: the member itself, not the community's leaders.
 	("MG-26", "m_contributor@club", "", PROF_SETTINGS, "Allow"),
 	("MG-27", "owner@club", "", PROF_SETTINGS, "Deny"),
 	("MG-28", "m_leader@club", "", PROF_SETTINGS, "Deny"),
@@ -1899,6 +1972,9 @@ pub const MG: &[Row] = &[
 	("MG-576", "idp-mgmt@alice", "", API_KEY_MINT, "Deny"),
 	("MG-577", "sharelink-r@alice", "", API_KEY_MINT, "Deny"),
 	("MG-578", "apikey-dav@alice", "", API_KEY_MINT, "Deny"),
+	// Rolling an unscoped key re-authenticates like minting one.
+	("MG-1074", "owner@alice", "", API_KEY_ROLL, "Deny"),
+	("MG-1075", "apikey-unscoped@alice", "", API_KEY_ROLL, "Deny"),
 	("MG-96", "owner@alice", "", WA_REG, "Allow"),
 	("MG-97", "owner@club", "", WA_REG, "Allow"),
 	("MG-98", "apikey-unscoped@alice", "", WA_REG, "Allow"),
@@ -2377,7 +2453,8 @@ pub const MG: &[Row] = &[
 	("MG-340", "m_leader@club", "", PUSH_SUB_DEL, "400"),
 	("MG-341", "m_contributor@club", "", Get("/api/contacts"), "Deny"),
 	("MG-342", "stranger@alice", "", Get("/api/contacts"), "Deny"),
-	// A member's single setting, as MG-26..35 (after MG-31 wrote it); SADM writes and reads any.
+	// A member's single setting, as MG-26..35 (after MG-31 wrote it); SADM has no power over
+	// another identity's settings.
 	("MG-343", "m_contributor@club", "", PROF_SETTING_GET, "Allow"),
 	("MG-344", "m_moderator@club", "", PROF_SETTING_GET, "Deny"),
 	("MG-345", "m_follower@club", "", PROF_SETTING_GET, "Deny"),
@@ -2386,9 +2463,9 @@ pub const MG: &[Row] = &[
 		"owner-sadm@admin",
 		"",
 		Call("PUT", "/api/profiles/zqm-sadm.test/settings/zqm.k", r#"{"value":1}"#),
-		"Allow",
+		"Deny",
 	),
-	("MG-347", "owner-sadm@admin", "", Get("/api/profiles/zqm-sadm.test/settings/zqm.k"), "Allow"),
+	("MG-347", "owner-sadm@admin", "", Get("/api/profiles/zqm-sadm.test/settings/zqm.k"), "Deny"),
 	(
 		"MG-348",
 		"owner-scoped-w@alice",
@@ -2741,7 +2818,7 @@ pub const MG: &[Row] = &[
 		Call("PATCH", "/api/admin/tenants/ADMIN.TEST", r#"{"expiresAt":"2100-01-01T00:00:00Z"}"#),
 		"400",
 	),
-	// SADM visiting alice passes `require_tenant_self` but is not the account.
+	// SADM visiting alice is not the account: `require_tenant_self` refuses it.
 	("MG-531", "sadm-visit@alice", "", Get("/api/auth/totp"), "Deny"),
 	(
 		"MG-532",
@@ -2772,9 +2849,9 @@ pub const MG: &[Row] = &[
 	// The 409 on the last active key is in `signing_key_rotation`.
 	("MG-556", "owner@alice", "", Get("/api/export/download"), "Deny"),
 	("MG-557", "owner@alice", "", Call("POST", "/api/auth/signing-keys/zqm/revoke", ""), "Deny"),
-	// SADM visiting alice passes `require_tenant_self`: it may read the key list, but rotate,
-	// revoke and export check `is_tenant_account` (SADM uses the admin twins).
-	("MG-558", "sadm-visit@alice", "", Get("/api/auth/signing-keys"), "Allow"),
+	// SADM visiting alice is not the account: no key list, rotate, revoke or export
+	// (SADM uses the admin twins).
+	("MG-558", "sadm-visit@alice", "", Get("/api/auth/signing-keys"), "Deny"),
 	("MG-559", "sadm-visit@alice", "", Call("POST", "/api/auth/signing-keys/rotate", ""), "Deny"),
 	(
 		"MG-560",
@@ -3137,6 +3214,41 @@ pub const MG: &[Row] = &[
 	("MG-783", "drive-all@alice", "", ChanPorch("close-friends"), "in"),
 	// A folder-scoped key never moves an entry into another drive (`E-FILE-CROSSROOM`).
 	("MG-784", "device@alice", FOLDER_CHILD, MOVE_TO_CF, "Deny"),
+	// Multi-entry keys (16..18): the most specific entry wins. `multi@alice` = canonical folder
+	// W + `folder-blob-p-active` R, disjoint; nothing outside both roots, and the top level is
+	// the roots' own rows. The allowed move between two W roots mutates, so it is not a static
+	// row; moving out of the W root into the R one is refused (destination must be a W root).
+	("MG-1011", "multi@alice", FOLDER_CHILD, FileGet, "Allow"),
+	("MG-1012", "multi@alice", "folder-blob-d-active@alice", BLOB_CHECK, "Allow"),
+	("MG-1013", "multi@alice", "folder-blob-p-active@alice", FilePatch, "Deny"),
+	("MG-1014", "multi@alice", "folder-blob-p-active@alice", BLOB_CHECK, "Deny"),
+	("MG-1015", "multi@alice", "folder-blob-p-active@alice", FileCreate, "Deny"),
+	("MG-1016", "multi@alice", "tenant-blob-d-active@alice", FileGet, "Deny"),
+	("MG-1017", "multi@alice", "folder-blob-d-active@club", BLOB_CHECK, "Deny"),
+	("MG-1018", "multi@alice", "folder-blob-d-active@alice", FileListQ(""), "Present"),
+	("MG-1019", "multi@alice", "folder-blob-p-active@alice", FileListQ(""), "Present"),
+	("MG-1020", "multi@alice", "tenant-blob-d-active@alice", FileListQ(""), "Absent"),
+	("MG-1021", "multi@alice", FOLDER_CHILD, MOVE_TO_P_FOLDER, "Deny"),
+	("MG-1022", "multi@alice", FOLDER_CHILD, MOVE_TO_TOP, "Deny"),
+	("MG-1023", "multi@alice", "", Call("POST", "/api/files", MAIN_CREATE), "Deny"),
+	// `mixed@alice` = main drive W + canonical folder R: inside the folder the root's R wins
+	// over the drive's W; elsewhere in the main drive W applies, the top level included.
+	("MG-1024", "mixed@alice", FOLDER_CHILD, FileGet, "Allow"),
+	("MG-1025", "mixed@alice", FOLDER_CHILD, RENAME, "Deny"),
+	("MG-1026", "mixed@alice", "folder-blob-d-active@alice", BLOB_CHECK, "Deny"),
+	("MG-1027", "mixed@alice", "folder@alice", FileCreate, "Deny"),
+	("MG-1028", "mixed@alice", "tenant-blob-d-active@alice", FileGet, "Allow"),
+	("MG-1029", "mixed@alice", "folder-blob-p-active@alice", BLOB_CHECK, "Allow"),
+	("MG-1030", "mixed@alice", "tenant-blob-d-active@alice", FileListQ(MAIN_ROOT), "Present"),
+	("MG-1031", "mixed@alice", CF_FILE, FileGet, "Deny"),
+	("MG-1032", "mixed@alice", "", CHANGES_MAIN, "Allow"),
+	("MG-1033", "mixed@alice", "", CHANGES_CF, "Deny"),
+	("MG-1034", "mixed@alice", "", Call("POST", "/api/files", MAIN_CREATE), "Allow"),
+	// `mkey-multi@club` (m-leader's member key) = club canonical folder R + `folder-blob-p` W.
+	("MG-1035", "mkey-multi@club", "folderchild-blob-d-active@club", FileGet, "Allow"),
+	("MG-1036", "mkey-multi@club", "folder-blob-d-active@club", BLOB_CHECK, "Deny"),
+	("MG-1037", "mkey-multi@club", "folder-blob-p-active@club", BLOB_CHECK, "Allow"),
+	("MG-1038", "mkey-multi@club", "tenant-blob-d-active@club", FileGet, "Deny"),
 	// QR device pairing: init is public, a blank device name is refused, an unknown session's
 	// poll holds nothing. The session-id routes (details, respond, the secret-gated poll) are
 	// `management_flows::qr_pair_gate` / `qr_pair_approve`.
@@ -3226,12 +3338,178 @@ pub const MG: &[Row] = &[
 	("MG-879", "owner@alice", "", Get("/api/actions/verify"), "405"),
 	("MG-880", "owner@alice", "", Call("DELETE", "/api/actions/verify", ""), "405"),
 	("MG-881", "owner@alice", "", Call("DELETE", "/api/auth/passkeys/challenge", ""), "405"),
+	// Member-bound keys: a community leader's own scoped key, acting as them. Mint and list.
+	("MG-975", "m_leader@club", "", MKEY_MINT, "Allow"),
+	("MG-976", "m_leader@club", "", Get("/api/auth/member-api-keys"), "Allow"),
+	// The key acts as m-leader: files, an upload to the main drive.
+	("MG-977", "mkey-leader@club", "", Get("/api/files"), "Allow"),
+	(
+		"MG-978",
+		"mkey-leader@club",
+		"",
+		Call("POST", "/api/uploads/standard?name=zqm-mkey.txt", "zqm"),
+		"Allow",
+	),
+	// Mint refused below leader, to non-members, to credentials that are not a member's
+	// session, to the account (its route is `/api/auth/api-keys`) and to SADM.
+	("MG-979", "m_moderator@club", "", MKEY_MINT, "Deny"),
+	("MG-980", "m_contributor@club", "", MKEY_MINT, "Deny"),
+	("MG-981", "m_follower@club", "", MKEY_MINT, "Deny"),
+	("MG-982", "stranger@club", "", MKEY_MINT, "Deny"),
+	("MG-983", "anon@club", "", MKEY_MINT, "Deny"),
+	("MG-984", "sharelink-r@club", "", MKEY_MINT, "Deny"),
+	("MG-985", "idp-ident@club", "", MKEY_MINT, "Deny"),
+	("MG-986", "owner@club", "", MKEY_MINT, "Deny"),
+	("MG-987", "sadm-visit@alice", "", MKEY_MINT, "Deny"),
+	("MG-988", "mkey-leader@club", "", MKEY_MINT, "Deny"),
+	("MG-989", "hatted@club", "", MKEY_MINT, "Deny"),
+	("MG-990", "apikey-unscoped@club", "", MKEY_MINT, "Deny"),
+	// The scope is mandatory: one file or drive entry, no capability, no remote or apkg scope.
+	("MG-991", "m_leader@club", "", Call("POST", "/api/auth/member-api-keys", "{}"), "400"),
+	("MG-992", "m_leader@club", "", mkey_mint!("carddav:read"), "400"),
+	("MG-993", "m_leader@club", "", mkey_mint!("rfile:peer.test:f1~zqm-remote:R"), "400"),
+	("MG-994", "m_leader@club", "", mkey_mint!("apkg:publish"), "400"),
+	("MG-995", "m_leader@club", "", mkey_mint!("file:*:W,notifications:read"), "400"),
+	// The key is no account credential and no session: account keys, settings, actions and
+	// the proxy-token broker are all out of its scope.
+	("MG-996", "mkey-leader@club", "", Get("/api/auth/api-keys"), "Deny"),
+	("MG-997", "mkey-leader@club", "", Get("/api/settings"), "Deny"),
+	("MG-998", "mkey-leader@club", "", Call("POST", "/api/actions", r#"{"type":"POST"}"#), "Deny"),
+	("MG-999", "mkey-leader@club", "", Call("POST", "/api/auth/proxy-token", "{}"), "Deny"),
+	("MG-1000", "mkey-leader@club", "", Get("/api/auth/member-api-keys"), "Deny"),
+	// Tenant-bound: club's key on alice's host.
+	("MG-1001", "mkey-leader@alice", "", Get("/api/files"), "Deny"),
+	// A folder key reaches inside its folder only.
+	("MG-1002", "mkey-folder@club", "folderchild-blob-d-active@club", FILE_META, "Allow"),
+	("MG-1003", "mkey-folder@club", "tenant-blob-d-active@club", FILE_META, "Deny"),
+	// Delete: only the caller's own member keys (key 6 is the account's), and only by a leader.
+	("MG-1004", "m_leader@club", "", Call("DELETE", "/api/auth/member-api-keys/6", ""), "Deny"),
+	("MG-1005", "m_moderator@club", "", Call("DELETE", "/api/auth/member-api-keys/14", ""), "Deny"),
+	// List and delete refuse credentials that carry the tenant's id_tag without being a member.
+	("MG-1006", "sharelink-r@club", "", Get("/api/auth/member-api-keys"), "Deny"),
+	("MG-1007", "idp-ident@club", "", Get("/api/auth/member-api-keys"), "Deny"),
+	("MG-1008", "sharelink-r@club", "", Call("DELETE", "/api/auth/member-api-keys/14", ""), "Deny"),
+	("MG-1009", "idp-ident@club", "", Call("DELETE", "/api/auth/member-api-keys/14", ""), "Deny"),
+	// A member key carries no DAV capability.
+	("MG-1010", "mkey-leader@club", "", CallBasic("PROPFIND", DAV_AB, ""), "Deny"),
+	// Community-owned keys: all four routes refuse a moderator, a plain member and a guest
+	// (the leader check runs before the body is read).
+	("MG-1039", "m_moderator@club", "", CKEY_MINT, "Deny"),
+	("MG-1040", "m_moderator@club", "", Get(MKEYS), "Deny"),
+	("MG-1041", "m_moderator@club", "", CKEY_PATCH, "Deny"),
+	("MG-1042", "m_moderator@club", "", CKEY_DELETE, "Deny"),
+	("MG-1043", "m_follower@club", "", CKEY_MINT, "Deny"),
+	("MG-1044", "m_follower@club", "", Get(MKEYS), "Deny"),
+	("MG-1045", "m_follower@club", "", CKEY_PATCH, "Deny"),
+	("MG-1046", "m_follower@club", "", CKEY_DELETE, "Deny"),
+	("MG-1047", "stranger@club", "", CKEY_MINT, "Deny"),
+	("MG-1048", "stranger@club", "", Get(MKEYS), "Deny"),
+	("MG-1049", "stranger@club", "", CKEY_PATCH, "Deny"),
+	("MG-1050", "stranger@club", "", CKEY_DELETE, "Deny"),
+	// A community key is always scoped (file or drive entries, no capability, no `file:*`) and
+	// expires within a year; an unknown owner is refused.
+	("MG-1051", "m_leader@club", "", Call("POST", MKEYS, r#"{"owner":"community"}"#), "400"),
+	("MG-1052", "m_leader@club", "", Call("POST", MKEYS, r#"{"owner":"nobody"}"#), "400"),
+	(
+		"MG-1053",
+		"m_leader@club",
+		"",
+		Call("POST", MKEYS, r#"{"owner":"community","scopes":"file:__root__:R"}"#),
+		"400",
+	),
+	("MG-1054", "m_leader@club", "", CKEY_MINT, "400"),
+	("MG-1055", "m_leader@club", "", ckey_mint!("file:*:R", "2099-01-01T00:00:00Z"), "400"),
+	("MG-1056", "m_leader@club", "", ckey_mint!("caldav:read", "2099-01-01T00:00:00Z"), "400"),
+	(
+		"MG-1057",
+		"m_leader@club",
+		"",
+		ckey_mint!("file:__root__:R,caldav:read", "2099-01-01T00:00:00Z"),
+		"400",
+	),
+	// The keys act as club, within their scope: the main drive read-only, one folder.
+	("MG-1058", "ckey-drive@club", "", Get("/api/files"), "Allow"),
+	(
+		"MG-1059",
+		"ckey-drive@club",
+		"",
+		Call("POST", "/api/uploads/standard?name=zqm-ckey.txt", "zqm"),
+		"Deny",
+	),
+	("MG-1060", "ckey-folder@club", "folderchild-blob-d-active@club", FILE_META, "Allow"),
+	("MG-1061", "ckey-folder@club", "tenant-blob-d-active@club", FILE_META, "Deny"),
+	// A scopeless community key (adapter-seeded) fails closed at use.
+	("MG-1062", "ckey-unscoped@club", "", Get("/api/files"), "Deny"),
+	// No session, no account credential: key management, account keys and settings are out.
+	("MG-1063", "ckey-drive@club", "", Get(MKEYS), "Deny"),
+	("MG-1064", "ckey-drive@club", "", Get("/api/auth/api-keys"), "Deny"),
+	("MG-1065", "ckey-drive@club", "", Get("/api/settings"), "Deny"),
+	// Roll and per-key audit: gated like PATCH (leader only).
+	("MG-1066", "m_moderator@club", "", CKEY_ROLL, "Deny"),
+	("MG-1067", "m_moderator@club", "", CKEY_AUDIT, "Deny"),
+	("MG-1068", "m_follower@club", "", CKEY_ROLL, "Deny"),
+	("MG-1069", "m_follower@club", "", CKEY_AUDIT, "Deny"),
+	("MG-1070", "stranger@club", "", CKEY_ROLL, "Deny"),
+	("MG-1071", "stranger@club", "", CKEY_AUDIT, "Deny"),
+	("MG-1072", "m_leader@club", "", CKEY_AUDIT, "Allow"),
+	("MG-1073", "ckey-drive@club", "", CKEY_AUDIT, "Deny"),
+	// The owner routes edit only the account's own keys: member key 14, community key 19.
+	(
+		"MG-1078",
+		"owner@club",
+		"",
+		Call("PATCH", "/api/auth/api-keys/14", r#"{"name":"zqm"}"#),
+		"403",
+	),
+	(
+		"MG-1079",
+		"owner@club",
+		"",
+		Call("PATCH", "/api/auth/api-keys/19", r#"{"name":"zqm"}"#),
+		"403",
+	),
+	// `bulk` is for the account's own keys; an unknown tier is refused everywhere.
+	("MG-1080", "m_leader@club", "", MKEY_BULK, "403"),
+	(
+		"MG-1081",
+		"m_leader@club",
+		"",
+		Call("POST", MKEYS, r#"{"scopes":"file:*:W","rateTier":"turbo"}"#),
+		"400",
+	),
+	("MG-1082", "m_leader@club", "", Call("PATCH", CKEY_19, r#"{"rateTier":"bulk"}"#), "403"),
+	("MG-1083", "m_moderator@club", "", MKEY_BULK, "Deny"),
+	(
+		"MG-1084",
+		"apikey-file@alice",
+		"",
+		Call("PATCH", "/api/auth/api-keys/2", r#"{"rateTier":"bulk"}"#),
+		"Deny",
+	),
+	(
+		"MG-1085",
+		"owner@alice",
+		"",
+		Call(
+			"POST",
+			"/api/auth/api-keys",
+			r#"{"name":"zqm-tier","scopes":"file:__root__:R","rateTier":"turbo"}"#,
+		),
+		"400",
+	),
 ];
+
+/// A member key asking for the `bulk` tier.
+const MKEY_BULK: Route = Call("POST", MKEYS, r#"{"scopes":"file:*:W","rateTier":"bulk"}"#);
+const CKEY_19: &str = "/api/auth/member-api-keys/19";
 
 /// Placement targets: a parent / root that does not exist, alice's Direct canonical folder.
 const MOVE_TO_MISSING: Route = Call("PATCH", "/api/files/{entry}", r#"{"parentId":"zqm-missing"}"#);
 const MOVE_TO_FOLDER: Route =
 	Call("PATCH", "/api/files/{entry}", r#"{"parentId":"f1~zqm-alice-folder-blob-d-active"}"#);
+/// Into alice's public folder `folder-blob-p-active` (the read-only root of `multi@alice`).
+const MOVE_TO_P_FOLDER: Route =
+	Call("PATCH", "/api/files/{entry}", r#"{"parentId":"f1~zqm-alice-folder-blob-p-active"}"#);
 const RESTORE_TO_MISSING: Route =
 	Call("POST", "/api/files/{entry}/restore", r#"{"parentId":"zqm-missing"}"#);
 const RESTORE_TO_FOLDER: Route = Call(
@@ -3454,12 +3732,14 @@ const OWNER_CRED_ROUTES: &[(&str, Route)] = &[
 	("MG-503", Call("POST", "/api/auth/totp/enroll", r#"{"password":"zqm"}"#)),
 	("MG-504", Call("POST", "/api/auth/totp/confirm", r#"{"code":"123456"}"#)),
 	("MG-505", Call("DELETE", "/api/auth/totp", r#"{"code":"123456"}"#)),
-	// In `session()`, gated by `is_tenant_account` inside the handler.
+	// In `session()`, gated by `is_tenant_self` inside the handler.
 	("MG-506", Get("/api/auth/audit")),
+	("MG-1076", API_KEY_ROLL),
+	("MG-1077", Get("/api/auth/audit?keyId=1")),
 ];
 
-/// SADM visiting alice is not here: `require_tenant_self` admits it to the key and passkey
-/// routes; only the TOTP and audit handlers refuse it (MG-531..535).
+/// SADM visiting alice is refused too (`require_tenant_self`); its TOTP and audit rows are
+/// MG-531..535.
 const OWNER_CRED_DENIED: &[&str] = &[
 	"stranger@alice",
 	"sharelink-r@alice",
@@ -3470,6 +3750,8 @@ const OWNER_CRED_DENIED: &[&str] = &[
 	"apkg-publish@alice",
 	"apikey-dav@alice",
 	"owner-scoped-r@alice",
+	"sadm-visit@alice",
+	"mkey-leader@alice",
 ];
 
 /// Signing keys and data export (`owner_credentials()`, `data_export()`: `require_tenant_self`),
@@ -4001,6 +4283,26 @@ pub const CH: &[Row] = &[
 	// A deleted or unknown room has no roster to show, even to the tenant.
 	("CH-129", "owner@club", "", ChanMembers("gone"), "Deny"),
 	("CH-130", "owner@club", "", ChanMembers("zqm-nope"), "Deny"),
+	// `messages:post:~open-contrib` keys (22, 23): MSG into the listed room only. `Allow*`: past
+	// the gate; the stored action and its `via` are `management_flows::post_key_via`.
+	("CH-153", "mkey-post@club", "", MSG_OC, "Allow*"),
+	("CH-154", "mkey-post@club", "", MSG_MODS, "Deny"),
+	("CH-155", "mkey-post@club", "", MSG_CW, "Deny"),
+	("CH-156", "mkey-post@club", "", POST_OC, "Deny"),
+	// A reply takes its parent's room: `mods` is not listed.
+	("CH-157", "mkey-post@club", MODS_POST, ActCreate, "Deny"),
+	("CH-158", "mkey-post@club", "", Get("/api/channels"), "Allow"),
+	("CH-159", "mkey-post@club", OC_FILE, FileGet, "Deny"),
+	// Search is outside a post-only scope: `optional_auth` steps the key down to a guest (not a
+	// 403), so the room's file is no hit.
+	("CH-160", "mkey-post@club", OC_FILE, Search, "Absent"),
+	("CH-161", "ckey-post@club", "", MSG_OC, "Allow*"),
+	("CH-162", "ckey-post@club", "", MSG_MODS, "Deny"),
+	("CH-163", "ckey-post@club", "", POST_OC, "Deny"),
+	("CH-164", "ckey-post@club", OC_FILE, Search, "Absent"),
+	// Keys without post entries post nothing.
+	("CH-165", "mkey-leader@club", "", MSG_OC, "Deny"),
+	("CH-166", "ckey-folder@club", "", MSG_OC, "Deny"),
 ];
 
 /// Room creation with club's `room.create_role` lowered to `supporter`: any member role may

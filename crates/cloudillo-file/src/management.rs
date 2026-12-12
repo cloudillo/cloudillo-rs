@@ -218,10 +218,11 @@ async fn check_move_target(
 	parent: Option<&str>,
 	channel: Option<&str>,
 ) -> ClResult<()> {
-	// A drive scope narrows the unscoped subject: the impostor test runs on that form, and
-	// `resolve_child_channel` confines a root target to a scoped drive.
+	// Drive entries narrow the unscoped subject: the impostor test runs on that form, and
+	// `resolve_child_channel` confines a root target to a scoped drive. The destination resolves
+	// like any create (`check_scope_allows_create_in`: a W root it is in, else a W drive).
 	let unscoped;
-	let gate = if file_access::drive_scope(auth.scope.as_deref()).is_some() {
+	let gate = if file_access::has_drive_entry(auth.scope.as_deref()) {
 		unscoped = file_access::unscoped_auth(auth);
 		&unscoped
 	} else {
@@ -802,12 +803,18 @@ pub async fn duplicate_file(
 	// `check_file_access` resolved both, returning the scope's own level for
 	// a covered file and AccessDenied otherwise. An unscoped caller needs only read
 	// here; creation is gated by `check_perm_create("file", "create")` on the route.
-	// A drive-scoped caller is the unscoped subject narrowed: read on the source, like it.
-	if auth.scope.is_some()
-		&& file_access::drive_scope(auth.scope.as_deref()).is_none()
+	// A source reached through a drive entry is the unscoped subject narrowed: read, like it.
+	// One reached through a file root needs that root at W, whatever else the list holds.
+	if let Some(scope) = auth.scope.as_deref()
 		&& !access.access_level.can_write()
 	{
-		return Err(Error::PermissionDenied);
+		let set = cloudillo_types::types::ScopeSet::parse(scope).ok_or(Error::PermissionDenied)?;
+		let file = file_access::FileRef::from_view(&access.file_view, &tenant_id_tag);
+		match file_access::scope_resolve(&app, tn_id, &tenant_id_tag, &set, &file).await? {
+			file_access::ScopeMatch::Drive { .. } => {}
+			file_access::ScopeMatch::Root { level, .. } if level.can_write() => {}
+			_ => return Err(Error::PermissionDenied),
+		}
 	}
 	// History may hold content a later overwrite deliberately removed: copying a version needs
 	// write access, and a scoped caller the lifecycle rule (`CopyInto`, below).
@@ -966,6 +973,7 @@ pub async fn duplicate_file(
 				parent_id,
 				owner_tag: Some(auth.id_tag.clone()),
 				saved_by: auth.holder_tag().map(Into::into),
+				saved_via: crate::handler::saved_via(&auth),
 				content_type: file.content_type.unwrap_or_else(|| "application/json".into()),
 				file_name: new_file_name.into(),
 				file_tp: file.file_tp,

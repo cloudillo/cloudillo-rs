@@ -82,7 +82,7 @@ use cloudillo_profile::perm::check_perm_profile;
 ///
 /// The `/api/profiles/batch` route's one non-public field, `badges` (it reveals the tenant's own community
 /// memberships), is filled by the handler only for the tenant account itself
-/// (`abac::is_tenant_account`), so a scoped token admitted here never receives it.
+/// (`abac::is_tenant_self`), so a scoped token admitted here never receives it.
 fn public_data_tables() -> Router<App> {
 	Router::new().merge(tables::profile::batch())
 }
@@ -103,8 +103,10 @@ pub(super) fn init(app: App) -> Router<App> {
 		.merge(
 			tables::auth::owner_credentials().layer(middleware::from_fn(require_tenant_self)),
 		)
-		// The tenant's whole data set: the account itself only (the handlers also refuse a
-		// visiting SADM, who has `/api/admin/tenants/{id_tag}/export`).
+		// Member-bound keys: a community leader's own scoped keys, acting as them.
+		.merge(tables::auth::member_credentials().layer(middleware::from_fn(require_leader)))
+		// The tenant's whole data set: the account itself only (SADM has
+		// `/api/admin/tenants/{id_tag}/export`).
 		.merge(tables::file::data_export().layer(middleware::from_fn(require_tenant_self)))
 		.merge(
 			tables::auth::owner_totp()

@@ -54,6 +54,8 @@ pub struct AdminAuditQuery {
 	pub event: Option<String>,
 	pub actor_id_tag: Option<String>,
 	pub outcome: Option<String>,
+	/// Only rows whose `details.keyId` is this API key
+	pub key_id: Option<i64>,
 	pub limit: Option<u32>,
 	/// Opaque cursor: the previous page's `next`
 	pub cursor: Option<String>,
@@ -73,6 +75,7 @@ async fn to_query(app: &App, q: AdminAuditQuery) -> ClResult<AuditQuery> {
 		category: q.category,
 		event: q.event,
 		outcome: q.outcome,
+		key_id: q.key_id,
 		limit: q.limit,
 		cursor: q.cursor,
 	};

@@ -22,7 +22,7 @@ use crate::fixture::{
 	ADMIN, ALICE, CLUB, PASSWORD, RemoteId, Remotes, TRASH, Tenants, call, find_str, prof,
 	query_body, remote, req, sign,
 };
-use crate::objects::{ApiKeys, Obj, canon_folder, canon_root};
+use crate::objects::{ApiKeys, Obj, POST_SCOPE, canon_folder, canon_root};
 
 pub struct Subject {
 	pub name: String,
@@ -328,8 +328,8 @@ pub async fn mint_subjects(
 	facts.scope = Some(scope);
 	m.add("sadm-scoped@admin", ADMIN, tok, facts);
 	// SADM on alice's host. No route mints this (a session's roles come from the host
-	// tenant), so it is signed directly: `require_tenant_self` admits it, while the TOTP and
-	// audit handlers' `is_tenant_account` must not.
+	// tenant), so it is signed directly. SADM has no power inside a tenant it is not:
+	// `require_tenant_self` refuses it.
 	let claims = AccessToken {
 		iss: ALICE,
 		sub: Some(ADMIN),
@@ -693,6 +693,57 @@ pub async fn mint_subjects(
 	] {
 		m.add(name, ALICE, Some(key.clone()), key_facts(Some(scope), None));
 	}
+	// Multi-entry keys (16, 17): two disjoint folder roots (W and R); the main drive (W) with a
+	// read-only root inside it. Curated rows only: `mixed` carries a drive entry the oracle does
+	// not model.
+	m.add("multi@alice", ALICE, Some(keys.multi.clone()), key_facts(Some(&keys.multi_scope), None));
+	m.add("mixed@alice", ALICE, Some(keys.mixed.clone()), key_facts(Some(&keys.mixed_scope), None));
+
+	// club member keys acting as m-leader (live `leader` re-read on each use). Curated rows
+	// only, like the drive keys. The second is presented on alice's host too: tenant mismatch.
+	let mkey = |scope: &str, hostile| SubjectFacts {
+		id_tag: Some(r.m_leader.id_tag.clone()),
+		kind: CredKind::ApiKey,
+		relation: Relation::Member,
+		roles: vec!["leader".into()],
+		scope: Some(scope.into()),
+		hostile,
+		..Default::default()
+	};
+	// A member key is never exchanged for an access token (expected Deny): a JWT would freeze
+	// the member's roles, which direct key use re-reads.
+	m.post(
+		"xchg-mkey-leader@club",
+		CLUB,
+		&format!("/api/auth/access-token?apiKey={}", keys.member_all),
+		None,
+	)
+	.await;
+	m.add("mkey-leader@club", CLUB, Some(keys.member_all.clone()), mkey("file:*:W", None));
+	let folder = mkey(&keys.member_folder_scope, None);
+	m.add("mkey-folder@club", CLUB, Some(keys.member_folder.clone()), folder);
+	// Two roots (key 18): club's canonical folder R, `folder-blob-p-active` W.
+	let multi = mkey(&keys.member_multi_scope, None);
+	m.add("mkey-multi@club", CLUB, Some(keys.member_multi.clone()), multi);
+	let xtenant = mkey("file:*:W", Some(Hostile::CrossTenant));
+	m.add("mkey-leader@alice", ALICE, Some(keys.member_all.clone()), xtenant);
+	// club community-owned keys (19..21): they act as club itself, whoever minted them. Curated
+	// rows only, like the member keys. `ckey-unscoped` has no scope: refused at use.
+	let ckey =
+		|scope: Option<&str>| SubjectFacts { id_tag: Some(CLUB.into()), ..key_facts(scope, None) };
+	let folder = ckey(Some(&keys.community_folder_scope));
+	m.add("ckey-folder@club", CLUB, Some(keys.community_folder.clone()), folder);
+	m.add(
+		"ckey-drive@club",
+		CLUB,
+		Some(keys.community_drive.clone()),
+		ckey(Some("file:__root__:R")),
+	);
+	m.add("ckey-unscoped@club", CLUB, Some(keys.community_unscoped.clone()), ckey(None));
+	// Post-only keys (22, 23): MSG into `~open-contrib` only. Curated rows only.
+	let mpost = mkey(POST_SCOPE, None);
+	m.add("mkey-post@club", CLUB, Some(keys.member_post.clone()), mpost);
+	m.add("ckey-post@club", CLUB, Some(keys.community_post.clone()), ckey(Some(POST_SCOPE)));
 
 	edge_mints(&mut m, &r.hatted, keys, &aprv, alice_owner.as_deref()).await;
 

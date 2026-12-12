@@ -559,7 +559,7 @@ pub(crate) async fn list(
 		pi.name as issuer_name, pi.profile_pic as issuer_profile_pic, pi.type as issuer_type,
 		a.audience, pa.name as audience_name, pa.profile_pic as audience_profile_pic, pa.type as audience_type,
 		a.subject, ps.id_tag as subject_id_tag, ps.name as subject_name, ps.profile_pic as subject_profile_pic, ps.type as subject_type,
-		a.hat_tag, a.channel, ph.name as hat_name, ph.profile_pic as hat_profile_pic,
+		a.hat_tag, a.via, a.channel, ph.name as hat_name, ph.profile_pic as hat_profile_pic,
 		a.content, a.created_at, a.received_at, a.expires_at,
 		own.sub_type as own_reaction,
 		a.attachments, a.status, a.reactions, a.comments, a.comments_ts, a.reposts, a.visibility, a.flags, a.x, a.delivery_error, ",
@@ -811,6 +811,7 @@ pub(crate) async fn list(
 				None => None,
 			},
 			hat: hat_info(&row)?,
+			via: row.try_get("via").ok().flatten(),
 			channel: row.try_get("channel").ok().flatten(),
 			// Hydrated below for REPOST rows.
 			subject_action: None,
@@ -976,8 +977,8 @@ pub(crate) async fn create(
 	// ALTER without a default (SQLite forbids a non-constant default there), so
 	// the default only exists on fresh DBs. See schema migration 36.
 	let res = sqlx::query(
-		"INSERT INTO actions (tn_id, action_id, key, type, sub_type, parent_id, root_id, issuer_tag, audience, subject, content, created_at, received_at, expires_at, attachments, status, visibility, flags, x, hat_tag, channel)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch(), ?, ?, ?, ?, ?, ?, ?, ?) RETURNING a_id"
+		"INSERT INTO actions (tn_id, action_id, key, type, sub_type, parent_id, root_id, issuer_tag, audience, subject, content, created_at, received_at, expires_at, attachments, status, visibility, flags, x, hat_tag, via, channel)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch(), ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING a_id"
 	)
 		.bind(tn_id.0)
 		.bind(if action.action_id.is_empty() { None } else { Some(action.action_id) })
@@ -998,6 +999,7 @@ pub(crate) async fn create(
 		.bind(action.flags)
 		.bind(x_json)
 		.bind(action.hat_tag.map(|h| normalize_id_tag(h).into_owned()))
+		.bind(action.via)
 		.bind(action.channel)
 		.fetch_one(&mut *tx)
 		.await
@@ -1317,7 +1319,7 @@ pub(crate) async fn get_by_key(
 	tn_id: TnId,
 	action_key: &str,
 ) -> ClResult<Option<Action<Box<str>>>> {
-	let res = sqlx::query("SELECT action_id, type, sub_type, issuer_tag, parent_id, root_id, audience, content, attachments, subject, created_at, expires_at, visibility, flags, x, hat_tag, channel
+	let res = sqlx::query("SELECT action_id, type, sub_type, issuer_tag, parent_id, root_id, audience, content, attachments, subject, created_at, expires_at, visibility, flags, x, hat_tag, via, channel
 		FROM actions WHERE tn_id=? AND key=? AND coalesce(status, 'A') NOT IN ('D', 'X')
 		ORDER BY a_id DESC LIMIT 1")
 		.bind(tn_id.0)
@@ -1355,6 +1357,7 @@ pub(crate) async fn get_by_key(
 					.flatten()
 					.and_then(|s| serde_json::from_str(&s).ok()),
 				hat_tag: row.try_get("hat_tag").ok().flatten(),
+				via: row.try_get("via").ok().flatten(),
 				channel: row.try_get("channel").ok().flatten(),
 			}))
 		}
@@ -1672,7 +1675,7 @@ pub(crate) async fn get(
 			pi.name as issuer_name, pi.profile_pic as issuer_profile_pic, pi.type as issuer_type,
 			a.audience, pa.name as audience_name, pa.profile_pic as audience_profile_pic, pa.type as audience_type,
 			a.subject, ps.id_tag as subject_id_tag, ps.name as subject_name, ps.profile_pic as subject_profile_pic, ps.type as subject_type,
-			a.hat_tag, a.channel, ph.name as hat_name, ph.profile_pic as hat_profile_pic,
+			a.hat_tag, a.via, a.channel, ph.name as hat_name, ph.profile_pic as hat_profile_pic,
 			a.content, a.created_at, a.received_at, a.expires_at,
 			a.attachments, a.status, a.reactions, a.comments, a.comments_ts, a.reposts, a.visibility, a.flags, a.x, a.delivery_error, ",
 			crate::reader_state::rs_cols!("rs"),
@@ -1698,7 +1701,7 @@ pub(crate) async fn get(
 			pi.name as issuer_name, pi.profile_pic as issuer_profile_pic, pi.type as issuer_type,
 			a.audience, pa.name as audience_name, pa.profile_pic as audience_profile_pic, pa.type as audience_type,
 			a.subject, ps.id_tag as subject_id_tag, ps.name as subject_name, ps.profile_pic as subject_profile_pic, ps.type as subject_type,
-			a.hat_tag, a.channel, ph.name as hat_name, ph.profile_pic as hat_profile_pic,
+			a.hat_tag, a.via, a.channel, ph.name as hat_name, ph.profile_pic as hat_profile_pic,
 			a.content, a.created_at, a.received_at, a.expires_at,
 			a.attachments, a.status, a.reactions, a.comments, a.comments_ts, a.reposts, a.visibility, a.flags, a.x, a.delivery_error, ",
 			crate::reader_state::rs_cols!("rs"),
@@ -1903,6 +1906,7 @@ pub(crate) async fn get(
 		},
 		// Hydrated below for REPOST rows (see post-construction embed).
 		hat: hat_info(&row)?,
+		via: row.try_get("via").ok().flatten(),
 		channel: row.try_get("channel").ok().flatten(),
 		subject_action: None,
 		content: content_text(&row).db()?.and_then(|s| serde_json::from_str(&s).ok()),

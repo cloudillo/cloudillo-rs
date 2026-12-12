@@ -59,6 +59,7 @@ pub(crate) async fn validate_access_token(
 		hat: token_data.claims.h,
 		exp: Some(token_data.claims.exp),
 		auth_time,
+		api_key: None,
 	})
 }
 
@@ -499,6 +500,7 @@ pub(crate) async fn create_action_token(
 		v: action.visibility,
 		nonce: None, // PoW nonce is added by clients, not server
 		h: action.hat,
+		via: action.via,
 		ch: action.channel,
 		crit: None,
 	};

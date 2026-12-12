@@ -60,6 +60,11 @@ pub struct ActionToken {
 	/// Hat - id_tag of the community whose role the issuer acts in (relayed and endorsed by it).
 	pub h: Option<Box<str>>,
 
+	/// Via - `"api"` when the issuer posted through an access key (the key's name is not sent).
+	/// Stamped by the issuing server only; never in `crit`, so older receivers ignore it.
+	/// Inbound values other than `"api"` are refused.
+	pub via: Option<Box<str>>,
+
 	/// Channel - absolute `@tenant~name` of the room the action belongs to.
 	pub ch: Option<Box<str>>,
 
@@ -184,6 +189,41 @@ pub struct AuthCtx {
 	/// no session: it carries "now" on every use. `None` for synthetic contexts; session-age
 	/// checks treat that as epoch, i.e. stale.
 	pub auth_time: Option<Timestamp>,
+	/// The `cl_` API key this request was made with. Set only by [`AuthCtx::from_api_key`];
+	/// `None` for every other credential, including an access token exchanged from a key.
+	pub api_key: Option<ApiKeyRef>,
+}
+
+/// Rate-limit tier of an API key (`api_keys.rate_tier`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateTier {
+	Normal,
+	Bulk,
+}
+
+impl RateTier {
+	pub fn parse(s: &str) -> Option<Self> {
+		match s {
+			"normal" => Some(Self::Normal),
+			"bulk" => Some(Self::Bulk),
+			_ => None,
+		}
+	}
+
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Normal => "normal",
+			Self::Bulk => "bulk",
+		}
+	}
+}
+
+/// Identity of the API key behind a request ([`AuthCtx::api_key`]).
+#[derive(Clone, Debug)]
+pub struct ApiKeyRef {
+	pub key_id: i64,
+	pub name: Option<Box<str>>,
+	pub tier: RateTier,
 }
 
 impl AuthCtx {
@@ -199,6 +239,43 @@ impl AuthCtx {
 			hat: None,
 			exp: None,
 			auth_time: None,
+			api_key: None,
+		}
+	}
+
+	/// A named, unscoped, non-anonymous subject with no hat, expiry, session time or key.
+	/// Synthetic contexts and tests; spread it (`..AuthCtx::subject(..)`) for anything else.
+	pub fn subject(tn_id: TnId, id_tag: &str, roles: Box<[Box<str>]>) -> Self {
+		Self {
+			tn_id,
+			id_tag: id_tag.into(),
+			roles,
+			scope: None,
+			anonymous: false,
+			hat: None,
+			exp: None,
+			auth_time: None,
+			api_key: None,
+		}
+	}
+
+	/// The one mapping from a validated `cl_` key (bearer, query, DAV Basic). An unknown
+	/// `rate_tier` falls back to `Normal`.
+	pub fn from_api_key(v: ApiKeyValidation) -> Self {
+		Self {
+			tn_id: v.tn_id,
+			id_tag: v.id_tag,
+			roles: v.roles.map(|r| crate::utils::parse_roles(&r)).unwrap_or_default(),
+			scope: v.scopes,
+			anonymous: false,
+			hat: None,
+			exp: None,
+			auth_time: v.auth_time,
+			api_key: Some(ApiKeyRef {
+				key_id: v.key_id,
+				name: v.name,
+				tier: RateTier::parse(&v.rate_tier).unwrap_or(RateTier::Normal),
+			}),
 		}
 	}
 
@@ -360,6 +437,8 @@ pub struct AuditQuery {
 	pub event_prefix: Option<Box<str>>,
 	pub actor: Option<Box<str>>,
 	pub outcome: Option<Box<str>>,
+	/// Rows whose `details.keyId` is this API key
+	pub key_id: Option<i64>,
 	pub limit: Option<u32>,
 	pub cursor: Option<i64>,
 }
@@ -405,19 +484,51 @@ pub struct ApiKeyInfo {
 	pub expires_at: Option<ApiTime>,
 	pub last_used_at: Option<ApiTime>,
 	pub created_at: ApiTime,
+	/// The member a member-bound key acts as; `None` for the tenant account's own key.
+	pub sub: Option<Box<str>>,
+	/// `api_keys.kind`: `'user'`, [`API_KEY_KIND_REMEMBER`] or [`API_KEY_KIND_COMMUNITY`].
+	pub kind: Box<str>,
+	/// The id_tag that minted a member-bound or community-owned key.
+	pub created_by: Option<Box<str>>,
+	/// Client IP of the last recorded use (written at most once per 60s, see `touch_api_key`).
+	pub last_used_ip: Option<Box<str>>,
+	/// `api_keys.rate_tier`: `'normal'` or `'bulk'` (see [`RateTier`]).
+	pub rate_tier: Box<str>,
+}
+
+/// Which keys `AuthAdapter::list_api_keys` returns
+#[derive(Debug, Clone, Copy)]
+pub enum ApiKeyListFilter<'a> {
+	/// Every key of the tenant
+	All,
+	/// A community leader's view: their own member-bound keys plus every community-owned key
+	/// (`sub = x OR kind = 'community'`)
+	Leader(&'a str),
 }
 
 /// Options for creating an API key
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct CreateApiKeyOptions<'a> {
 	pub name: Option<&'a str>,
 	pub scopes: Option<&'a str>,
 	pub expires_at: Option<Timestamp>,
+	/// Member-bound key: acts as this member, with roles re-read live on each use.
+	pub sub: Option<&'a str>,
+	/// `api_keys.kind`; `None` stores the column default `'user'`.
+	pub kind: Option<&'a str>,
+	/// The id_tag minting a member-bound or community-owned key.
+	pub created_by: Option<&'a str>,
+	/// The key's rate bucket; `None` stores `normal`.
+	pub rate_tier: Option<RateTier>,
 }
 
 /// `api_keys.kind` of the keys `mint_remember_key` mints ("remember me" on login). Unlike
 /// user-created keys (`'user'`), they die with a password change/reset or "sign out everywhere".
 pub const API_KEY_KIND_REMEMBER: &str = "remember";
+
+/// `api_keys.kind` of a community-owned key: acts as the community account (`sub = NULL`),
+/// survives leadership changes and is always scoped.
+pub const API_KEY_KIND_COMMUNITY: &str = "community";
 
 /// Result of creating an API key (includes plaintext key shown only once)
 #[derive(Debug)]
@@ -436,6 +547,18 @@ pub struct ApiKeyValidation {
 	pub roles: Option<Box<str>>,
 	/// Always now: an API key is no session and is not bound to the minting session's login.
 	pub auth_time: Option<Timestamp>,
+	/// Set for a member-bound key: `id_tag` is this member and `roles` is `None` until the
+	/// caller resolves them from the member's live profile.
+	pub sub: Option<Box<str>>,
+	/// `api_keys.kind` of the key (`'user'`, `'remember'`, `'community'`).
+	pub kind: Box<str>,
+	/// `api_keys.name` of the key.
+	pub name: Option<Box<str>>,
+	/// `api_keys.rate_tier` (`'normal'` | `'bulk'`).
+	pub rate_tier: Box<str>,
+	/// `api_keys.last_used_at` / `last_used_ip` as read, so a fresh touch can be skipped.
+	pub last_used_at: Option<Timestamp>,
+	pub last_used_ip: Option<Box<str>>,
 }
 
 // Proxy site types
@@ -651,8 +774,16 @@ pub trait AuthAdapter: Debug + Send + Sync {
 		tn_id: TnId,
 		opts: CreateApiKeyOptions<'_>,
 	) -> ClResult<CreatedApiKey>;
+	/// Read-only: records nothing. Callers record the use with [`Self::touch_api_key`].
 	async fn validate_api_key(&self, key: &str) -> ClResult<ApiKeyValidation>;
-	async fn list_api_keys(&self, tn_id: TnId) -> ClResult<Vec<ApiKeyInfo>>;
+	/// Record a key's use (`last_used_at`, `last_used_ip`), coalesced to one write per key per
+	/// 60s unless the IP changed.
+	async fn touch_api_key(&self, key_id: i64, ip: Option<&str>) -> ClResult<()>;
+	async fn list_api_keys(
+		&self,
+		tn_id: TnId,
+		filter: ApiKeyListFilter<'_>,
+	) -> ClResult<Vec<ApiKeyInfo>>;
 	async fn read_api_key(&self, tn_id: TnId, key_id: i64) -> ClResult<ApiKeyInfo>;
 	async fn update_api_key(
 		&self,
@@ -661,8 +792,18 @@ pub trait AuthAdapter: Debug + Send + Sync {
 		name: Option<&str>,
 		scopes: Option<&str>,
 		expires_at: Option<Timestamp>,
+		// `None` keeps the current tier
+		rate_tier: Option<&str>,
 	) -> ClResult<ApiKeyInfo>;
 	async fn delete_api_key(&self, tn_id: TnId, key_id: i64) -> ClResult<()>;
+	/// Give a key a new secret (prefix and hash) on the same row; the old secret stops working at
+	/// once. `NotFound` for no such key.
+	async fn roll_api_key(&self, tn_id: TnId, key_id: i64) -> ClResult<CreatedApiKey>;
+	/// Keys of every tenant, except [`API_KEY_KIND_REMEMBER`] ones, expiring after now and at or
+	/// before `before` that were not warned about yet.
+	async fn list_api_keys_expiring(&self, before: Timestamp) -> ClResult<Vec<(TnId, ApiKeyInfo)>>;
+	/// Record the expiry warning for a key; cleared when an update moves its `expires_at`.
+	async fn mark_api_key_expiry_warned(&self, key_id: i64) -> ClResult<()>;
 	/// Set `api_keys.kind` (`'user'` by default; [`API_KEY_KIND_REMEMBER`] for remembered-device
 	/// keys). `NotFound` for no such key.
 	async fn set_api_key_kind(&self, tn_id: TnId, key_id: i64, kind: &str) -> ClResult<()>;

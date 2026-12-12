@@ -105,7 +105,7 @@ fn normalise_batch_tags(raw: &[String]) -> ClResult<Vec<String>> {
 /// **Exception, owner-only: `badges`.** Which badges this node verified and displays
 /// reveals the tenant's own community memberships (only badges from communities it is
 /// connected to or follows are shown), so `badges` is filled only for the tenant account
-/// itself ([`abac::is_tenant_account`] — not SADM, not a share-link or other scoped token,
+/// itself ([`abac::is_tenant_self`] — not SADM, not a share-link or other scoped token,
 /// which a bare `id_tag` comparison would admit). Every other caller gets it omitted.
 /// The tenant's own entry carries its shown badges too, read from its `BDG` actions, and is
 /// added from the tenant row when the tenant is not in its own `profiles` table.
@@ -140,7 +140,7 @@ pub async fn get_profiles_batch(
 		.collect();
 
 	// Owner-only (see the doc above).
-	if auth.as_ref().is_some_and(|a| abac::is_tenant_account(a, &tenant_id_tag)) {
+	if auth.as_ref().is_some_and(|a| abac::is_tenant_self(a, &tenant_id_tag)) {
 		crate::handler::attach_owner_badges(&app, tn_id, &tenant_id_tag, &tag_refs, &mut profiles)
 			.await?;
 	}

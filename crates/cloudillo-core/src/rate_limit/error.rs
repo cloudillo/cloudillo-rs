@@ -19,6 +19,9 @@ pub enum RateLimitError {
 		level: &'static str,
 		/// Time until limit resets
 		retry_after: Duration,
+		/// Short-term burst of the bucket, sent as `RateLimit-Policy: <burst>;w=1`
+		/// (set for per-key buckets only)
+		policy: Option<u32>,
 	},
 	/// Address is banned
 	Banned {
@@ -32,7 +35,7 @@ pub enum RateLimitError {
 impl std::fmt::Display for RateLimitError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
-			RateLimitError::RateLimited { level, retry_after } => {
+			RateLimitError::RateLimited { level, retry_after, .. } => {
 				write!(f, "Rate limited at {} level, retry after {:?}", level, retry_after)
 			}
 			RateLimitError::Banned { remaining } => {
@@ -54,7 +57,7 @@ impl std::error::Error for RateLimitError {}
 impl From<RateLimitError> for Error {
 	fn from(err: RateLimitError) -> Self {
 		match err {
-			RateLimitError::RateLimited { level, retry_after } => {
+			RateLimitError::RateLimited { level, retry_after, .. } => {
 				Error::RateLimited { level, retry_after_secs: retry_after.as_secs() }
 			}
 			RateLimitError::Banned { remaining } => {
@@ -69,13 +72,19 @@ impl From<RateLimitError> for Error {
 
 impl IntoResponse for RateLimitError {
 	fn into_response(self) -> Response {
-		let retry_after = match &self {
-			RateLimitError::RateLimited { retry_after, .. } => Some(retry_after.as_secs()),
-			_ => None,
+		let (retry_after, policy) = match &self {
+			RateLimitError::RateLimited { retry_after, policy, .. } => {
+				(Some(retry_after.as_secs()), *policy)
+			}
+			_ => (None, None),
 		};
 		let mut response = Error::from(self).into_response();
 		if let Some(Ok(val)) = retry_after.map(|secs| secs.to_string().parse()) {
 			response.headers_mut().insert("Retry-After", val);
+		}
+		// IETF httpapi RateLimit draft; no remaining-count header (governor hides it)
+		if let Some(Ok(val)) = policy.map(|burst| format!("{burst};w=1").parse()) {
+			response.headers_mut().insert("RateLimit-Policy", val);
 		}
 		response
 	}

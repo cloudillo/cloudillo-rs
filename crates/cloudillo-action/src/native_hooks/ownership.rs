@@ -171,6 +171,7 @@ mod tests {
 			x: None,
 			hat: None,
 			channel: None,
+			via: None,
 			token: None,
 			delivery_error: None,
 		}
