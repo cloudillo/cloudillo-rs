@@ -205,11 +205,15 @@ fn merge<T>(patch: Patch<T>, current: Option<T>) -> Option<T> {
 /// `auth.remember_days` bound for an unscoped key — a full-owner credential that logs in
 /// directly ("stay logged in"), so it counts as a fresh login and its `expires_at` is all that
 /// bounds the session. The expiry may not pass `base + days`; 0 disables unscoped keys.
+/// With `strict`, a `requested` date past the bound (plus one day: the client sends the chosen
+/// date as local end of day) is refused, not rewritten, so the request and the result agree.
+/// Without it (a stored date, e.g. a legacy key over the cap) the date is clamped to the bound.
 async fn clamp_unscoped_expiry(
 	app: &App,
 	tn_id: TnId,
 	base: Timestamp,
 	requested: Option<Timestamp>,
+	strict: bool,
 ) -> ClResult<Option<Timestamp>> {
 	let days = app.settings.get_int(tn_id, "auth.remember_days").await?;
 	if days <= 0 {
@@ -217,7 +221,14 @@ async fn clamp_unscoped_expiry(
 		return Err(Error::PermissionDenied);
 	}
 	let max = base.add_seconds(days.saturating_mul(86400));
-	Ok(Some(requested.map_or(max, |t| t.min(max))))
+	match requested {
+		None => Ok(Some(max)),
+		Some(t) if !strict || t <= max.add_seconds(86400) => Ok(Some(t.min(max))),
+		Some(_) => Err(Error::InvalidField {
+			field: "expiresAt",
+			message: format!("full-access keys expire at most {days} days after creation"),
+		}),
+	}
 }
 
 /// Re-authenticate before minting an owner credential (an unscoped key, a passkey). An unscoped
@@ -270,7 +281,7 @@ pub(crate) async fn mint_remember_key(
 		let now = Timestamp::now();
 		let opts = CreateApiKeyOptions {
 			name: Some(name.unwrap_or("Remembered device")),
-			expires_at: clamp_unscoped_expiry(app, tn_id, now, None).await?,
+			expires_at: clamp_unscoped_expiry(app, tn_id, now, None, true).await?,
 			..Default::default()
 		};
 		let created = app.auth_adapter.create_api_key(tn_id, opts).await?;
@@ -429,7 +440,8 @@ pub async fn create_api_key(
 		refuse_unscoped_under_mfa(&app, auth.tn_id).await?;
 		// An unscoped key logs in as the owner: re-authenticate.
 		require_reauth(&app, &addr, &auth, req.reauth.as_ref()).await?;
-		expires_at = clamp_unscoped_expiry(&app, auth.tn_id, Timestamp::now(), expires_at).await?;
+		expires_at =
+			clamp_unscoped_expiry(&app, auth.tn_id, Timestamp::now(), expires_at, true).await?;
 	}
 	// Every API key counts as a fresh login on each use, so it carries no login time. It is
 	// bounded by `expires_at`; an unscoped key also by `auth.remember_days` and re-auth to mint.
@@ -502,6 +514,8 @@ pub async fn update_api_key(
 	let scopes = non_blank(merge(req.scopes, current.scopes.map(String::from)));
 	let set = parse_scope_set(scopes.as_deref())?;
 	check_file_key_root(&app, auth.tn_id, &auth.id_tag, set.as_ref()).await?;
+	// Only a new date is checked strictly: a legacy key stored past the cap still renames.
+	let explicit = matches!(req.expires_at, Patch::Value(_));
 	let mut expires_at =
 		merge(req.expires_at.map(Timestamp::from), current.expires_at.map(Timestamp::from));
 	if scopes.is_none() && was_scoped {
@@ -510,8 +524,14 @@ pub async fn update_api_key(
 		require_reauth(&app, &addr, &auth, req.reauth.as_ref()).await?;
 	}
 	if scopes.is_none() {
-		expires_at =
-			clamp_unscoped_expiry(&app, auth.tn_id, current.created_at.into(), expires_at).await?;
+		expires_at = clamp_unscoped_expiry(
+			&app,
+			auth.tn_id,
+			current.created_at.into(),
+			expires_at,
+			explicit,
+		)
+		.await?;
 		if expires_at.is_some_and(|t| t <= Timestamp::now()) {
 			return Err(Error::ValidationError(
 				"unscoped key is older than auth.remember_days; create a new key".into(),

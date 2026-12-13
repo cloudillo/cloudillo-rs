@@ -2803,16 +2803,19 @@ async fn api_key_unscoped_lifetime() {
 		.set(alice, "auth.remember_days", days(0), &["SADM"])
 		.await
 		.unwrap();
+	let dated = format!(r#"{{"name":"k","expiresAt":"{far}",{REAUTH}}}"#);
 	for body in [
 		r#"{"name":"k"}"#,
 		r#"{"name":"k","scopes":""}"#,
 		r#"{"name":"k","scopes":"   "}"#,
+		dated.as_str(),
 	] {
 		let (st, b) = send(fx, owner, Method::POST, keys, body).await;
 		assert_eq!(status_class(st), Actual::Deny, "{body} with remember_days=0: {st} {b}");
 	}
 
-	// remember_days = 1: a far-future expiry is clamped, on create and on PATCH.
+	// remember_days = 1: a far-future expiry is refused (not silently clamped), on create and
+	// on PATCH; no expiry gets the default, and the end-of-day grace is clamped.
 	fx.app
 		.settings
 		.set(alice, "auth.remember_days", days(1), &["SADM"])
@@ -2822,18 +2825,53 @@ async fn api_key_unscoped_lifetime() {
 	let max = Timestamp(Timestamp::now().0 + 86400 + 60).to_iso_string();
 	let body = format!(r#"{{"name":"zqm-unscoped","expiresAt":"{far}",{REAUTH}}}"#);
 	let (st, b) = send(fx, owner, Method::POST, keys, &body).await;
+	assert_eq!(st.as_u16(), 400, "unscoped create past the cap: {st} {b}");
+	assert_eq!(b["error"]["details"]["field"], "expiresAt", "create refusal field: {b}");
+	let grace = Timestamp::from_now(86400 + 3 * 3600).to_iso_string();
+	let body = format!(r#"{{"name":"zqm-unscoped","expiresAt":"{grace}",{REAUTH}}}"#);
+	let (st, b) = send(fx, owner, Method::POST, keys, &body).await;
+	assert!(st.is_success(), "unscoped create within grace: {st} {b}");
+	created.push(b["data"]["id"].as_str().and_then(|s| s.parse::<i64>().ok()).expect("id"));
+	assert!(
+		b["data"]["expiresAt"].as_str().is_some_and(|e| e <= max.as_str()),
+		"grace date not clamped to the cap: {b}"
+	);
+	let body = format!(r#"{{"name":"zqm-unscoped",{REAUTH}}}"#);
+	let (st, b) = send(fx, owner, Method::POST, keys, &body).await;
 	assert!(st.is_success(), "unscoped create: {st} {b}");
 	let id = b["data"]["id"].as_str().and_then(|s| s.parse::<i64>().ok()).expect("id");
 	created.push(id);
-	assert!(b["data"]["expiresAt"].as_str().is_some_and(|e| e <= max.as_str()), "not clamped: {b}");
+	let stored = b["data"]["expiresAt"].clone();
+	assert!(stored.as_str().is_some_and(|e| e <= max.as_str()), "no default expiry: {b}");
 	let uri = format!("{keys}/{id}");
 	let (st, b) =
 		send(fx, owner, Method::PATCH, &uri, &format!(r#"{{"expiresAt":"{far}"}}"#)).await;
-	assert!(st.is_success(), "unscoped patch: {st} {b}");
-	assert!(
-		b["data"]["expiresAt"].as_str().is_some_and(|e| e <= max.as_str()),
-		"patch not clamped: {b}"
-	);
+	assert_eq!(st.as_u16(), 400, "unscoped patch past the cap: {st} {b}");
+	assert_eq!(b["error"]["details"]["field"], "expiresAt", "patch refusal field: {b}");
+	let (st, b) = send(fx, owner, Method::GET, &uri, "").await;
+	assert!(st.is_success(), "read: {st} {b}");
+	assert_eq!(b["data"]["expiresAt"], stored, "refused patch changed the expiry: {b}");
+	let (st, b) = send(fx, owner, Method::PATCH, &uri, r#"{"name":"zqm-renamed"}"#).await;
+	assert!(st.is_success(), "unscoped rename: {st} {b}");
+	let (st, b) =
+		send(fx, owner, Method::PATCH, &uri, &format!(r#"{{"expiresAt":"{grace}"}}"#)).await;
+	assert!(st.is_success(), "unscoped patch within grace: {st} {b}");
+	let e = &b["data"]["expiresAt"];
+	assert!(e.as_str().is_some_and(|e| e <= max.as_str()), "grace patch not clamped: {b}");
+
+	// A legacy key stored past the cap still renames: its date is clamped, not refused.
+	let legacy = CreateApiKeyOptions {
+		name: Some("zqm-legacy"),
+		expires_at: Some(Timestamp::from_now(400 * 86400)),
+		..Default::default()
+	};
+	let legacy_id = fx.app.auth_adapter.create_api_key(alice, legacy).await.unwrap().info.key_id;
+	created.push(legacy_id);
+	let uri = format!("{keys}/{legacy_id}");
+	let (st, b) = send(fx, owner, Method::PATCH, &uri, r#"{"name":"zqm-legacy2"}"#).await;
+	assert!(st.is_success(), "legacy over-cap rename: {st} {b}");
+	let e = &b["data"]["expiresAt"];
+	assert!(e.as_str().is_some_and(|e| e <= max.as_str()), "legacy date not clamped: {b}");
 
 	// A rename keeps the scopes (and expiry) it does not mention.
 	let body =
