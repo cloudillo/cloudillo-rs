@@ -107,6 +107,22 @@ macro_rules! content_size_subquery {
 	};
 }
 
+/// A row's `file_tp` as `FileView` reports it: a local folder has no `files` row, so it is
+/// `'FLDR'` by its missing `f_id`.
+macro_rules! file_tp_expr {
+	() => {
+		"CASE WHEN e.ref_file_id IS NOT NULL THEN e.ref_file_tp \
+		WHEN e.f_id IS NULL THEN 'FLDR' ELSE f.file_tp END"
+	};
+}
+
+/// 1 for a folder row, else 0 (the `foldersFirst` sort key).
+macro_rules! is_folder_expr {
+	() => {
+		concat!("(COALESCE(", file_tp_expr!(), ", '')='FLDR')")
+	};
+}
+
 /// Columns every `FileView` read selects. Alias convention: `e` = entries (placement),
 /// `f` = files (content, NULL for folders and references). `file_id` falls back to `@<f_id>` for
 /// a pending upload and to the upstream content id for a reference (NULL for a local folder);
@@ -115,9 +131,9 @@ macro_rules! content_size_subquery {
 const FILE_VIEW_COLS: &str = concat!(
 	"e.e_id, e.entry_id, f.f_id, \
 	COALESCE(f.file_id, '@' || f.f_id, e.ref_file_id) AS file_id, \
-	e.parent_id, f.root_id, e.file_name, \
-	CASE WHEN e.ref_file_id IS NOT NULL THEN e.ref_file_tp \
-	WHEN e.f_id IS NULL THEN 'FLDR' ELSE f.file_tp END AS file_tp, \
+	e.parent_id, f.root_id, e.file_name, ",
+	file_tp_expr!(),
+	" AS file_tp, \
 	e.created_at, f.accessed_at, f.modified_at, e.status, e.tags, e.upstream_tag, e.owner_tag, \
 	e.action_id, COALESCE(f.preset, e.ref_preset) AS preset, \
 	CASE WHEN e.f_id IS NULL AND e.ref_file_id IS NULL THEN 'cloudillo/folder' \
@@ -408,6 +424,79 @@ fn push_access_filter(q: &mut sqlx::QueryBuilder<sqlx::Sqlite>, access: &[String
 	Ok(())
 }
 
+/// Keyset predicate (` AND …`) placing rows past `cursor` in `sort_field` order.
+fn push_sort_keyset(
+	query: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+	sort_field: &str,
+	has_user: bool,
+	cursor: &cloudillo_types::types::CursorData,
+	comparison: &str,
+	cursor_e_id: i64,
+) {
+	match sort_field {
+		"recent" if has_user => {
+			if let Some(ts) = cursor.int_value() {
+				query.push(format!(" AND ((fud.accessed_at IS NULL AND e.e_id {} ", comparison));
+				query.push_bind(cursor_e_id);
+				query.push(format!(
+					") OR (fud.accessed_at IS NOT NULL AND (fud.accessed_at, e.e_id) {} (",
+					comparison
+				));
+				query.push_bind(ts);
+				query.push(", ");
+				query.push_bind(cursor_e_id);
+				query.push(")))");
+			}
+		}
+		"modified" if has_user => {
+			if let Some(ts) = cursor.int_value() {
+				query.push(format!(" AND ((fud.modified_at IS NULL AND e.e_id {} ", comparison));
+				query.push_bind(cursor_e_id);
+				query.push(format!(
+					") OR (fud.modified_at IS NOT NULL AND (fud.modified_at, e.e_id) {} (",
+					comparison
+				));
+				query.push_bind(ts);
+				query.push(", ");
+				query.push_bind(cursor_e_id);
+				query.push(")))");
+			}
+		}
+		"name" => {
+			if let Some(name) = cursor.string_value() {
+				query.push(format!(" AND (e.file_name, e.e_id) {} (", comparison));
+				query.push_bind(name.to_string());
+				query.push(", ");
+				query.push_bind(cursor_e_id);
+				query.push(")");
+			}
+		}
+		"size" => {
+			if let Some(size) = cursor.int_value() {
+				query.push(format!(
+					" AND (COALESCE({}, -1), e.e_id) {} (",
+					content_size_subquery!(),
+					comparison
+				));
+				query.push_bind(size);
+				query.push(", ");
+				query.push_bind(cursor_e_id);
+				query.push(")");
+			}
+		}
+		_ => {
+			// "created" or default
+			if let Some(ts) = cursor.int_value() {
+				query.push(format!(" AND (e.created_at, e.e_id) {} (", comparison));
+				query.push_bind(ts);
+				query.push(", ");
+				query.push_bind(cursor_e_id);
+				query.push(")");
+			}
+		}
+	}
+}
+
 /// List files with filtering and pagination
 pub(crate) async fn list(
 	db: &SqlitePool,
@@ -607,10 +696,9 @@ pub(crate) async fn list(
 	if let Some(file_types) = &opts.file_type
 		&& !file_types.is_empty()
 	{
-		// Same `file_tp` as `FILE_VIEW_COLS` reports: a local folder has no `files` row, so a
-		// plain COALESCE is NULL for it and `type=FLDR` would never match one.
-		const FILE_TP: &str = "CASE WHEN e.ref_file_id IS NOT NULL THEN e.ref_file_tp \
-			WHEN e.f_id IS NULL THEN 'FLDR' ELSE f.file_tp END";
+		// Same `file_tp` as `FILE_VIEW_COLS` reports: a plain COALESCE is NULL for a local
+		// folder, and `type=FLDR` would never match one.
+		const FILE_TP: &str = file_tp_expr!();
 		query.push(" AND (");
 		if file_types.len() == 1 {
 			query.push(FILE_TP).push("=").push_bind(file_types[0].as_str());
@@ -789,10 +877,12 @@ pub(crate) async fn list(
 		Some("desc") => "DESC",
 		_ => match sort_field {
 			"name" => "ASC",
-			_ => "DESC", // Default DESC for date-based sorts
+			_ => "DESC", // Default DESC for date-based sorts and size
 		},
 	};
 	let is_desc = sort_dir == "DESC";
+	// Folders sort ahead (is_folder DESC) of whatever `sort_field` orders within each group
+	let order_prefix = if opts.folders_first { concat!(is_folder_expr!(), " DESC, ") } else { "" };
 
 	// Parse cursor for keyset pagination
 	if let Some(cursor_str) = &opts.cursor
@@ -812,56 +902,17 @@ pub(crate) async fn list(
 		// Note: push_bind() adds bind placeholders, don't use ? in push() strings
 		let comparison = if is_desc { "<" } else { ">" };
 
-		match sort_field {
-			"recent" if has_user => {
-				if let Some(ts) = cursor.timestamp() {
-					query
-						.push(format!(" AND ((fud.accessed_at IS NULL AND e.e_id {} ", comparison));
-					query.push_bind(cursor_e_id);
-					query.push(format!(
-						") OR (fud.accessed_at IS NOT NULL AND (fud.accessed_at, e.e_id) {} (",
-						comparison
-					));
-					query.push_bind(ts);
-					query.push(", ");
-					query.push_bind(cursor_e_id);
-					query.push(")))");
-				}
-			}
-			"modified" if has_user => {
-				if let Some(ts) = cursor.timestamp() {
-					query
-						.push(format!(" AND ((fud.modified_at IS NULL AND e.e_id {} ", comparison));
-					query.push_bind(cursor_e_id);
-					query.push(format!(
-						") OR (fud.modified_at IS NOT NULL AND (fud.modified_at, e.e_id) {} (",
-						comparison
-					));
-					query.push_bind(ts);
-					query.push(", ");
-					query.push_bind(cursor_e_id);
-					query.push(")))");
-				}
-			}
-			"name" => {
-				if let Some(name) = cursor.string_value() {
-					query.push(format!(" AND (e.file_name, e.e_id) {} (", comparison));
-					query.push_bind(name.to_string());
-					query.push(", ");
-					query.push_bind(cursor_e_id);
-					query.push(")");
-				}
-			}
-			_ => {
-				// "created" or default
-				if let Some(ts) = cursor.timestamp() {
-					query.push(format!(" AND (e.created_at, e.e_id) {} (", comparison));
-					query.push_bind(ts);
-					query.push(", ");
-					query.push_bind(cursor_e_id);
-					query.push(")");
-				}
-			}
+		// foldersFirst: past the cursor's group, or in it and past the sort key. A cursor without
+		// the flag (older client, or no foldersFirst) pages on the sort key alone.
+		let folder_cursor = cursor.folder.filter(|_| opts.folders_first).map(i64::from);
+		if let Some(cf) = folder_cursor {
+			query.push(concat!(" AND (", is_folder_expr!(), " < ")).push_bind(cf);
+			query.push(concat!(" OR (", is_folder_expr!(), " = ")).push_bind(cf);
+		}
+
+		push_sort_keyset(&mut query, sort_field, has_user, &cursor, comparison, cursor_e_id);
+		if folder_cursor.is_some() {
+			query.push("))");
 		}
 	}
 
@@ -869,7 +920,8 @@ pub(crate) async fn list(
 		"recent" if has_user => {
 			// Sort by user's access time (NULLs last for DESC, NULLs first for ASC)
 			query.push(format!(
-				" ORDER BY CASE WHEN fud.accessed_at IS NULL THEN {} ELSE {} END, fud.accessed_at {}, e.e_id {}",
+				" ORDER BY {}CASE WHEN fud.accessed_at IS NULL THEN {} ELSE {} END, fud.accessed_at {}, e.e_id {}",
+				order_prefix,
 				i32::from(is_desc),
 				i32::from(!is_desc),
 				sort_dir, sort_dir
@@ -878,18 +930,37 @@ pub(crate) async fn list(
 		"modified" if has_user => {
 			// Sort by user's modification time (NULLs last for DESC, NULLs first for ASC)
 			query.push(format!(
-				" ORDER BY CASE WHEN fud.modified_at IS NULL THEN {} ELSE {} END, fud.modified_at {}, e.e_id {}",
+				" ORDER BY {}CASE WHEN fud.modified_at IS NULL THEN {} ELSE {} END, fud.modified_at {}, e.e_id {}",
+				order_prefix,
 				i32::from(is_desc),
 				i32::from(!is_desc),
 				sort_dir, sort_dir
 			));
 		}
 		"name" => {
-			query.push(format!(" ORDER BY e.file_name {}, e.e_id {}", sort_dir, sort_dir));
+			query.push(format!(
+				" ORDER BY {}e.file_name {}, e.e_id {}",
+				order_prefix, sort_dir, sort_dir
+			));
+		}
+		"size" => {
+			// Folders, references, live docs and pending rows have no size: -1, last in DESC
+			// Correlated file_variants subquery per row (no index), O(rows in scope) per page;
+			// add a cached size column on files if large drives make this slow.
+			query.push(format!(
+				" ORDER BY {}COALESCE({}, -1) {}, e.e_id {}",
+				order_prefix,
+				content_size_subquery!(),
+				sort_dir,
+				sort_dir
+			));
 		}
 		_ => {
 			// Default (including "created"): sort by file creation time
-			query.push(format!(" ORDER BY e.created_at {}, e.e_id {}", sort_dir, sort_dir));
+			query.push(format!(
+				" ORDER BY {}e.created_at {}, e.e_id {}",
+				order_prefix, sort_dir, sort_dir
+			));
 		}
 	}
 
@@ -4324,5 +4395,81 @@ mod tests {
 			.await
 			.expect("versions");
 		assert_eq!(list[0].saved_at, Some(Timestamp(1)));
+	}
+
+	/// Pages `opts` to the end the way the list handler does (cursor off the last row),
+	/// returning the names in order.
+	async fn page_all(db: &SqlitePool, mut opts: ListFileOptions) -> Vec<String> {
+		let limit = opts.limit.expect("limit") as usize;
+		let sort = opts.sort.clone().expect("sort");
+		let mut out = Vec::new();
+		loop {
+			let mut page = super::list(db, TnId(1), &opts).await.expect("list");
+			let more = page.len() > limit;
+			page.truncate(limit);
+			out.extend(page.iter().map(|f| f.file_name.to_string()));
+			let Some(last) = page.last().filter(|_| more) else { break };
+			opts.cursor = Some(last.list_cursor(&sort, opts.folders_first).encode());
+		}
+		out
+	}
+
+	async fn sort_pool() -> (tempfile::TempDir, SqlitePool) {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		sqlx::query("INSERT INTO tenants (tn_id, id_tag, type) VALUES (1, 'owner.test', 'P')")
+			.execute(&db)
+			.await
+			.expect("tenant");
+		(dir, db)
+	}
+
+	#[tokio::test]
+	async fn list_sorts_by_size_across_pages() {
+		let (_dir, db) = sort_pool().await;
+		make_entry(&db, "dir", true, None, &[], None).await;
+		make_entry(&db, "nosize", false, None, &[], None).await;
+		for (name, size) in [("s100", 100), ("s300", 300), ("s200", 200)] {
+			let entry = make_entry(&db, name, false, None, &[], None).await;
+			add_entry_orig(&db, entry_f_id(&db, &entry).await.expect("f_id"), size).await;
+		}
+		let opts =
+			ListFileOptions { sort: Some("size".into()), limit: Some(2), ..Default::default() };
+		// No size sorts as -1: last in DESC, then newest entry first
+		assert_eq!(page_all(&db, opts).await, ["s300", "s200", "s100", "nosize", "dir"]);
+		let asc = ListFileOptions {
+			sort: Some("size".into()),
+			sort_dir: Some("asc".into()),
+			limit: Some(2),
+			..Default::default()
+		};
+		assert_eq!(page_all(&db, asc).await, ["dir", "nosize", "s100", "s200", "s300"]);
+	}
+
+	#[tokio::test]
+	async fn list_folders_first_across_pages() {
+		let (_dir, db) = sort_pool().await;
+		let entries = [("b", 100), ("zf", 0), ("a", 300), ("yf", 0), ("c", 200)];
+		for (name, size) in entries {
+			let entry = make_entry(&db, name, size == 0, None, &[], None).await;
+			if size > 0 {
+				add_entry_orig(&db, entry_f_id(&db, &entry).await.expect("f_id"), size).await;
+			}
+		}
+		let opts = |dir: &str| ListFileOptions {
+			sort: Some("name".into()),
+			sort_dir: Some(dir.into()),
+			folders_first: true,
+			limit: Some(2),
+			..Default::default()
+		};
+		// The first page ends on the last folder
+		assert_eq!(page_all(&db, opts("asc")).await, ["yf", "zf", "a", "b", "c"]);
+		assert_eq!(page_all(&db, opts("desc")).await, ["zf", "yf", "c", "b", "a"]);
+		// Folders have no size: tied, so by e_id (newest first in DESC)
+		let by_size =
+			|dir: &str| ListFileOptions { sort: Some("size".into()), limit: Some(1), ..opts(dir) };
+		assert_eq!(page_all(&db, by_size("desc")).await, ["yf", "zf", "a", "c", "b"]);
+		assert_eq!(page_all(&db, by_size("asc")).await, ["zf", "yf", "b", "c", "a"]);
 	}
 }

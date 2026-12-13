@@ -328,7 +328,7 @@ const READER_CURSOR_SORT: &str = "lastAt";
 fn decode_reader_cursor(cursor: &str) -> Option<(types::Timestamp, Box<str>, Box<str>)> {
 	let c = types::CursorData::decode(cursor).filter(|c| c.s == READER_CURSOR_SORT)?;
 	let (kind, ref_) = c.id.split_once(' ')?;
-	Some((types::Timestamp(c.timestamp()?), kind.into(), ref_.into()))
+	Some((types::Timestamp(c.int_value()?), kind.into(), ref_.into()))
 }
 
 /// Query of `GET /api/reader-state`. `kind`: comma-separated kinds (`P:MSG,A:CONV`), absent =

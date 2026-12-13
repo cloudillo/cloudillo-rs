@@ -45,7 +45,9 @@ pub enum FileOp {
 	CreateRtdb,
 	/// `GET /api/files?contentId={id}`: Present = the row is returned.
 	ById,
-	/// `GET /api/files?parentId={parent | __root__}&q={name}`: Present = returned.
+	/// `GET /api/files?parentId={parent | __root__}&q={name}&sort=size&foldersFirst=true`:
+	/// Present = returned. Runs the size sort and folders-first SQL; `List`/`ByStatus`/`ById`
+	/// cover the default sort.
 	ByParent,
 	/// `GET /api/files?status={c}` — a per-subject listing ([`list_presence`]).
 	ByStatus(char),
@@ -356,7 +358,10 @@ fn file_req(op: FileOp, f: &FileObj) -> (Method, String, Body) {
 		F::ById => (Method::GET, format!("/api/files?contentId={}", f.file_id), Body::empty()),
 		F::ByParent => {
 			let parent = f.parent_id.as_deref().unwrap_or(ROOT_PARENT_ID);
-			let uri = format!("/api/files?parentId={parent}&q={}", f.spec.name);
+			let uri = format!(
+				"/api/files?parentId={parent}&q={}&sort=size&foldersFirst=true",
+				f.spec.name
+			);
 			(Method::GET, uri, Body::empty())
 		}
 		F::EmptyTrash => (Method::POST, "/api/trash/empty".into(), Body::empty()),

@@ -642,7 +642,7 @@ pub(crate) async fn list(
 		// Keyset pagination: (created_at, a_id) < (cursor_ts, cursor_a_id) for DESC
 		// Note: push_bind() adds bind placeholders, don't use ? in push() strings
 		let comparison = if is_desc { "<" } else { ">" };
-		if let Some(ts) = cursor.timestamp() {
+		if let Some(ts) = cursor.int_value() {
 			query.push(format!(" AND ({}, a.a_id) {} (", order_col, comparison));
 			query.push_bind(ts);
 			query.push(", ");

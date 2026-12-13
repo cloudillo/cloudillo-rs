@@ -664,18 +664,21 @@ pub struct TagInfo {
 /// Cursor data structure (encoded as base64 JSON in API)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CursorData {
-	/// Sort field: "created", "modified", "recent", "name"
+	/// Sort field: "created", "modified", "recent", "name", "size"
 	pub s: String,
-	/// Sort value (timestamp as i64 or string for name)
+	/// Sort value: i64 for dates and size, string for name
 	pub v: serde_json::Value,
 	/// Last item's external ID (file_id or action_id)
 	pub id: String,
+	/// With `foldersFirst`: whether the last item was a folder; absent = no folder split.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub folder: Option<bool>,
 }
 
 impl CursorData {
 	/// Create a new cursor from sort field, value, and item ID
 	pub fn new(sort_field: &str, sort_value: serde_json::Value, item_id: &str) -> Self {
-		Self { s: sort_field.to_string(), v: sort_value, id: item_id.to_string() }
+		Self { s: sort_field.to_string(), v: sort_value, id: item_id.to_string(), folder: None }
 	}
 
 	/// Encode cursor to base64 string
@@ -693,8 +696,8 @@ impl CursorData {
 		serde_json::from_str(&json).ok()
 	}
 
-	/// Get sort value as i64 timestamp (for date fields)
-	pub fn timestamp(&self) -> Option<i64> {
+	/// Sort value as i64: timestamp or size
+	pub fn int_value(&self) -> Option<i64> {
 		self.v.as_i64()
 	}
 
@@ -715,7 +718,7 @@ impl CursorData {
 			.map(|c| {
 				Self::decode(c)
 					.filter(|c| c.s == sort)
-					.and_then(|c| c.timestamp())
+					.and_then(|c| c.int_value())
 					.ok_or_else(|| crate::error::Error::ValidationError("invalid cursor".into()))
 			})
 			.transpose()

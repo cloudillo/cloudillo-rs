@@ -325,7 +325,7 @@ pub async fn list_refs(
 		Some(c) => Some(
 			CursorData::decode(c)
 				.filter(|c| c.s == "ref")
-				.and_then(|c| Some((c.timestamp()?, c.id.parse::<u32>().ok()?)))
+				.and_then(|c| Some((c.int_value()?, c.id.parse::<u32>().ok()?)))
 				.ok_or_else(|| Error::ValidationError("invalid cursor".into()))?,
 		),
 	};

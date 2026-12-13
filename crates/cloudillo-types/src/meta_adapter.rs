@@ -1239,6 +1239,21 @@ impl FileView {
 	pub fn index_id(&self) -> &str {
 		self.file_id.as_deref().unwrap_or(&self.entry_id)
 	}
+
+	/// Keyset cursor positioned after this row in a file list sorted by `sort`.
+	pub fn list_cursor(&self, sort: &str, folders_first: bool) -> crate::types::CursorData {
+		let ud = self.user_data.as_ref();
+		let v = match sort {
+			"recent" => ud.and_then(|ud| ud.accessed_at).unwrap_or(self.created_at).0.into(),
+			"modified" => ud.and_then(|ud| ud.modified_at).unwrap_or(self.created_at).0.into(),
+			"name" => serde_json::Value::String(self.file_name.to_string()),
+			"size" => self.size.and_then(|s| i64::try_from(s).ok()).unwrap_or(-1).into(),
+			_ => self.created_at.0.into(),
+		};
+		let mut cursor = crate::types::CursorData::new(sort, v, &self.entry_id);
+		cursor.folder = folders_first.then(|| self.file_tp.as_deref() == Some("FLDR"));
+		cursor
+	}
 }
 
 /// Reason a cross-context file row is tombstoned. Written by the refresh
@@ -1407,11 +1422,15 @@ pub struct ListFileOptions {
 	pub pinned: Option<bool>,
 	/// Filter by starred status (user-specific)
 	pub starred: Option<bool>,
-	/// Sort order: 'recent' (accessed_at), 'modified' (modified_at), 'name', 'created'
+	/// Sort order: 'recent' (accessed_at), 'modified' (modified_at), 'name', 'created', 'size'
+	/// (content bytes; folders and live docs count as -1)
 	pub sort: Option<String>,
-	/// Sort direction: 'asc' or 'desc' (default: desc for dates, asc for name)
+	/// Sort direction: 'asc' or 'desc' (default: desc for dates and size, asc for name)
 	#[serde(rename = "sortDir")]
 	pub sort_dir: Option<String>,
+	/// Folders ahead of files, then `sort` within each group (keyset: `CursorData::folder`).
+	#[serde(default, rename = "foldersFirst")]
+	pub folders_first: bool,
 	/// List every descendant of `parent_id` (up to `MAX_PARENT_DEPTH` hops) instead of its
 	/// direct children. With no `parent_id` or the root, the whole drive (`channel` still
 	/// applies). Ignored for the trash and managed sentinels.

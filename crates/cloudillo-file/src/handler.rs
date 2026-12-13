@@ -831,30 +831,7 @@ pub async fn get_file_list(
 	// Build next cursor from last item
 	let next_cursor = if has_more && !filtered.is_empty() {
 		let last = filtered.last().ok_or(Error::Internal("no last item".into()))?;
-		let sort_value = match sort_field {
-			"recent" => {
-				// Use user's accessed_at if available, otherwise created_at
-				let ts = last
-					.user_data
-					.as_ref()
-					.and_then(|ud| ud.accessed_at)
-					.unwrap_or(last.created_at);
-				serde_json::Value::Number(ts.0.into())
-			}
-			"modified" => {
-				// Use user's modified_at if available, otherwise created_at
-				let ts = last
-					.user_data
-					.as_ref()
-					.and_then(|ud| ud.modified_at)
-					.unwrap_or(last.created_at);
-				serde_json::Value::Number(ts.0.into())
-			}
-			"name" => serde_json::Value::String(last.file_name.to_string()),
-			_ => serde_json::Value::Number(last.created_at.0.into()),
-		};
-		let cursor = types::CursorData::new(sort_field, sort_value, &last.entry_id);
-		Some(cursor.encode())
+		Some(last.list_cursor(sort_field, opts.folders_first).encode())
 	} else {
 		None
 	};
