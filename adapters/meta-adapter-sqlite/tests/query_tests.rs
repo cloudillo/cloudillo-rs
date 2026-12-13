@@ -256,6 +256,103 @@ async fn test_list_files_stale_cursor_pages_forward() {
 }
 
 #[tokio::test]
+async fn test_list_files_sort_modified_pages_by_coalesced_time() {
+	let (adapter, _temp) = create_test_adapter().await;
+	let tn_id = TnId(1);
+	adapter.create_tenant(tn_id, "test_user").await.ok();
+	// f_tie shares f_mid's created_at, so e_id breaks the tie
+	let files = [("f_old", 1_000), ("f_mid", 2_000), ("f_new", 3_000), ("f_tie", 2_000)];
+	for (id, created) in files {
+		let opts = CreateFile {
+			file_id: Some(id.into()),
+			content_type: "text/plain".into(),
+			file_name: format!("{id}.txt").into(),
+			file_tp: Some("BLOB".into()),
+			status: Some(FileStatus::Active),
+			created_at: Some(Timestamp(created)),
+			..Default::default()
+		};
+		adapter.create_file(tn_id, opts).await.expect("create file");
+	}
+	// Editing the oldest file moves it to the top; the others fall back to created_at.
+	adapter
+		.record_file_modification(tn_id, "test_user", "f_old")
+		.await
+		.expect("modify");
+
+	// Limit 1 makes every NULL/non-NULL and tie boundary a page boundary.
+	let pages = async |dir: &str| {
+		let mut ids = Vec::new();
+		let mut cursor = None;
+		loop {
+			let opts = ListFileOptions {
+				sort: Some("modified".into()),
+				sort_dir: Some(dir.into()),
+				user_id_tag: Some("test_user".into()),
+				limit: Some(1),
+				cursor: cursor.take(),
+				..Default::default()
+			};
+			let page = adapter.list_files(tn_id, &opts).await.expect("list ok");
+			let Some(last) = page.last() else { break };
+			cursor = Some(last.list_cursor("modified", false).encode());
+			ids.extend(page.iter().map(|f| f.index_id().to_string()));
+			assert!(ids.len() <= 4, "paging must not repeat rows: {ids:?}");
+		}
+		ids
+	};
+	assert_eq!(pages("desc").await, ["f_old", "f_new", "f_tie", "f_mid"]);
+	assert_eq!(pages("asc").await, ["f_mid", "f_tie", "f_new", "f_old"]);
+}
+
+#[tokio::test]
+async fn test_list_files_sort_recent_pages_by_coalesced_time() {
+	let (adapter, _temp) = create_test_adapter().await;
+	let tn_id = TnId(1);
+	adapter.create_tenant(tn_id, "test_user").await.ok();
+	// f_tie shares f_mid's created_at, so e_id breaks the tie
+	let files = [("f_old", 1_000), ("f_mid", 2_000), ("f_new", 3_000), ("f_tie", 2_000)];
+	for (id, created) in files {
+		let opts = CreateFile {
+			file_id: Some(id.into()),
+			content_type: "text/plain".into(),
+			file_name: format!("{id}.txt").into(),
+			file_tp: Some("BLOB".into()),
+			status: Some(FileStatus::Active),
+			created_at: Some(Timestamp(created)),
+			..Default::default()
+		};
+		adapter.create_file(tn_id, opts).await.expect("create file");
+	}
+	// Opening the oldest file moves it to the top; the others fall back to created_at.
+	adapter.record_file_access(tn_id, "test_user", "f_old").await.expect("access");
+
+	// Limit 1 makes every NULL/non-NULL and tie boundary a page boundary.
+	let pages = async |dir: &str| {
+		let mut ids = Vec::new();
+		let mut cursor = None;
+		loop {
+			let opts = ListFileOptions {
+				sort: Some("recent".into()),
+				sort_dir: Some(dir.into()),
+				user_id_tag: Some("test_user".into()),
+				limit: Some(1),
+				cursor: cursor.take(),
+				..Default::default()
+			};
+			let page = adapter.list_files(tn_id, &opts).await.expect("list ok");
+			let Some(last) = page.last() else { break };
+			cursor = Some(last.list_cursor("recent", false).encode());
+			ids.extend(page.iter().map(|f| f.index_id().to_string()));
+			assert!(ids.len() <= 4, "paging must not repeat rows: {ids:?}");
+		}
+		ids
+	};
+	assert_eq!(pages("desc").await, ["f_old", "f_new", "f_tie", "f_mid"]);
+	assert_eq!(pages("asc").await, ["f_mid", "f_tie", "f_new", "f_old"]);
+}
+
+#[tokio::test]
 async fn test_list_files_by_id_includes_managed() {
 	let (adapter, _temp) = create_test_adapter().await;
 	let tn_id = TnId(1);

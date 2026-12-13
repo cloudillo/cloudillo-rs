@@ -436,30 +436,26 @@ fn push_sort_keyset(
 	match sort_field {
 		"recent" if has_user => {
 			if let Some(ts) = cursor.int_value() {
-				query.push(format!(" AND ((fud.accessed_at IS NULL AND e.e_id {} ", comparison));
-				query.push_bind(cursor_e_id);
 				query.push(format!(
-					") OR (fud.accessed_at IS NOT NULL AND (fud.accessed_at, e.e_id) {} (",
+					" AND (COALESCE(fud.accessed_at, e.created_at), e.e_id) {} (",
 					comparison
 				));
 				query.push_bind(ts);
 				query.push(", ");
 				query.push_bind(cursor_e_id);
-				query.push(")))");
+				query.push(")");
 			}
 		}
 		"modified" if has_user => {
 			if let Some(ts) = cursor.int_value() {
-				query.push(format!(" AND ((fud.modified_at IS NULL AND e.e_id {} ", comparison));
-				query.push_bind(cursor_e_id);
 				query.push(format!(
-					") OR (fud.modified_at IS NOT NULL AND (fud.modified_at, e.e_id) {} (",
+					" AND (COALESCE(fud.modified_at, e.created_at), e.e_id) {} (",
 					comparison
 				));
 				query.push_bind(ts);
 				query.push(", ");
 				query.push_bind(cursor_e_id);
-				query.push(")))");
+				query.push(")");
 			}
 		}
 		"name" => {
@@ -918,23 +914,17 @@ pub(crate) async fn list(
 
 	match sort_field {
 		"recent" if has_user => {
-			// Sort by user's access time (NULLs last for DESC, NULLs first for ASC)
+			// Sort by the user's access time, falling back to creation (matches list_cursor)
 			query.push(format!(
-				" ORDER BY {}CASE WHEN fud.accessed_at IS NULL THEN {} ELSE {} END, fud.accessed_at {}, e.e_id {}",
-				order_prefix,
-				i32::from(is_desc),
-				i32::from(!is_desc),
-				sort_dir, sort_dir
+				" ORDER BY {}COALESCE(fud.accessed_at, e.created_at) {}, e.e_id {}",
+				order_prefix, sort_dir, sort_dir
 			));
 		}
 		"modified" if has_user => {
-			// Sort by user's modification time (NULLs last for DESC, NULLs first for ASC)
+			// Sort by the user's modification time, falling back to creation (matches list_cursor)
 			query.push(format!(
-				" ORDER BY {}CASE WHEN fud.modified_at IS NULL THEN {} ELSE {} END, fud.modified_at {}, e.e_id {}",
-				order_prefix,
-				i32::from(is_desc),
-				i32::from(!is_desc),
-				sort_dir, sort_dir
+				" ORDER BY {}COALESCE(fud.modified_at, e.created_at) {}, e.e_id {}",
+				order_prefix, sort_dir, sort_dir
 			));
 		}
 		"name" => {

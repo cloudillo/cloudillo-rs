@@ -484,7 +484,7 @@ const CALENDAR_ALARM_INDEX_DDL: &str = "CREATE INDEX IF NOT EXISTS idx_cobj_next
 /// Initialize the database schema with all required tables and indexes
 pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 	// Current schema version - update this when adding new migrations
-	const CURRENT_DB_VERSION: i64 = 74;
+	const CURRENT_DB_VERSION: i64 = 75;
 
 	let mut tx = db.begin().await?;
 
@@ -1063,12 +1063,6 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 	sqlx::query(
 		"CREATE INDEX IF NOT EXISTS idx_fud_recent ON file_user_data(tn_id, id_tag, accessed_at DESC) \
 		WHERE accessed_at IS NOT NULL",
-	)
-	.execute(&mut *tx)
-	.await?;
-	sqlx::query(
-		"CREATE INDEX IF NOT EXISTS idx_fud_modified ON file_user_data(tn_id, id_tag, modified_at DESC) \
-		WHERE modified_at IS NOT NULL",
 	)
 	.execute(&mut *tx)
 	.await?;
@@ -3570,6 +3564,14 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 		add_column_if_missing(&mut tx, "entries", "content_saved_via", "text").await?;
 		add_column_if_missing(&mut tx, "pending_replaces", "saved_via", "text").await?;
 		set_db_version(&mut tx, 74).await?;
+	}
+
+	// Migration v75: the "modified" sort orders by COALESCE(fud.modified_at, e.created_at),
+	// which a partial index on modified_at cannot serve. (idx_fud_recent stays: the
+	// `opened_since` filter is a plain range on accessed_at.)
+	if version < 75 {
+		sqlx::query("DROP INDEX IF EXISTS idx_fud_modified").execute(&mut *tx).await?;
+		set_db_version(&mut tx, 75).await?;
 	}
 
 	// Unversioned and idempotent: a DB that reached v58 on a pre-rename build still has
