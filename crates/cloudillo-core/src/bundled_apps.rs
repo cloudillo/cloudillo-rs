@@ -35,8 +35,18 @@
 //! unreadable file, malformed JSON or an invalid `search` block therefore degrade
 //! — to an empty registry, or to one format fewer — rather than failing startup.
 //! An empty registry leaves resolution entirely to the tenant's own rows.
+//!
+//! # Bundle sandbox fails closed
+//!
+//! An `/apps/<dir>/` bundle is trusted (served without the untrusted-app CSP sandbox) only when
+//! its own `apps/<dir>/cloudillo.json` parsed, names `id == <dir>`, and no manifest flags that
+//! id `untrusted`. A missing, broken or mismatched manifest leaves the bundle sandboxed.
 
-use std::{collections::HashMap, fmt::Write as _, path::Path};
+use std::{
+	collections::{HashMap, HashSet},
+	fmt::Write as _,
+	path::Path,
+};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -69,6 +79,8 @@ pub struct BundledAppRegistry {
 	pub rules_hash: Box<str>,
 	/// Manifests that contributed at least one format. Logged at startup.
 	pub app_count: usize,
+	/// `dist/apps/<dir>` names whose bundle is trusted; see "Bundle sandbox fails closed".
+	trusted: HashSet<Box<str>>,
 }
 
 impl BundledAppRegistry {
@@ -96,7 +108,19 @@ impl BundledAppRegistry {
 		// app take a content type an earlier one already holds.
 		let mut formats: HashMap<Box<str>, (DocFormat, bool)> = HashMap::new();
 		let mut app_count = 0usize;
-		for LoadedManifest { manifest, updated_at } in &manifests {
+		let mut trusted: HashSet<Box<str>> = HashSet::new();
+		let mut untrusted: Vec<&str> = Vec::new();
+		for LoadedManifest { manifest, updated_at, dir } in &manifests {
+			if manifest.untrusted {
+				untrusted.push(&manifest.id);
+			} else if let Some(dir) = dir {
+				if **dir == *manifest.id {
+					trusted.insert(dir.clone());
+				} else {
+					warn!(dir = %dir, app = %manifest.id,
+						"Bundled app manifest id differs from its directory; sandboxing it");
+				}
+			}
 			let publisher = manifest.publisher.as_deref().unwrap_or(DEFAULT_PUBLISHER_TAG);
 			let mut contributed = false;
 			for ct in &manifest.content_types {
@@ -139,13 +163,21 @@ impl BundledAppRegistry {
 			}
 			app_count += usize::from(contributed);
 		}
+		for id in untrusted {
+			trusted.remove(id);
+		}
 
 		let formats: HashMap<Box<str>, DocFormat> =
 			formats.into_iter().map(|(ct, (fmt, _))| (ct, fmt)).collect();
 		let rules_hash = rules_hash(&formats);
 		info!(apps = app_count, formats = formats.len(), rules_hash = %rules_hash,
 			"Bundled app manifests loaded");
-		Self { formats, rules_hash, app_count }
+		Self { formats, rules_hash, app_count, trusted }
+	}
+
+	/// Whether the bundle under `dist/apps/<dir>` is trusted. Exact, case-sensitive match.
+	pub fn is_trusted(&self, dir: &str) -> bool {
+		self.trusted.contains(dir)
 	}
 
 	pub fn get(&self, content_type: &str) -> Option<&DocFormat> {
@@ -170,6 +202,8 @@ impl BundledAppRegistry {
 struct LoadedManifest {
 	manifest: BundledManifest,
 	updated_at: Timestamp,
+	/// The `dist/apps/<dir>` the manifest came from; `None` for `shell-apps.json` entries.
+	dir: Option<Box<str>>,
 }
 
 /// The slice of an app manifest the backend cares about.
@@ -184,6 +218,9 @@ struct BundledManifest {
 	/// Publisher `id_tag`. Absent on every manifest today; see
 	/// [`DEFAULT_PUBLISHER_TAG`].
 	publisher: Option<String>,
+	/// Renders untrusted file content; mirrors the shell's `AppManifest.untrusted`.
+	#[serde(default)]
+	untrusted: bool,
 	#[serde(default)]
 	content_types: Vec<BundledContentType>,
 }
@@ -205,7 +242,7 @@ struct BundledContentType {
 /// Read `shell-apps.json` and every `apps/*/cloudillo.json` under `dist_dir`.
 fn read_manifests(dist_dir: &Path) -> Vec<LoadedManifest> {
 	let mut out = Vec::new();
-	read_manifest_file(&dist_dir.join(SHELL_MANIFESTS_FILE), &mut out);
+	read_manifest_file(&dist_dir.join(SHELL_MANIFESTS_FILE), None, &mut out);
 
 	let apps_dir = dist_dir.join("apps");
 	let entries = match std::fs::read_dir(&apps_dir) {
@@ -216,14 +253,15 @@ fn read_manifests(dist_dir: &Path) -> Vec<LoadedManifest> {
 		}
 	};
 	for entry in entries.flatten() {
-		read_manifest_file(&entry.path().join(APP_MANIFEST_FILE), &mut out);
+		let name = entry.file_name();
+		read_manifest_file(&entry.path().join(APP_MANIFEST_FILE), name.to_str(), &mut out);
 	}
 	out
 }
 
 /// Append the manifest(s) in one file. A file that is absent is normal; a file
 /// that is present and broken is worth a warning, but never fatal.
-fn read_manifest_file(path: &Path, out: &mut Vec<LoadedManifest>) {
+fn read_manifest_file(path: &Path, dir: Option<&str>, out: &mut Vec<LoadedManifest>) {
 	let text = match std::fs::read_to_string(path) {
 		Ok(text) => text,
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -234,8 +272,11 @@ fn read_manifest_file(path: &Path, out: &mut Vec<LoadedManifest>) {
 	};
 	let updated_at = file_mtime(path);
 	match parse_manifests(&text) {
-		Ok(manifests) => out
-			.extend(manifests.into_iter().map(|manifest| LoadedManifest { manifest, updated_at })),
+		Ok(manifests) => out.extend(manifests.into_iter().map(|manifest| LoadedManifest {
+			manifest,
+			updated_at,
+			dir: dir.map(Into::into),
+		})),
 		Err(e) => warn!(path = %path.display(), error = %e, "Invalid bundled app manifest"),
 	}
 }
@@ -440,6 +481,24 @@ mod tests {
 
 		let fmt = reg.get("x/thirdillo").expect("thirdillo missing");
 		assert_eq!(&*fmt.publisher_tag, "other.example");
+	}
+
+	#[test]
+	fn only_a_matching_unflagged_manifest_makes_a_bundle_trusted() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let mut viewer = app_manifest("viewillo", "text/markdown", None);
+		viewer["untrusted"] = serde_json::json!(true);
+		write_app(dir.path(), "viewillo", &viewer);
+		write_app(dir.path(), "quillo", &app_manifest("quillo", "cloudillo/quillo", None));
+		write_app(dir.path(), "mismatch", &app_manifest("other", "x/other", None));
+
+		let reg = BundledAppRegistry::load(dir.path(), validate);
+
+		assert!(reg.is_trusted("quillo"));
+		assert!(!reg.is_trusted("viewillo"));
+		assert!(!reg.is_trusted("mismatch"));
+		assert!(!reg.is_trusted("unknown"));
+		assert!(!reg.is_trusted("QUILLO"));
 	}
 
 	#[test]

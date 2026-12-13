@@ -8,7 +8,9 @@
 //! `cl-o.<id_tag>` is the API origin and the backend sets no cookies there, so a bundle
 //! running on it has no ambient credentials to reach. Bundled apps are first-party build
 //! output and run un-sandboxed — the standing `cloudillo_file::apkg` grants an *installed*
-//! app package; anything else out of a container still gets `CSP: sandbox`.
+//! app package — but only a bundle the registry trusts (`BundledAppRegistry::is_trusted`:
+//! its own manifest matches its directory and is not flagged `untrusted`). Every other
+//! `/apps/<dir>/` bundle, and anything else out of a container, gets `CSP: sandbox`.
 //!
 //! Zero coupling to routing — [`static_fallback_handler`] is mounted as the app
 //! service's `.fallback(..)`, [`api_asset_handler`] on two routes of the API service.
@@ -485,6 +487,18 @@ pub(super) async fn static_fallback_handler(
 	response.map(Body::new)
 }
 
+/// The `<id>` of an `/apps/<id>/…` path, as `ServeDir` will resolve it: fully decoded
+/// (`%2F` included) with empty and `.` segments skipped. Errs towards a match, never away:
+/// a spelling that dodged it would serve an untrusted bundle without its sandbox.
+fn bundled_app_id(path: &str) -> Option<String> {
+	let decoded = decode_request_path(path).replace("%2F", "/").replace("%2f", "/");
+	let mut segs = decoded.split('/').filter(|s| !s.is_empty() && *s != ".");
+	if segs.next() != Some("apps") {
+		return None;
+	}
+	segs.next().map(str::to_owned)
+}
+
 /// App bundles and fonts on the **API domain**, so an app iframe runs on an origin
 /// that is not the shell's.
 ///
@@ -510,11 +524,21 @@ pub(super) async fn api_asset_handler(
 	if let Some(value) = asset_cache_control(&response, &path, app.opts.disable_cache) {
 		response.headers_mut().insert(header::CACHE_CONTROL, value);
 	}
-	// Bundled apps are trusted pages; see the COOP note in `cloudillo-file/src/apkg.rs`.
-	response.headers_mut().insert(
-		header::HeaderName::from_static("cross-origin-opener-policy"),
-		HeaderValue::from_static("same-origin"),
-	);
+	// Fonts and other non-`/apps/` paths have no bundle id and keep COOP.
+	let sandboxed = bundled_app_id(&path).is_some_and(|id| !app.bundled_apps.is_trusted(&id));
+	if sandboxed {
+		// Opaque origin even top-level or in an escaped popup, as `apkg` serves untrusted apps.
+		response.headers_mut().insert(
+			header::CONTENT_SECURITY_POLICY,
+			HeaderValue::from_static(cloudillo_file::apkg::UNTRUSTED_APP_CSP),
+		);
+	} else {
+		// Bundled apps are trusted pages; see the COOP note in `cloudillo-file/src/apkg.rs`.
+		response.headers_mut().insert(
+			header::HeaderName::from_static("cross-origin-opener-policy"),
+			HeaderValue::from_static("same-origin"),
+		);
+	}
 
 	response.map(Body::new)
 }
@@ -523,9 +547,24 @@ pub(super) async fn api_asset_handler(
 mod tests {
 	use super::{
 		GUEST_ROOT_PREFIXES, GUEST_ROOTS_EXACT, SERVE_DIR_ROOTS, SHELL_CSP, StatusCode,
-		asset_cache_control, decode_request_path, is_serve_dir_path, is_shell_route, is_sw_file,
-		shell_etag_matches, should_serve_spa_fallback,
+		asset_cache_control, bundled_app_id, decode_request_path, is_serve_dir_path,
+		is_shell_route, is_sw_file, shell_etag_matches, should_serve_spa_fallback,
 	};
+
+	#[test]
+	fn the_bundled_app_id_survives_every_spelling_serve_dir_accepts() {
+		for path in [
+			"/apps/viewillo/index.html",
+			"/apps/viewillo",
+			"//apps/./viewillo/index.html",
+			"/apps/view%69llo/index.html",
+			"/apps%2Fviewillo%2findex.html",
+		] {
+			assert_eq!(bundled_app_id(path).as_deref(), Some("viewillo"), "{path}");
+		}
+		assert_eq!(bundled_app_id("/fonts/viewillo/x.woff2"), None);
+		assert_eq!(bundled_app_id("/apps/"), None);
+	}
 
 	/// Build the shape of response `ServeDir` hands back, for `asset_cache_control`.
 	fn served(status: StatusCode) -> axum::http::Response<()> {

@@ -76,6 +76,8 @@ fn init_api_service(app: App) -> Router {
 	let cors_layer = tower_http::cors::CorsLayer::very_permissive().expose_headers([
 		axum::http::HeaderName::from_static(policy::VERSION_HEADER),
 		axum::http::header::RETRY_AFTER,
+		// The text viewer reads the total size off a ranged GET
+		axum::http::header::CONTENT_RANGE,
 	]);
 
 	// Browser-facing routes get the permissive CORS layer. The fallback sits inside it so a

@@ -397,6 +397,21 @@ async fn build() -> Fixture {
 			.unwrap(),
 	);
 
+	// Bundled apps for `bundled_app_bundle_csp`: the registry reads `dist` once, at build.
+	for (app_dir, manifest) in [
+		("quillo", Some(json!({ "id": "quillo" }))),
+		("viewillo", Some(json!({ "id": "viewillo", "untrusted": true }))),
+		("mismatch", Some(json!({ "id": "other" }))),
+		("nomanifest", None),
+	] {
+		let app_dir = dir.join("dist").join("apps").join(app_dir);
+		std::fs::create_dir_all(&app_dir).unwrap();
+		std::fs::write(app_dir.join("index.html"), "<!doctype html>").unwrap();
+		if let Some(m) = manifest {
+			std::fs::write(app_dir.join("cloudillo.json"), m.to_string()).unwrap();
+		}
+	}
+
 	let mut builder = AppBuilder::new();
 	builder
 		.base_id_tag(ALICE)

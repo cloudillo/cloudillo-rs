@@ -186,10 +186,10 @@ pub async fn get_container_content(
 		.map_err(|e| Error::Internal(format!("Failed to build response: {e}")))
 }
 
-/// The sandbox an installed, untrusted app runs under. MUST match `APP_SANDBOX` in
-/// `cloudillo/libs/core/src/iframe-sandbox.ts`; never add `allow-same-origin`, which would
-/// hand the entry the shared `cl-o.<idTag>` origin back.
-const UNTRUSTED_APP_CSP: &str =
+/// The sandbox an untrusted app (installed, or bundled and flagged `untrusted`) runs under.
+/// MUST match `APP_SANDBOX` in `cloudillo/libs/core/src/iframe-sandbox.ts`; never add
+/// `allow-same-origin`, which would hand the entry the shared `cl-o.<idTag>` origin back.
+pub const UNTRUSTED_APP_CSP: &str =
 	"sandbox allow-scripts allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox";
 
 /// The `Content-Security-Policy` for an entry out of a container:

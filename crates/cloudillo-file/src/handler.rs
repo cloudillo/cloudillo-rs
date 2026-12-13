@@ -63,6 +63,7 @@ pub fn format_from_content_type(content_type: &str) -> Option<&str> {
 		"audio/mpeg" => "mp3",
 		"audio/wav" => "wav",
 		"audio/ogg" => "ogg",
+		"audio/opus" => "opus",
 		"audio/flac" => "flac",
 		"audio/aac" => "aac",
 		"audio/webm" => "weba",
@@ -162,7 +163,7 @@ async fn stream_body_to_file(
 	Ok((total_size, hasher.finalize("b").into_boxed_str()))
 }
 
-pub fn content_type_from_format(format: &str) -> &str {
+pub fn content_type_from_format(format: &str) -> &'static str {
 	match format {
 		// Image
 		"jpeg" => "image/jpeg",
@@ -179,7 +180,8 @@ pub fn content_type_from_format(format: &str) -> &str {
 		// Audio
 		"mp3" => "audio/mpeg",
 		"wav" => "audio/wav",
-		"ogg" => "audio/ogg",
+		// "opus": Ogg/Opus audio transcodes (`aud.*`)
+		"ogg" | "opus" => "audio/ogg",
 		"flac" => "audio/flac",
 		"aac" => "audio/aac",
 		"weba" => "audio/webm",
@@ -188,6 +190,28 @@ pub fn content_type_from_format(format: &str) -> &str {
 		_ => "application/octet-stream",
 	}
 }
+
+/// The uploaded Content-Type to serve instead of the format's: only for an `orig` variant whose
+/// format has no type ("bin"), since only `orig` holds the uploaded bytes. Reduced to one
+/// lowercase RFC 7230 `type/subtype` (blocks header injection); `None` when invalid or absent.
+fn stored_content_type(variant: &str, format: &str, stored: Option<&str>) -> Option<String> {
+	if variant != "orig" || content_type_from_format(format) != "application/octet-stream" {
+		return None;
+	}
+	let is_token = |s: &str| {
+		!s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+	};
+	stored
+		.map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+		.filter(|s| {
+			s.split_once('/')
+				.is_some_and(|(t, st)| t != "multipart" && is_token(t) && is_token(st))
+		})
+}
+
+/// CSP for content that must never run as a document on the API origin: `sandbox` gives it an
+/// opaque origin, and nothing loads but inline styles and data: images.
+const SANDBOX_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:";
 
 /// Parse a single HTTP `Range` header value against a known `total` size.
 ///
@@ -238,6 +262,7 @@ async fn respond_variant(
 	blob: blob_adapter::BlobRef<'_>,
 	variant: &meta_adapter::FileVariant<impl AsRef<str> + Debug>,
 	descriptor: Option<&str>,
+	stored_type: Option<&str>,
 	range: Option<Result<(u64, u64), ()>>,
 	disable_cache: bool,
 ) -> ClResult<response::Response<axum::body::Body>> {
@@ -246,11 +271,11 @@ async fn respond_variant(
 		Some(Ok((start, end))) => {
 			let stream =
 				app.blob_adapter.read_ref_range_stream(blob, start, end - start + 1).await?;
-			serve_file(descriptor, variant, stream, disable_cache, Some((start, end)))
+			serve_file(descriptor, variant, stored_type, stream, disable_cache, Some((start, end)))
 		}
 		None => {
 			let stream = app.blob_adapter.read_ref_stream(blob).await?;
-			serve_file(descriptor, variant, stream, disable_cache, None)
+			serve_file(descriptor, variant, stored_type, stream, disable_cache, None)
 		}
 	}
 }
@@ -258,11 +283,19 @@ async fn respond_variant(
 fn serve_file<S: AsRef<str> + Debug>(
 	descriptor: Option<&str>,
 	variant: &meta_adapter::FileVariant<S>,
+	stored_type: Option<&str>,
 	stream: Pin<Box<dyn Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send>>,
 	disable_cache: bool,
 	range: Option<(u64, u64)>,
 ) -> ClResult<response::Response<axum::body::Body>> {
-	let content_type = content_type_from_format(variant.format.as_ref());
+	let stored =
+		stored_content_type(variant.variant.as_ref(), variant.format.as_ref(), stored_type);
+	let content_type = stored
+		.as_deref()
+		.unwrap_or_else(|| content_type_from_format(variant.format.as_ref()));
+	// A stored type the server has a format for (pdf, svg, images…) gets that format's headers,
+	// so "application/pdf; x=y" renders like a normal PDF instead of breaking under sandbox
+	let sandbox_stored = stored.as_deref().is_some_and(|ct| format_from_content_type(ct).is_none());
 
 	let mut response = axum::response::Response::builder()
 		.header(axum::http::header::CONTENT_TYPE, content_type)
@@ -280,9 +313,12 @@ fn serve_file<S: AsRef<str> + Debug>(
 		response.header(axum::http::header::CONTENT_LENGTH, variant.size)
 	};
 
-	// Add cache headers for content-addressed (immutable) files
 	if disable_cache {
 		response = response.header(axum::http::header::CACHE_CONTROL, "no-store, no-cache");
+	} else if stored.is_some() {
+		// The served type comes from the file entry, not the blob: a refresh can change it
+		// (`UpdateFileOptions::content_type`), so revalidate instead of caching immutably.
+		response = response.header(axum::http::header::CACHE_CONTROL, "private, no-cache");
 	} else {
 		// Content-addressed files never change - use immutable caching
 		response = response
@@ -299,11 +335,15 @@ fn serve_file<S: AsRef<str> + Debug>(
 	// Not for PDFs: Chrome won't render a sandboxed one.
 	if content_type == "image/svg+xml" {
 		response = response
-			.header(
-				"Content-Security-Policy",
-				"sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
-			)
+			.header("Content-Security-Policy", SANDBOX_CSP)
 			.header("X-Content-Type-Options", "nosniff");
+	} else if sandbox_stored {
+		// An uploaded type may be text/html etc.: never a document on the API origin, and
+		// downloaded rather than rendered when opened top-level (the viewer uses fetch).
+		response = response
+			.header("Content-Security-Policy", SANDBOX_CSP)
+			.header("X-Content-Type-Options", "nosniff")
+			.header(axum::http::header::CONTENT_DISPOSITION, "attachment");
 	}
 
 	Ok(response.body(axum::body::Body::from_stream(stream))?)
@@ -904,7 +944,8 @@ pub async fn get_file_variant(
 		.and_then(|v| parse_range(v, variant.size));
 
 	let blob = blob_adapter::BlobRef::variant(tn_id, &variant);
-	respond_variant(&app, blob, &variant, None, range, app.opts.disable_cache).await
+	// No stored type: a blob may belong to several files, so no one entry's type applies.
+	respond_variant(&app, blob, &variant, None, None, range, app.opts.disable_cache).await
 }
 
 /// Build a `416 Range Not Satisfiable` response carrying the resource size in
@@ -987,7 +1028,16 @@ pub async fn get_file_variant_file_id(
 	}
 
 	let blob = blob_adapter::BlobRef::variant(tn_id, variant);
-	respond_variant(&app, blob, variant, descriptor.as_deref(), range, app.opts.disable_cache).await
+	respond_variant(
+		&app,
+		blob,
+		variant,
+		descriptor.as_deref(),
+		entry.content_type.as_deref(),
+		range,
+		app.opts.disable_cache,
+	)
+	.await
 }
 
 pub async fn get_file_descriptor(
@@ -3456,6 +3506,77 @@ pub async fn get_file_metadata(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn stored_content_type_only_trusts_stored_for_bin_orig() {
+		let ct = stored_content_type;
+		assert_eq!(
+			ct("orig", "bin", Some("text/markdown; charset=UTF-8")).as_deref(),
+			Some("text/markdown")
+		);
+		assert_eq!(ct("orig", "png", Some("text/html")), None);
+		assert_eq!(ct("aud.md", "opus", Some("audio/mpeg")), None);
+		assert_eq!(ct("vis.tn", "bin", Some("text/markdown")), None);
+		assert_eq!(ct("orig", "bin", Some("text/html\r\nX: y")), None);
+		assert_eq!(ct("orig", "bin", None), None);
+		assert_eq!(ct("orig", "bin", Some("multipart/x-mixed-replace")), None);
+		assert_eq!(format_from_content_type("audio/opus"), Some("opus"));
+	}
+
+	#[test]
+	fn serve_file_sandboxes_unknown_stored_types() -> ClResult<()> {
+		let serve = |format: &str, stored: &str, range| {
+			let variant = meta_adapter::FileVariant {
+				variant_id: "b1~x",
+				variant: "orig",
+				format,
+				size: 10,
+				resolution: (0, 0),
+				available: true,
+				global: false,
+				duration: None,
+				bitrate: None,
+				page_count: None,
+			};
+			serve_file(
+				None,
+				&variant,
+				Some(stored),
+				Box::pin(futures::stream::empty()),
+				false,
+				range,
+			)
+		};
+		let hdr = |res: &response::Response<axum::body::Body>, name: &str| {
+			res.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+		};
+
+		for range in [None, Some((0, 4))] {
+			let res = serve("bin", "text/html", range)?;
+			assert_eq!(hdr(&res, "content-type").as_deref(), Some("text/html"));
+			let csp = hdr(&res, "content-security-policy").unwrap_or_default();
+			assert!(csp.starts_with("sandbox; default-src 'none'"), "{csp}");
+			assert_eq!(hdr(&res, "x-content-type-options").as_deref(), Some("nosniff"));
+			assert_eq!(hdr(&res, "content-disposition").as_deref(), Some("attachment"));
+			assert_eq!(hdr(&res, "cache-control").as_deref(), Some("private, no-cache"));
+			if range.is_some() {
+				assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+			}
+		}
+
+		let res = serve("bin", "application/pdf; x=y", None)?;
+		assert_eq!(hdr(&res, "content-type").as_deref(), Some("application/pdf"));
+		assert_eq!(hdr(&res, "content-security-policy"), None);
+
+		let res = serve("bin", "image/svg+xml", None)?;
+		let csp = hdr(&res, "content-security-policy").unwrap_or_default();
+		assert!(csp.starts_with("sandbox; default-src 'none'"), "{csp}");
+
+		let res = serve("png", "text/html", None)?;
+		assert_eq!(hdr(&res, "content-type").as_deref(), Some("image/png"));
+		assert_eq!(hdr(&res, "content-security-policy"), None);
+		Ok(())
+	}
 
 	#[test]
 	fn quota_level_thresholds() {

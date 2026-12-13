@@ -7711,6 +7711,137 @@ async fn share_link_variants_and_descriptor() {
 	assert!(!st.is_success(), "a read link uploads via ?token=: {st} {b}");
 }
 
+/// An uploaded `text/html` stored as a `bin` orig is served with its type but sandboxed, as an
+/// attachment, and revalidated (the entry's type can change). The blob-id route serves no
+/// entry's type: a blob may belong to several files.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn stored_type_sandbox() {
+	use cloudillo::blob_adapter::CreateBlobOptions;
+	use cloudillo::meta_adapter::{CreateFile, FileId, FileVariant};
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let blob = "b1~zqm-p7-html";
+	fx.app
+		.blob_adapter
+		.create_blob_buf(alice, blob, b"<script>x</script>", &CreateBlobOptions {})
+		.await
+		.unwrap();
+	let created = meta
+		.create_file(
+			alice,
+			CreateFile {
+				preset: Some("standard".into()),
+				orig_variant_id: Some(blob.into()),
+				content_type: "text/html".into(),
+				file_name: "zqm-p7.html".into(),
+				file_tp: Some("BLOB".into()),
+				..Default::default()
+			},
+		)
+		.await
+		.unwrap();
+	let FileId::FId(f_id) = created.file_id else { panic!("no f_id") };
+	let variant = FileVariant {
+		variant_id: blob,
+		variant: "orig",
+		format: "bin",
+		size: 18,
+		resolution: (0, 0),
+		available: true,
+		global: false,
+		duration: None,
+		bitrate: None,
+		page_count: None,
+	};
+	meta.create_file_variant(alice, f_id, variant).await.unwrap();
+	meta.finalize_file(alice, f_id, "f1~zqm-p7-html").await.unwrap();
+	let link = link_token(fx, alice, ALICE, "zqref-p7-html", &created.entry_id, 'R').await;
+
+	let get = async |uri: &str, tok: Option<&str>, range: bool| {
+		let mut r = req(ALICE, Method::GET, uri, tok, Body::empty());
+		if range {
+			r.headers_mut().insert(axum::http::header::RANGE, "bytes=0-4".parse().unwrap());
+		}
+		let resp = tower::ServiceExt::oneshot(fx.api.clone(), r).await.unwrap();
+		let h =
+			|n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+		let hs = [
+			"content-type",
+			"content-security-policy",
+			"x-content-type-options",
+			"content-disposition",
+			"cache-control",
+		]
+		.map(h);
+		(resp.status(), hs)
+	};
+
+	let file = "/api/files/f1~zqm-p7-html";
+	let owner = bearer(fx.subject("owner@alice")).unwrap();
+	for (who, tok) in [("owner", owner), ("sharelink-r", link.as_str())] {
+		for range in [false, true] {
+			let (st, [ct, csp, nosniff, disp, cache]) = get(file, Some(tok), range).await;
+			let want = if range { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+			assert_eq!(st, want, "{who} range={range}");
+			assert_eq!(ct, "text/html", "{who} range={range}");
+			assert!(csp.starts_with("sandbox; default-src 'none'"), "{who} range={range}: {csp}");
+			assert_eq!(nosniff, "nosniff", "{who} range={range}");
+			assert_eq!(disp, "attachment", "{who} range={range}");
+			assert_eq!(cache, "private, no-cache", "{who} range={range}");
+		}
+	}
+
+	let (st, [ct, ..]) = get(&format!("/api/variants/{blob}"), Some(owner), false).await;
+	assert!(st.is_success(), "owner reads the variant: {st}");
+	assert_eq!(ct, "application/octet-stream", "the blob route served a stored type");
+
+	for who in ["stranger@alice.test", "follower@alice.test", "idp-key@alice"] {
+		let tok = bearer(fx.subject(who));
+		let (st, _) = get(file, tok, false).await;
+		assert!(!st.is_success(), "{who} reads the stored-type file: {st}");
+	}
+}
+
+/// `/apps/<dir>/` bundles fail closed: only a directory whose own manifest names it and is not
+/// flagged `untrusted` runs un-sandboxed (COOP); every other one gets the untrusted-app CSP.
+/// Bundles are public and anonymous, so there is no subject dimension: the negative cases are
+/// the spellings and manifests that must stay sandboxed. The apps are written into the
+/// fixture's `dist` in `fixture.rs`.
+#[tokio::test]
+async fn bundled_app_bundle_csp() {
+	let _g = FIXTURE_LOCK.read().await;
+	let fx = setup().await;
+	let get = async |uri: &str| {
+		let r = req(ALICE, Method::GET, uri, None, Body::empty());
+		let resp = tower::ServiceExt::oneshot(fx.api.clone(), r).await.unwrap();
+		let h = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_owned);
+		(resp.status(), h("content-security-policy"), h("cross-origin-opener-policy"))
+	};
+
+	let (st, csp, coop) = get("/apps/quillo/index.html").await;
+	assert_eq!(st, StatusCode::OK, "quillo");
+	assert_eq!((csp, coop.as_deref()), (None, Some("same-origin")), "quillo");
+
+	for uri in [
+		"/apps/viewillo/index.html",
+		"/apps/VIEWILLO/index.html",
+		"/apps/mismatch/index.html",
+		"/apps/nomanifest/index.html",
+	] {
+		let (st, csp, coop) = get(uri).await;
+		// `VIEWILLO` 404s on a case-sensitive filesystem; a served one must still be sandboxed.
+		if uri.contains("VIEWILLO") && st == StatusCode::NOT_FOUND {
+			continue;
+		}
+		assert_eq!(st, StatusCode::OK, "{uri}");
+		assert_eq!(csp.as_deref(), Some(cloudillo::file::apkg::UNTRUSTED_APP_CSP), "{uri}");
+		assert_eq!(coop, None, "{uri}");
+	}
+}
+
 /// `/api/settings*` act on the caller's own tenant: `?tenant=<other>` reads and writes nothing
 /// of the other tenant, for a stranger, a leader and SADM alike.
 /// Each tenant holds a distinct value, so a body tells whose it is.
