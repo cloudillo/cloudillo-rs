@@ -176,14 +176,21 @@ pub async fn create_server(
 ) -> Result<tokio::task::JoinHandle<Result<(), std::io::Error>>, std::io::Error> {
 	let addr = SocketAddr::from_str(listen).map_err(|_| std::io::ErrorKind::Other)?;
 	let mode = state.opts.mode;
-	let tls = (!matches!(mode, crate::ServerMode::Proxy)).then(|| {
+	let tls = if matches!(mode, crate::ServerMode::Proxy) {
+		None
+	} else {
+		let provider = rustls::crypto::CryptoProvider::get_default()
+			.cloned()
+			.ok_or_else(|| std::io::Error::other("no rustls crypto provider installed"))?;
 		let cert_resolver = Arc::new(CertResolver::new(state.clone()));
-		let mut server_config = rustls::ServerConfig::builder()
+		let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+			.with_safe_default_protocol_versions()
+			.map_err(std::io::Error::other)?
 			.with_no_client_auth()
 			.with_cert_resolver(cert_resolver);
 		server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-		axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(server_config))
-	});
+		Some(axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(server_config)))
+	};
 
 	let proxy_protocol =
 		!state.opts.proxy_protocol.is_empty() && matches!(mode, crate::ServerMode::StreamProxy);
