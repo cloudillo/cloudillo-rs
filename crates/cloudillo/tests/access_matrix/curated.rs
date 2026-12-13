@@ -1072,6 +1072,55 @@ pub const AC: &[Row] = &[
 	// The subtypes the client sends are listed (MSG:TEXT, POST:VIDEO).
 	("AC-256", "owner@alice", "container-p-tenant-active@alice", MSG_TEXT, "Allow"),
 	("AC-257", "owner@alice", "", POST_VIDEO, "Allow"),
+	// Stars live on the reader's home node: the owner only, even on actions it does not
+	// store (a community post starred from the community feed); every other caller is 403.
+	("AC-262", "owner@alice", "post-d-tenant-active@alice", ACT_STAR, "Allow"),
+	("AC-263", "stranger@alice", "post-p-tenant-active@alice", ACT_STAR, "Deny"),
+	("AC-264", "owner@alice", "", ACT_STAR_ABSENT, "Allow"),
+	("AC-265", "anon@alice", "post-p-tenant-active@alice", ACT_STAR, "Deny"),
+	("AC-266", "sharelink-w@alice", "post-p-tenant-active@alice", ACT_STAR, "Deny"),
+	("AC-267", "follower@alice", "post-p-tenant-active@alice", ACT_STAR, "Deny"),
+	("AC-268", "idp-ident@alice", "post-p-tenant-active@alice", ACT_STAR, "Deny"),
+	("AC-269", "idp-mgmt@alice", "post-p-tenant-active@alice", ACT_STAR, "Deny"),
+	("AC-270", "owner@alice", "post-p-tenant-draft@alice", ACT_STAR, "Allow"),
+	("AC-271", "stranger@alice", "post-p-tenant-draft@alice", ACT_STAR, "Deny"),
+	("AC-272", "sharelink-w@alice", "post-p-tenant-draft@alice", ACT_STAR, "Deny"),
+	// Reading them back (`GET /api/actions/user-data`): the owner only.
+	("AC-280", "owner@alice", "", ACT_USER_DATA, "Allow"),
+	("AC-281", "follower@alice", "", ACT_USER_DATA, "Deny"),
+	("AC-282", "stranger@alice", "", ACT_USER_DATA, "Deny"),
+	("AC-283", "anon@alice", "", ACT_USER_DATA, "Deny"),
+	("AC-284", "sharelink-w@alice", "", ACT_USER_DATA, "Deny"),
+	("AC-285", "owner-scoped-w@alice", "", ACT_USER_DATA, "Deny"),
+	// Post hashtags: any authenticated caller, guarded like `GET /api/actions` (which tags each
+	// one sees: `main.rs` `tags_posts_guarded`). A share link's file scope never reaches it.
+	("AC-273", "owner@alice", "", TAGS_POSTS, "Allow"),
+	("AC-274", "follower@alice", "", TAGS_POSTS, "Allow"),
+	("AC-275", "stranger@alice", "", TAGS_POSTS, "Allow"),
+	("AC-276", "sharelink-w@alice", "", TAGS_POSTS, "Deny"),
+	("AC-277", "idp-ident@alice", "", TAGS_POSTS, "Allow"),
+	("AC-278", "idp-mgmt@alice", "", TAGS_POSTS, "Deny"),
+	("AC-279", "anon@alice", "", TAGS_POSTS, "Deny"),
+	// Stars: a scoped key and every community role or credential short of the owner are 403.
+	("AC-286", "owner-scoped-w@alice", "post-p-tenant-active@alice", ACT_STAR, "Deny"),
+	("AC-287", "owner@club", "cur-chan-open-contrib-post@club", ACT_STAR, "Allow"),
+	("AC-288", "m_leader@club", "cur-chan-open-contrib-post@club", ACT_STAR, "Deny"),
+	("AC-289", "m_moderator@club", "cur-chan-open-contrib-post@club", ACT_STAR, "Deny"),
+	("AC-290", "hatted@club", "cur-chan-open-contrib-post@club", ACT_STAR, "Deny"),
+	("AC-291", "mkey-leader@club", "cur-chan-open-contrib-post@club", ACT_STAR, "Deny"),
+	// Reading stars back: IdP keys and community roles are not the owner.
+	("AC-292", "idp-ident@alice", "", ACT_USER_DATA, "Deny"),
+	("AC-293", "idp-mgmt@alice", "", ACT_USER_DATA, "Deny"),
+	("AC-294", "m_leader@club", "", ACT_USER_DATA, "Deny"),
+	("AC-295", "m_follower@club", "", ACT_USER_DATA, "Deny"),
+	("AC-296", "mkey-leader@club", "", ACT_USER_DATA, "Deny"),
+	// Post hashtags: a file-scoped key never reaches them (`scope_permits` is fail-closed:
+	// file routes only, as `GET /api/actions`); community members list them, guarded (see
+	// `main.rs` `tags_posts_guarded_club`).
+	("AC-297", "owner-scoped-w@alice", "", TAGS_POSTS, "Deny"),
+	("AC-298", "m_follower@club", "", TAGS_POSTS, "Allow"),
+	("AC-299", "m_leader@club", "", TAGS_POSTS, "Allow"),
+	("AC-300", "hatted@club", "", TAGS_POSTS, "Allow"),
 ];
 
 /// FSHR to a profile connected to the host (`m-follower.test` on club, `connected.test` on alice),
@@ -1482,6 +1531,15 @@ const RS_NOTIFY: Route = Call("PATCH", "/api/reader-state/A/{obj}", r#"{"notify"
 const RS_CLEAR_NOTIFY: Route = Call("PATCH", "/api/reader-state/A/{obj}", r#"{"notify":null}"#);
 /// Same, a flag.
 const RS_PIN: Route = Call("PATCH", "/api/reader-state/A/{obj}", r#"{"pinned":true}"#);
+/// `PATCH /api/actions/{obj}/user-data`: the owner's private star.
+const ACT_STAR: Route = Call("PATCH", "/api/actions/{obj}/user-data", r#"{"starred":true}"#);
+/// Same, on an action this node does not store.
+const ACT_STAR_ABSENT: Route =
+	Call("PATCH", "/api/actions/zqm-nope/user-data", r#"{"starred":true}"#);
+/// `GET /api/actions/user-data`: the owner's stars for a list of ids.
+const ACT_USER_DATA: Route = Get("/api/actions/user-data?ids=zqm-a,zqm-b");
+/// `GET /api/tags?source=posts`: post hashtags.
+const TAGS_POSTS: Route = Call("GET", "/api/tags?source=posts&include=counts", "");
 /// A DM peer with no profile row.
 const RS_UNKNOWN_PEER: Route =
 	Call("PATCH", "/api/reader-state/P:MSG/nobody.test", r#"{"archived":true}"#);
@@ -4365,6 +4423,21 @@ pub const PT: &[Row] = &[
 	// A hat is a member.
 	("PT-07", "hatted@club", "", Profiles("status=blocked,banned"), "Roles"),
 	("PT-08", "m_supporter@club", "", Profiles("status=blocked,banned"), "Roles"),
+	// `sort=role` only reorders: every tier keeps its unsorted projection (PT-01..08).
+	("PT-70", "owner@club", "", Profiles("status=blocked,banned&sort=role"), "Hidden"),
+	("PT-71", "m_contributor@club", "", Profiles("status=blocked,banned&sort=role"), "Roles"),
+	("PT-72", "m_follower@club", "", Profiles("status=blocked,banned&sort=role"), "Bare"),
+	("PT-73", "stranger@club", "", Profiles("status=blocked,banned&sort=role"), "Bare"),
+	("PT-74", "anon@club", "", Profiles("status=blocked,banned&sort=role"), "Deny"),
+	// `role=` filters by role, so it is for members only: other users get an empty list,
+	// whatever the stored roles; a share link and an `idp_` key are refused outright.
+	("PT-75", "owner@club", "", Ids("/api/profiles?role=contributor"), "Listed"),
+	("PT-76", "m_contributor@club", "", Ids("/api/profiles?role=contributor"), "Listed"),
+	("PT-77", "stranger@club", "", Ids("/api/profiles?role=contributor"), "Empty"),
+	("PT-78", "m_follower@club", "", Ids("/api/profiles?role=contributor"), "Empty"),
+	("PT-79", "sharelink-r@club", "", Ids("/api/profiles?role=contributor"), "Deny"),
+	("PT-80", "idp-mgmt@club", "", Ids("/api/profiles?role=contributor"), "Deny"),
+	("PT-81", "anon@club", "", Ids("/api/profiles?role=contributor"), "Deny"),
 	("PT-10", "m_contributor@club", "", Partners, "Listed"),
 	("PT-11", "stranger@club", "", Partners, "Listed"),
 	("PT-12", "anon@club", "", Partners, "Listed"),

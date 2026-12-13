@@ -21,6 +21,7 @@ use cloudillo_types::auth_adapter::AuthCtx;
 use cloudillo_types::meta_adapter::{
 	ListProfileOptions, ProfileConnectionStatus, ProfileStatus, ProfileType,
 };
+use cloudillo_types::roles::{profile_role_rank, role_level};
 use cloudillo_types::types::{ApiResponse, CursorData, ProfileView};
 use cloudillo_types::utils::normalize_id_tag;
 
@@ -176,6 +177,13 @@ pub struct ListProfilesQuery {
 	cursor: Option<String>,
 	/// Page size (default 50, max 100).
 	limit: Option<u32>,
+	/// Sort order: `role` (role rank, then `id_tag`); omitted → `id_tag`.
+	sort: Option<String>,
+	/// Sort direction: 'asc' or 'desc' (default: desc for role)
+	#[serde(rename = "sortDir")]
+	sort_dir: Option<String>,
+	/// Minimum role (a `ROLE_HIERARCHY` word): only profiles at or above it.
+	role: Option<String>,
 }
 
 /// `connection=` query value (tri-state enum word). An unknown word is a 400 — an
@@ -224,8 +232,18 @@ fn parse_status_list(value: &[String]) -> ClResult<Option<Box<[ProfileStatus]>>>
 ///   q: Optional search term to filter profiles by id_tag or name
 ///   limit: Results per page (default 50, max 100)
 ///   cursor: Opaque cursor from the previous page's `next`
+///   sort: `role` orders by role rank (highest first by default), then `id_tag`
+///   sortDir: `asc` | `desc`
+///   role: minimum role word (`follower` … `leader`); a follower or connection with no
+///     stored role ranks as `follower`
 ///
-/// Ordered by `id_tag` (the adapter's keyset); `next` is set when another page exists.
+/// Ordered by `id_tag` (the adapter's keyset) unless `sort` is given; `next` is set when
+/// another page exists. The first page (no `cursor`) also carries `total`, the number of
+/// matching profiles.
+///
+/// `sort=role` and `role` follow the `roles` visibility below: from a non-member `role`
+/// yields an empty list (ignoring it would widen the result) and `sort=role` is ignored (the
+/// order would reveal who holds which role).
 ///
 /// Status default policy: when `status` is omitted, the handler defaults to
 /// the visible set `[Active, Muted]` — Active is the default state, Muted is
@@ -260,20 +278,40 @@ pub async fn list_profiles(
 	let member = tier.max_role.is_some();
 	let sees = ConnectionSight::new(&app, tn_id, tier).await?;
 	let limit = params.limit.unwrap_or(50).clamp(1, 100);
-	let after_id_tag = match params.cursor.as_deref() {
-		None => None,
-		Some(c) => Some(
-			CursorData::decode(c)
-				.filter(|c| c.s == "profile")
-				.ok_or_else(|| Error::ValidationError("invalid cursor".into()))?
-				.id,
-		),
-	};
 
 	let empty = || {
 		let response = ApiResponse::new(Vec::new());
 		Ok((StatusCode::OK, Json(response)))
 	};
+
+	if let Some(s) = params.sort.as_deref().filter(|&s| s != "role") {
+		return Err(Error::ValidationError(format!("unknown sort `{s}`")));
+	}
+	if let Some(d) = params.sort_dir.as_deref().filter(|&d| d != "asc" && d != "desc") {
+		return Err(Error::ValidationError(format!("unknown sortDir `{d}`")));
+	}
+	let min_role = match params.role.as_deref() {
+		None => None,
+		Some(r) => Some(
+			role_level(r).ok_or_else(|| Error::ValidationError(format!("unknown role `{r}`")))?,
+		),
+	};
+	if min_role.is_some() && !(full || member) {
+		return empty();
+	}
+	let by_role = params.sort.is_some() && (full || member);
+	let cursor_kind = if by_role { "role" } else { "profile" };
+	let cursor = match params.cursor.as_deref() {
+		None => None,
+		Some(c) => Some(
+			CursorData::decode(c)
+				.filter(|c| c.s == cursor_kind && (!by_role || c.v.is_i64()))
+				.ok_or_else(|| Error::ValidationError("invalid cursor".into()))?,
+		),
+	};
+	let first_page = cursor.is_none();
+	let after_rank = cursor.as_ref().and_then(|c| c.v.as_i64());
+	let after_id_tag = cursor.map(|c| c.id);
 	let parsed = params.connection.map(ProfileConnectionStatus::from);
 	// Non-owners list only the profile types whose connections they may see: every row is
 	// one of the tenant's contacts, so the list itself reveals the relationship.
@@ -314,18 +352,31 @@ pub async fn list_profiles(
 		exclude_id_tag: Some(tenant_id_tag.to_string()),
 		trust_set: params.trust_set.filter(|_| full),
 		hidden_in_home: None,
-		// `id_tag`-ordered keyset page; one extra row tells whether another page exists
+		// Keyset page; one extra row tells whether another page exists
 		limit: Some(limit + 1),
 		after_id_tag,
+		sort: by_role.then(|| "role".into()),
+		sort_dir: params.sort_dir.filter(|_| by_role),
+		min_role,
+		after_rank,
 	};
 
 	// Fetch profiles with optional search
 	let mut profiles_list = app.meta_adapter.list_profiles(tn_id, &opts).await?;
+	// First page only. A short page is the whole result, so the COUNT is skipped.
+	let total = if !first_page {
+		None
+	} else if profiles_list.len() <= limit as usize {
+		Some(i64::try_from(profiles_list.len()).unwrap_or(i64::MAX))
+	} else {
+		Some(app.meta_adapter.count_profiles(tn_id, &opts).await?)
+	};
 	let next = if profiles_list.len() > limit as usize {
 		profiles_list.truncate(limit as usize);
-		profiles_list
-			.last()
-			.map(|p| CursorData::new("profile", serde_json::Value::Null, &p.id_tag).encode())
+		profiles_list.last().map(|p| {
+			let v = if by_role { profile_role_rank(p).into() } else { serde_json::Value::Null };
+			CursorData::new(cursor_kind, v, &p.id_tag).encode()
+		})
 	} else {
 		None
 	};
@@ -359,7 +410,8 @@ pub async fn list_profiles(
 		})
 		.collect();
 
-	let response = ApiResponse::with_next(profiles, next);
+	let mut response = ApiResponse::with_next(profiles, next);
+	response.total = total;
 
 	Ok((StatusCode::OK, Json(response)))
 }

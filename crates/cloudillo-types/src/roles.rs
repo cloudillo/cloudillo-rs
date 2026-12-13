@@ -23,6 +23,15 @@ pub fn role_level(role: &str) -> Option<usize> {
 	ROLE_HIERARCHY.iter().position(|&r| r == role)
 }
 
+/// Role rank as the meta adapter's `sort=role` computes it (`role_rank_sql`, kept in step by a
+/// parity test): the highest stored role's [`ROLE_HIERARCHY`] index, else `follower` for a
+/// follower or connection, else 0.
+pub fn profile_role_rank(p: &Profile<Box<str>>) -> i64 {
+	let stored = p.roles.iter().flatten().filter_map(|r| role_level(r)).max().unwrap_or(0);
+	let floor = usize::from(p.follower || p.connected.is_connected());
+	i64::try_from(stored.max(floor)).unwrap_or(0)
+}
+
 /// Expands hierarchical roles from highest role to all inherited roles
 ///
 /// Given a list of roles (typically just the highest one), this function

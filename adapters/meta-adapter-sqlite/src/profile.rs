@@ -4,6 +4,7 @@
 //! Profile management and caching
 
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use sqlx::{Row, SqlitePool};
 
@@ -13,6 +14,7 @@ use cloudillo_types::meta_adapter::{
 	ProfileRelation, ProfileStatus, ProfileTrust, ProfileType, PublicProfileRow,
 	UpsertProfileFields, UpsertResult,
 };
+use cloudillo_types::roles::ROLE_HIERARCHY;
 use cloudillo_types::types::{BadgeView, PublicProfile};
 use cloudillo_types::utils::{normalize_id_tag, parse_roles};
 use cloudillo_types::{prelude::*, types::ApiTime};
@@ -134,21 +136,32 @@ fn trust_to_db(trust: ProfileTrust) -> &'static str {
 	}
 }
 
-/// List profiles with filtering options
-pub(crate) async fn list(
-	db: &SqlitePool,
+/// Role rank of a profile row as SQL: its highest stored role's index in `ROLE_HIERARCHY`,
+/// else `follower` for a follower or connection (as `effective_roles` and the shell's
+/// `clearsFloor`), else 0. `roles` holds the comma-separated highest roles.
+fn role_rank_sql() -> &'static str {
+	static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+	SQL.get_or_init(|| {
+		let mut sql = String::from("(CASE");
+		for (rank, role) in ROLE_HIERARCHY.iter().enumerate().skip(1).rev() {
+			let _ = write!(
+				sql,
+				" WHEN instr(','||replace(coalesce(roles,''),' ','')||',', ',{role},')>0 THEN {rank}"
+			);
+		}
+		// `connected=1` matches both the TEXT '1' and the legacy INTEGER 1.
+		sql += " WHEN follower=1 OR connected=1 THEN 1 ELSE 0 END)";
+		sql
+	})
+}
+
+/// The `WHERE` clause shared by [`list`] and [`count`].
+fn push_profile_filters(
+	query: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
 	tn_id: TnId,
 	opts: &ListProfileOptions,
-) -> ClResult<Vec<Profile<Box<str>>>> {
-	let mut query = sqlx::QueryBuilder::new(concat!(
-		"SELECT id_tag, name, type, profile_pic, status, synced_at, following, follower, connected, roles, trust, hidden_in_home, hat_roles, peer_hat_roles, hats, ",
-		crate::reader_state::rs_cols!("rm"),
-		", ",
-		crate::reader_state::rs_cols!("rp"),
-		" FROM profiles LEFT JOIN reader_state rm ON rm.tn_id=profiles.tn_id AND rm.kind='P:MSG' AND rm.ref=profiles.id_tag LEFT JOIN reader_state rp ON rp.tn_id=profiles.tn_id AND rp.kind='P:POST' AND rp.ref=profiles.id_tag",
-		" WHERE type IS NOT NULL AND profiles.tn_id=",
-	));
-	query.push_bind(tn_id.0);
+) {
+	query.push(" WHERE type IS NOT NULL AND profiles.tn_id=").push_bind(tn_id.0);
 
 	if let Some(typ) = opts.typ {
 		let type_char = match typ {
@@ -247,18 +260,80 @@ pub(crate) async fn list(
 		}
 	}
 
-	// Default is the name-ordered top-100 every UI listing expects. `limit`/`after_id_tag`
-	// switch to an `id_tag` keyset — the only order stable enough to walk a whole tenant
-	// while it is being written to.
-	if let (None, None) = (opts.limit, &opts.after_id_tag) {
-		query.push(" ORDER BY name LIMIT 100");
-	} else {
-		if let Some(after) = &opts.after_id_tag {
-			query.push(" AND id_tag > ").push_bind(normalize_id_tag(after).into_owned());
+	if let Some(min) = opts.min_role {
+		query.push(format!(" AND {}>={min}", role_rank_sql()));
+	}
+}
+
+/// Count profiles matching the filters of `opts` (no paging, no sort)
+pub(crate) async fn count(
+	db: &SqlitePool,
+	tn_id: TnId,
+	opts: &ListProfileOptions,
+) -> ClResult<i64> {
+	let mut query = sqlx::QueryBuilder::new("SELECT COUNT(*) FROM profiles");
+	push_profile_filters(&mut query, tn_id, opts);
+	let row = query.build().fetch_one(db).await.db()?;
+	row.try_get(0).db()
+}
+
+/// List profiles with filtering options
+pub(crate) async fn list(
+	db: &SqlitePool,
+	tn_id: TnId,
+	opts: &ListProfileOptions,
+) -> ClResult<Vec<Profile<Box<str>>>> {
+	let mut query = sqlx::QueryBuilder::new(concat!(
+		"SELECT id_tag, name, type, profile_pic, status, synced_at, following, follower, connected, roles, trust, hidden_in_home, hat_roles, peer_hat_roles, hats, ",
+		crate::reader_state::rs_cols!("rm"),
+		", ",
+		crate::reader_state::rs_cols!("rp"),
+		" FROM profiles LEFT JOIN reader_state rm ON rm.tn_id=profiles.tn_id AND rm.kind='P:MSG' AND rm.ref=profiles.id_tag LEFT JOIN reader_state rp ON rp.tn_id=profiles.tn_id AND rp.kind='P:POST' AND rp.ref=profiles.id_tag",
+	));
+	push_profile_filters(&mut query, tn_id, opts);
+
+	match opts.sort.as_deref() {
+		None => {
+			// Default is the name-ordered top-100 every UI listing expects. `limit`/`after_id_tag`
+			// switch to an `id_tag` keyset — the only order stable enough to walk a whole tenant
+			// while it is being written to.
+			if let (None, None) = (opts.limit, &opts.after_id_tag) {
+				query.push(" ORDER BY name LIMIT 100");
+			} else {
+				if let Some(after) = &opts.after_id_tag {
+					query.push(" AND id_tag > ").push_bind(normalize_id_tag(after).into_owned());
+				}
+				query
+					.push(" ORDER BY id_tag LIMIT ")
+					.push_bind(i64::from(opts.limit.unwrap_or(100).clamp(1, 1000)));
+			}
 		}
-		query
-			.push(" ORDER BY id_tag LIMIT ")
-			.push_bind(i64::from(opts.limit.unwrap_or(100).clamp(1, 1000)));
+		Some("role") => {
+			let rank = role_rank_sql();
+			let desc = match opts.sort_dir.as_deref() {
+				None | Some("desc") => true,
+				Some("asc") => false,
+				Some(d) => return Err(Error::ValidationError(format!("unknown sortDir `{d}`"))),
+			};
+			if let (Some(after_rank), Some(after)) = (opts.after_rank, &opts.after_id_tag) {
+				let after = normalize_id_tag(after).into_owned();
+				query
+					.push(format!(" AND ({rank} {} ", if desc { '<' } else { '>' }))
+					.push_bind(after_rank)
+					.push(format!(" OR ({rank}="))
+					.push_bind(after_rank)
+					.push(" AND id_tag>")
+					.push_bind(after)
+					.push("))");
+			}
+			query
+				.push(format!(
+					" ORDER BY {rank} {}, id_tag ASC LIMIT ",
+					if desc { "DESC" } else { "ASC" }
+				))
+				.push_bind(i64::from(opts.limit.unwrap_or(100).clamp(1, 1000)));
+		}
+		Some(s) => return Err(Error::ValidationError(format!("unknown sort `{s}`"))),
 	}
 
 	let res = query.build().fetch_all(db).await.db()?;
@@ -1215,6 +1290,70 @@ mod tests {
 				(Box::from("plain.example"), roles(&["follower"])),
 			]
 		);
+	}
+
+	// `role_rank_sql` (the `sort=role` / `role=` SQL) and `profile_role_rank` (the handler's
+	// cursor value) must rank every row alike, or keyset pages skip or repeat rows.
+	#[tokio::test]
+	async fn role_rank_sql_matches_profile_role_rank() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+
+		let mut rows: Vec<(String, Option<String>, bool, Option<&str>)> = vec![
+			("none.example".into(), None, false, None),
+			("multi.example".into(), Some("supporter,moderator".into()), false, None),
+			("spaced.example".into(), Some("follower , contributor".into()), false, None),
+			("unknown.example".into(), Some("SADM".into()), false, None),
+			("follower.example".into(), None, true, None),
+			("connected.example".into(), None, false, Some("1")),
+			("pending.example".into(), None, false, Some("R")),
+		];
+		for role in ROLE_HIERARCHY {
+			rows.push((format!("{role}.role.example"), Some((*role).into()), false, None));
+		}
+		for (tag, roles, follower, connected) in &rows {
+			insert_profile(&db, tn_id, tag, "P", None).await;
+			sqlx::query(
+				"UPDATE profiles SET roles=?, follower=?, connected=? WHERE tn_id=? AND id_tag=?",
+			)
+			.bind(roles)
+			.bind(follower)
+			.bind(connected)
+			.bind(tn_id.0)
+			.bind(tag)
+			.execute(&db)
+			.await
+			.expect("set profile");
+		}
+		// Legacy INTEGER 1 in `connected`.
+		insert_profile(&db, tn_id, "int-connected.example", "P", None).await;
+		sqlx::query("UPDATE profiles SET connected=1 WHERE tn_id=? AND id_tag=?")
+			.bind(tn_id.0)
+			.bind("int-connected.example")
+			.execute(&db)
+			.await
+			.expect("set int connected");
+
+		let sql_ranks: HashMap<String, i64> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+			"SELECT id_tag, {} FROM profiles",
+			role_rank_sql()
+		)))
+		.fetch_all(&db)
+		.await
+		.expect("sql ranks")
+		.into_iter()
+		.collect();
+		let listed = list(&db, tn_id, &ListProfileOptions::default()).await.expect("list");
+		assert_eq!(listed.len(), rows.len() + 1);
+		for p in &listed {
+			assert_eq!(
+				sql_ranks.get(&*p.id_tag).copied(),
+				Some(cloudillo_types::roles::profile_role_rank(p)),
+				"{}",
+				p.id_tag
+			);
+		}
 	}
 
 	#[test]

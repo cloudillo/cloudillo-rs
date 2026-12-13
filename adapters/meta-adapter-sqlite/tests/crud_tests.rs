@@ -211,6 +211,10 @@ async fn test_list_profiles() {
 		hidden_in_home: None,
 		limit: None,
 		after_id_tag: None,
+		sort: None,
+		sort_dir: None,
+		min_role: None,
+		after_rank: None,
 	};
 	let result = adapter.list_profiles(tn_id, &opts).await;
 
@@ -240,6 +244,126 @@ async fn test_list_profiles_exclude_id_tag() {
 	let opts = ListProfileOptions::default();
 	let profiles = adapter.list_profiles(tn_id, &opts).await.expect("Should list profiles");
 	assert!(profiles.iter().any(|p| &*p.id_tag == "alice"), "own row must be listed by default");
+}
+
+/// Seeds: lead (leader), mod (moderator,SADM), conn (connected, no roles), fol (follower,
+/// no roles), sup (supporter), none (no relationship). Ranks 5,4,1,1,2,0.
+async fn seed_role_profiles(adapter: &MetaAdapterSqlite, tn_id: TnId) {
+	adapter.create_tenant(tn_id, "owner").await.expect("Should create tenant");
+	let cases: [(&str, Option<&str>, bool, bool); 6] = [
+		("lead", Some("leader"), false, false),
+		("mod", Some("moderator,SADM"), false, false),
+		("conn", None, false, true),
+		("fol", None, true, false),
+		("sup", Some("supporter"), false, false),
+		("none", None, false, false),
+	];
+	for (id_tag, roles, follower, connected) in cases {
+		let fields = UpsertProfileFields {
+			name: Patch::Value(id_tag.into()),
+			typ: Patch::Value(ProfileType::Person),
+			roles: Patch::Value(
+				roles.map(|r| r.split(',').map(Box::from).collect::<Vec<Box<str>>>()),
+			),
+			follower: Patch::Value(follower),
+			connected: Patch::Value(if connected {
+				ProfileConnectionStatus::Connected
+			} else {
+				ProfileConnectionStatus::Disconnected
+			}),
+			..Default::default()
+		};
+		adapter
+			.upsert_profile(tn_id, id_tag, &fields)
+			.await
+			.expect("Should upsert profile");
+	}
+}
+
+fn role_opts(dir: Option<&str>) -> ListProfileOptions {
+	ListProfileOptions {
+		exclude_id_tag: Some("owner".into()),
+		sort: Some("role".into()),
+		sort_dir: dir.map(Into::into),
+		limit: Some(100),
+		..Default::default()
+	}
+}
+
+fn tags(profiles: &[cloudillo_types::meta_adapter::Profile<Box<str>>]) -> Vec<&str> {
+	profiles.iter().map(|p| p.id_tag.as_ref()).collect()
+}
+
+#[tokio::test]
+async fn test_list_profiles_role_sort() {
+	let (adapter, _temp) = create_test_adapter().await;
+	let tn_id = TnId(1);
+	seed_role_profiles(&adapter, tn_id).await;
+
+	let desc = adapter.list_profiles(tn_id, &role_opts(None)).await.expect("list");
+	assert_eq!(tags(&desc), ["lead", "mod", "sup", "conn", "fol", "none"]);
+
+	let asc = adapter.list_profiles(tn_id, &role_opts(Some("asc"))).await.expect("list");
+	assert_eq!(tags(&asc), ["none", "conn", "fol", "sup", "mod", "lead"]);
+
+	let bad = ListProfileOptions { sort: Some("nope".into()), ..Default::default() };
+	assert!(adapter.list_profiles(tn_id, &bad).await.is_err());
+}
+
+#[tokio::test]
+async fn test_list_profiles_role_keyset() {
+	let (adapter, _temp) = create_test_adapter().await;
+	let tn_id = TnId(1);
+	seed_role_profiles(&adapter, tn_id).await;
+
+	for (dir, want) in [
+		(None, ["lead", "mod", "sup", "conn", "fol", "none"]),
+		(Some("asc"), ["none", "conn", "fol", "sup", "mod", "lead"]),
+	] {
+		// Pages of 2, then 3; the boundary after the 4th row splits the rank-1 tie.
+		let mut seen = Vec::new();
+		let mut opts = ListProfileOptions { limit: Some(2), ..role_opts(dir) };
+		let ranks = |t: &str| match t {
+			"lead" => 5,
+			"mod" => 4,
+			"sup" => 2,
+			"conn" | "fol" => 1,
+			_ => 0,
+		};
+		loop {
+			let page = adapter.list_profiles(tn_id, &opts).await.expect("list");
+			let Some(last) = page.last() else { break };
+			opts.after_rank = Some(ranks(&last.id_tag));
+			opts.after_id_tag = Some(last.id_tag.to_string());
+			opts.limit = Some(3);
+			seen.extend(page.iter().map(|p| p.id_tag.to_string()));
+		}
+		assert_eq!(seen, want);
+	}
+}
+
+#[tokio::test]
+async fn test_list_profiles_min_role_and_count() {
+	let (adapter, _temp) = create_test_adapter().await;
+	let tn_id = TnId(1);
+	seed_role_profiles(&adapter, tn_id).await;
+
+	let opts = ListProfileOptions { min_role: Some(4), ..role_opts(None) };
+	assert_eq!(tags(&adapter.list_profiles(tn_id, &opts).await.expect("list")), ["lead", "mod"]);
+	assert_eq!(adapter.count_profiles(tn_id, &opts).await.expect("count"), 2);
+
+	// NULL roles + follower/connection rank as follower.
+	let opts = ListProfileOptions { min_role: Some(1), ..role_opts(None) };
+	let listed = adapter.list_profiles(tn_id, &opts).await.expect("list");
+	assert_eq!(tags(&listed), ["lead", "mod", "sup", "conn", "fol"]);
+	assert_eq!(adapter.count_profiles(tn_id, &opts).await.expect("count"), 5);
+
+	let all = ListProfileOptions { exclude_id_tag: Some("owner".into()), ..Default::default() };
+	let n = adapter.list_profiles(tn_id, &all).await.expect("list").len();
+	assert_eq!(
+		adapter.count_profiles(tn_id, &all).await.expect("count"),
+		i64::try_from(n).unwrap()
+	);
 }
 
 /// Helper: insert a Person profile with a given status (or NULL).

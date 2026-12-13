@@ -15,7 +15,7 @@ use crate::prelude::*;
 use cloudillo_core::abac;
 use cloudillo_core::extract::{Auth, IdTag};
 use cloudillo_core::roles::{FOLLOWER_LEVEL, highest_role_level};
-use cloudillo_types::meta_adapter::FileView;
+use cloudillo_types::meta_adapter::{FileView, ListActionOptions, TagSource};
 use cloudillo_types::types::ApiResponse;
 
 use crate::management::read_updated;
@@ -31,6 +31,8 @@ pub struct ListTagsQuery {
 	#[serde(default, deserialize_with = "cloudillo_types::meta_adapter::deserialize_split")]
 	pub include: Option<Vec<String>>,
 	pub limit: Option<u32>,
+	/// `files` (default) or `posts` (post hashtags, guarded like `GET /api/actions`).
+	pub source: Option<TagSource>,
 }
 
 pub async fn list_tags(
@@ -39,18 +41,47 @@ pub async fn list_tags(
 	IdTag(tenant_id_tag): IdTag,
 	Query(q): Query<ListTagsQuery>,
 ) -> ClResult<Json<ApiResponse<Vec<TagInfo>>>> {
-	// The tenant itself or an unscoped holder of a real community role (above follower).
-	// TODO: per-tag visibility — today every tag name/count is listed to those callers.
-	let allowed = abac::is_tenant_self(&auth, &tenant_id_tag)
-		|| (auth.scope.is_none() && highest_role_level(&auth.roles) > FOLLOWER_LEVEL);
-	if !allowed {
-		return Err(Error::PermissionDenied);
-	}
 	let with_counts = cloudillo_types::meta_adapter::includes(q.include.as_deref(), "counts");
-	let tags = app
-		.meta_adapter
-		.list_tags(auth.tn_id, q.prefix.as_deref(), with_counts, q.limit)
-		.await?;
+	let tags = match q.source.unwrap_or_default() {
+		TagSource::Files => {
+			// The tenant itself or an unscoped holder of a real community role (above follower).
+			// TODO: per-tag visibility — today every tag name/count is listed to those callers.
+			let allowed = abac::is_tenant_self(&auth, &tenant_id_tag)
+				|| (auth.scope.is_none() && highest_role_level(&auth.roles) > FOLLOWER_LEVEL);
+			if !allowed {
+				return Err(Error::PermissionDenied);
+			}
+			app.meta_adapter
+				.list_tags(auth.tn_id, q.prefix.as_deref(), with_counts, q.limit)
+				.await?
+		}
+		TagSource::Posts => {
+			// Any caller, guarded exactly as `GET /api/actions`; posts this tenant only relayed
+			// as a hat community stay out, as in the feed.
+			// Guests (no token) never reach this: the route is under `require_auth`.
+			// Published and pending posts only: drafts, scheduled and unfinalized rows never
+			// feed the tag list; `hide_pending` limits `C` to moderators and its issuer.
+			let mut viewer = ListActionOptions {
+				status: Some(vec!["A".into(), "C".into()]),
+				..Default::default()
+			};
+			let flags = cloudillo_core::channels::viewer_flags(Some(&auth), &tenant_id_tag);
+			cloudillo_core::channels::apply_viewer_guard(
+				&app,
+				auth.tn_id,
+				&tenant_id_tag,
+				&flags,
+				&mut viewer,
+				true,
+				false,
+			)
+			.await?;
+			let limit = Some(q.limit.unwrap_or(200).min(200));
+			app.meta_adapter
+				.list_post_tags(auth.tn_id, q.prefix.as_deref(), with_counts, limit, &viewer)
+				.await?
+		}
+	};
 
 	Ok(Json(ApiResponse::new(tags)))
 }

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use sqlx::{Row, SqlitePool};
 
 use crate::utils::Db;
+use cloudillo_types::meta_adapter::ListActionOptions;
 use cloudillo_types::prelude::*;
 
 /// List all tags with optional prefix filtering and counts
@@ -102,6 +103,49 @@ pub(crate) async fn list(
 
 		Ok(tags)
 	}
+}
+
+/// List post hashtags (`action_tags`) over the POSTs/REPOSTs `viewer` may list: the same status,
+/// draft, channel and visibility guards as `GET /api/actions` (`action::push_guarded_where`),
+/// so no count or name leaks from a post the viewer cannot see. Counts = distinct posts.
+pub(crate) async fn list_posts(
+	db: &SqlitePool,
+	tn_id: TnId,
+	prefix: Option<&str>,
+	with_counts: bool,
+	limit: Option<u32>,
+	viewer: &ListActionOptions,
+) -> ClResult<Vec<TagInfo>> {
+	let query = sqlx::QueryBuilder::new(
+		"SELECT t.tag, COUNT(DISTINCT a.a_id) AS cnt FROM actions a \
+		 JOIN action_tags t ON t.tn_id = a.tn_id AND t.a_id = a.a_id",
+	);
+	let mut query = crate::action::push_guarded_where(query, tn_id, viewer);
+	query.push(" AND a.type IN ('POST','REPOST')");
+	if let Some(p) = prefix {
+		query
+			.push(" AND t.tag LIKE ")
+			.push_bind(format!("{}%", crate::utils::escape_like(p)))
+			.push(" ESCAPE '\\'");
+	}
+	query.push(if with_counts {
+		" GROUP BY t.tag ORDER BY cnt DESC, t.tag"
+	} else {
+		" GROUP BY t.tag ORDER BY t.tag"
+	});
+	if let Some(lim) = limit {
+		query.push(" LIMIT ").push_bind(i64::from(lim));
+	}
+	let rows = query.build().fetch_all(db).await.db()?;
+	rows.iter()
+		.map(|row| {
+			let count: i64 = row.try_get("cnt").db()?;
+			Ok(TagInfo {
+				tag: row.try_get("tag").db()?,
+				count: with_counts.then(|| u32::try_from(count).unwrap_or(u32::MAX)),
+			})
+		})
+		.collect()
 }
 
 /// Add a tag to a file

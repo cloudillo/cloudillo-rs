@@ -43,35 +43,27 @@ pub async fn list_actions(
 	Query(mut opts): Query<meta_adapter::ListActionOptions>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<Vec<meta_adapter::ActionView>>>)> {
 	opts.apply_include();
-	let is_tenant = maybe_auth
-		.as_ref()
-		.is_some_and(|a| cloudillo_core::abac::is_tenant_self(a, &tenant_id_tag));
+	// A share link or via-embed naming the tenant is anonymous here (`viewer.auth = None`).
+	let viewer = cloudillo_core::channels::viewer_flags(maybe_auth.as_ref(), &tenant_id_tag);
+	let cloudillo_core::channels::ViewerFlags { is_tenant, is_leader, is_moderator, .. } = viewer;
 	// `subscribed` reads the tenant's own follow state.
 	if opts.subscribed == Some(true) && !is_tenant {
 		return Err(Error::PermissionDenied);
 	}
-	// A credential that names the tenant without being its account (a share link, via-embed)
-	// is anonymous here: every visibility rule below reads the tenant's id_tag as owner.
-	let maybe_auth = maybe_auth
-		.filter(|a| !cloudillo_core::abac::names_tenant_without_being_it(a, &tenant_id_tag));
-	// A leader sees what a single GET lets them see: `abac`'s leader override, which a
-	// delegated (scoped) token never gets.
-	let is_leader = maybe_auth.as_ref().is_some_and(cloudillo_core::abac::is_unscoped_leader);
-	let is_moderator = maybe_auth.as_ref().is_some_and(cloudillo_core::abac::is_unscoped_moderator);
-
 	// `status=` narrows, never widens: only visible statuses pass (unknown ones too stay out),
-	// and pending moderation (`C`) is the tenant's and its moderators'. A group moderator+
+	// and pending moderation (`C`) is limited in SQL (`hide_pending`) to the tenant's, its
+	// moderators' and the caller's own rows. A group moderator+
 	// asking for `C` alone gets the knocks (SUBS) on their own groups, narrowed by `subject`
 	// in the query itself so `limit` stays exact.
+	let mut knocks_only = false;
 	if let Some(status) = opts.status.take() {
-		let knocks_only = !is_tenant && !is_moderator && status.iter().all(|s| s == "C");
+		knocks_only = !is_tenant && !is_moderator && status.iter().all(|s| s == "C");
 		let mut status: Vec<String> = status
 			.into_iter()
 			.filter(|s| meta_adapter::VISIBLE_ACTION_STATUSES.contains(&s.as_str()))
-			.filter(|s| is_tenant || is_moderator || knocks_only || s != "C")
 			.collect();
 		if knocks_only && !status.is_empty() {
-			let groups = match maybe_auth.as_ref() {
+			let groups = match viewer.auth {
 				Some(auth) => moderated_groups(&app, tn_id, &auth.id_tag).await?,
 				None => Vec::new(),
 			};
@@ -104,15 +96,10 @@ pub async fn list_actions(
 	}
 
 	// Filter actions by visibility based on subject's access level
-	let (subject_id_tag, is_authenticated) = match &maybe_auth {
+	let (subject_id_tag, is_authenticated) = match viewer.auth {
 		Some(auth) => (auth.id_tag.as_ref(), true),
 		None => ("", false),
 	};
-
-	// Set viewer_id_tag for involved filter (conversation filtering)
-	if is_authenticated {
-		opts.viewer_id_tag = Some(subject_id_tag.to_string());
-	}
 
 	// Home feed composition: when serving the merged home feed (no explicit
 	// audience/audienceType and not a thread/single-action fetch), drop posts
@@ -146,24 +133,20 @@ pub async fn list_actions(
 		}
 	}
 
-	// Hatted actions we relayed as the hat (hat_tag == us) are addressed elsewhere, under the
-	// destination's visibility: only the tenant itself lists them.
-	if is_home_feed || !is_tenant {
-		opts.exclude_hat_tag = Some(tenant_id_tag.to_string());
-	}
-
-	// Channel gate: rows in rooms the reader cannot enter are absent (None = the tenant itself).
-	let (roles, hatted): (&[Box<str>], bool) = match &maybe_auth {
-		Some(auth) => (&auth.roles[..], auth.hat.is_some()),
-		None => (&[], false),
-	};
-	opts.enterable_channels = cloudillo_core::channels::enterable_channels(
+	// Viewer id, relayed-hat exclusion, channel gate, pending (`C`) hiding and the SQL visibility
+	// guard (`push_visibility_guard`, the query-level equivalent of
+	// `filter_actions_by_visibility` below) for both the count and the list, so neither a
+	// private aggregate nor a cursor anchored on a hidden row leaks on this guest route.
+	// `known_rel` is reused by the defense-in-depth filters below.
+	let known_rel = cloudillo_core::channels::apply_viewer_guard(
 		&app,
 		tn_id,
 		&tenant_id_tag,
-		subject_id_tag,
-		roles,
-		hatted,
+		&viewer,
+		&mut opts,
+		is_home_feed,
+		// The knock queue: `C` SUBS already narrowed to the groups this caller moderates.
+		knocks_only,
 	)
 	.await?;
 	// The tenant's own mutes hide rooms from its unfiltered feed; `?channel=` bypasses them.
@@ -192,24 +175,6 @@ pub async fn list_actions(
 	opts.limit = Some(limit);
 	let limit = limit as usize;
 	let sort_field = opts.sort.as_deref().unwrap_or("created");
-
-	// SQL visibility guard (`push_visibility_guard`, the query-level equivalent of
-	// `filter_actions_by_visibility` below) for both the count and the list, so neither a
-	// private aggregate nor a cursor anchored on a hidden row leaks on this guest route.
-	// Tenant/owner/leader sees everything; a viewer is guarded to what they may view;
-	// guest → Public only.
-	// Reused by the defense-in-depth filters below, which would otherwise look it up again.
-	let mut known_rel = None;
-	opts.visibility_guard = if is_tenant || is_leader {
-		types::Patch::Undefined
-	} else if is_authenticated {
-		opts.viewer_relation =
-			cloudillo_core::abac::subject_relation_to_tenant(&app, tn_id, subject_id_tag).await?;
-		known_rel = Some(opts.viewer_relation);
-		types::Patch::Value(subject_id_tag.to_string())
-	} else {
-		types::Patch::Null
-	};
 
 	// Aggregate-only path. Wire contract: a `count=true` response has an empty `data`
 	// array and surfaces the count only under the top-level `total`.
@@ -267,7 +232,9 @@ pub async fn list_actions(
 			.filter(|s| {
 				let status = s.status.as_deref().unwrap_or("A");
 				meta_adapter::VISIBLE_ACTION_STATUSES.contains(&status)
-					&& (status != "C" || is_tenant || is_moderator)
+					&& (status != "C"
+						|| is_tenant || is_moderator
+						|| (is_authenticated && *s.issuer.id_tag == *subject_id_tag))
 					&& s.channel.as_ref().is_none_or(|c| enterable.is_none_or(|e| e.contains(c)))
 					&& s.hat.as_ref().is_none_or(|h| hidden_hat != Some(&*h.id_tag))
 			})
@@ -294,10 +261,7 @@ pub async fn list_actions(
 		}
 	}
 	// Reader state is the account's own, not SADM's (as `/api/reader-state`).
-	if !maybe_auth
-		.as_ref()
-		.is_some_and(|a| cloudillo_core::abac::is_tenant_self(a, &tenant_id_tag))
-	{
+	if !is_tenant {
 		filtered.iter_mut().for_each(strip_private);
 	}
 
@@ -496,6 +460,74 @@ pub async fn patch_reader_state(
 		.await?
 		.ok_or(Error::NotFound)?;
 	Ok((StatusCode::OK, Json(ApiResponse::new(ReaderStateItem { state, profile: None }))))
+}
+
+/// Body of `PATCH /api/actions/{id}/user-data`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchActionUserDataRequest {
+	/// Star (private bookmark); `null` / `false` clears
+	#[serde(default)]
+	pub starred: types::Patch<bool>,
+}
+
+/// `PATCH /api/actions/{id}/user-data` — set the tenant owner's private star on an action.
+/// Stars live only on the reader's home node (`action_user_data`), never federated, so the
+/// action need not be stored here (a community post seen in a community feed). 200 +
+/// [`meta_adapter::ActionUserData`]; 403 for anyone but the owner.
+pub async fn patch_action_user_data(
+	State(app): State<App>,
+	tn_id: TnId,
+	Auth(auth): Auth,
+	IdTag(tenant_id_tag): IdTag,
+	Path(action_id): Path<String>,
+	JsonBody(req): JsonBody<PatchActionUserDataRequest>,
+) -> ClResult<Json<ApiResponse<meta_adapter::ActionUserData>>> {
+	if !cloudillo_core::abac::is_tenant_self(&auth, &tenant_id_tag) {
+		return Err(Error::PermissionDenied);
+	}
+	// A draft is only ever starred by its canonical `@<a_id>`: `@07` would star an id no
+	// listing ever reads back; the adapter refuses the `@` form of a published row (NotFound).
+	if let Some(rest) = action_id.strip_prefix('@') {
+		let a_id: u64 = rest.parse().map_err(|_| Error::NotFound)?;
+		if format!("@{a_id}") != action_id {
+			return Err(Error::NotFound);
+		}
+	}
+	let user_data =
+		app.meta_adapter.update_action_user_data(tn_id, &action_id, req.starred).await?;
+	Ok(Json(ApiResponse::new(user_data)))
+}
+
+/// Most ids one `GET /api/actions/user-data` takes.
+const MAX_USER_DATA_IDS: usize = 100;
+
+#[derive(Debug, Deserialize)]
+pub struct GetActionUserDataQuery {
+	/// Comma-separated action ids, at most [`MAX_USER_DATA_IDS`].
+	#[serde(default, deserialize_with = "meta_adapter::deserialize_split")]
+	pub ids: Option<Vec<String>>,
+}
+
+/// `GET /api/actions/user-data?ids=a,b,…` — the owner's data for those actions, as
+/// `{ [actionId]: ActionUserData }`; ids with none are absent. Lets a community view read the
+/// stars kept on the reader's home node. Owner only (403); 400 past [`MAX_USER_DATA_IDS`].
+pub async fn get_action_user_data(
+	State(app): State<App>,
+	tn_id: TnId,
+	Auth(auth): Auth,
+	IdTag(tenant_id_tag): IdTag,
+	Query(q): Query<GetActionUserDataQuery>,
+) -> ClResult<Json<ApiResponse<std::collections::HashMap<Box<str>, meta_adapter::ActionUserData>>>>
+{
+	if !cloudillo_core::abac::is_tenant_self(&auth, &tenant_id_tag) {
+		return Err(Error::PermissionDenied);
+	}
+	let ids: Vec<&str> = q.ids.iter().flatten().map(String::as_str).collect();
+	if ids.len() > MAX_USER_DATA_IDS {
+		return Err(Error::ValidationError(format!("at most {MAX_USER_DATA_IDS} ids")));
+	}
+	Ok(Json(ApiResponse::new(app.meta_adapter.get_action_user_data(tn_id, &ids).await?)))
 }
 
 /// After the owner's read watermark advanced, tell the other side — the DM
@@ -978,6 +1010,16 @@ pub async fn post_inbox_sync(
 	Ok((StatusCode::CREATED, Json(response)))
 }
 
+/// The viewer whose `userData` an action response carries: the caller's own. A credential
+/// naming the tenant without being it (share link, via-embed) has none.
+fn own_viewer<'a>(
+	auth: &'a cloudillo_types::auth_adapter::AuthCtx,
+	tenant_id_tag: &str,
+) -> Option<&'a str> {
+	(!cloudillo_core::abac::names_tenant_without_being_it(auth, tenant_id_tag))
+		.then_some(auth.id_tag.as_ref())
+}
+
 /// GET /api/actions/{id} - Get a single action
 pub async fn get_action_by_id(
 	State(app): State<App>,
@@ -986,7 +1028,8 @@ pub async fn get_action_by_id(
 	OptionalAuth(maybe_auth): OptionalAuth,
 	Path(action_id): Path<String>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<meta_adapter::ActionView>>)> {
-	let action = app.meta_adapter.get_action(tn_id, &action_id).await?;
+	let viewer = maybe_auth.as_ref().and_then(|a| own_viewer(a, &tenant_id_tag));
+	let action = app.meta_adapter.get_action_for_viewer(tn_id, &action_id, viewer).await?;
 	let is_account = maybe_auth
 		.as_ref()
 		.is_some_and(|a| cloudillo_core::abac::is_tenant_self(a, &tenant_id_tag));
@@ -1461,8 +1504,12 @@ pub async fn patch_action(
 		cloudillo_core::search_index_action(&app, tn_id, &action_id);
 	}
 
-	// Re-fetch the updated action
-	let updated = app.meta_adapter.get_action(tn_id, &action_id).await?.ok_or(Error::NotFound)?;
+	// Re-fetch the updated action, with the caller's (the issuer's) own `userData`
+	let updated = app
+		.meta_adapter
+		.get_action_for_viewer(tn_id, &action_id, own_viewer(&auth, &id_tag))
+		.await?
+		.ok_or(Error::NotFound)?;
 
 	let response = ApiResponse::new(updated);
 	Ok((StatusCode::OK, Json(response)))
@@ -1590,7 +1637,11 @@ pub async fn publish_draft(
 	}
 
 	// Re-fetch the action (`get_action`: the list's draft guard would hide a scheduled 'S' row)
-	let result = app.meta_adapter.get_action(tn_id, &action_id).await?.ok_or(Error::NotFound)?;
+	let result = app
+		.meta_adapter
+		.get_action_for_viewer(tn_id, &action_id, own_viewer(&auth, &id_tag))
+		.await?
+		.ok_or(Error::NotFound)?;
 
 	let response = ApiResponse::new(result);
 	Ok((StatusCode::OK, Json(response)))
@@ -1601,7 +1652,7 @@ pub async fn cancel_scheduled(
 	State(app): State<App>,
 	tn_id: TnId,
 	Auth(auth): Auth,
-	IdTag(_id_tag): IdTag,
+	IdTag(id_tag): IdTag,
 	Path(action_id): Path<String>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<meta_adapter::ActionView>>)> {
 	// Only drafts can be cancelled
@@ -1629,8 +1680,12 @@ pub async fn cancel_scheduled(
 		cloudillo_core::search_index_action(&app, tn_id, &action_id);
 	}
 
-	// Re-fetch the updated action
-	let updated = app.meta_adapter.get_action(tn_id, &action_id).await?.ok_or(Error::NotFound)?;
+	// Re-fetch the updated action, with the caller's (the issuer's) own `userData`
+	let updated = app
+		.meta_adapter
+		.get_action_for_viewer(tn_id, &action_id, own_viewer(&auth, &id_tag))
+		.await?
+		.ok_or(Error::NotFound)?;
 
 	let response = ApiResponse::new(updated);
 	Ok((StatusCode::OK, Json(response)))

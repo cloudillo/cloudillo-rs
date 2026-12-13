@@ -7,7 +7,7 @@
 use crate::prelude::*;
 use crate::roles::{highest_role_level, role_level};
 use cloudillo_types::auth_adapter::AuthCtx;
-use cloudillo_types::meta_adapter::Channel;
+use cloudillo_types::meta_adapter::{Channel, ListActionOptions, ProfileRelation};
 
 /// Whether a reader may enter a channel.
 ///
@@ -89,6 +89,78 @@ pub async fn reader_enterable_channels(
 	let (reader, reader_roles) =
 		if impostor { ("guest", &[][..]) } else { (subject_id_tag, subject_roles) };
 	enterable_channels(app, tn_id, tenant_id_tag, reader, reader_roles, hatted).await
+}
+
+/// Who is listing, as the action-listing guards read it. A credential naming the tenant
+/// without being it (share link, via-embed) has `auth = None` and reads as a guest.
+#[derive(Clone, Copy)]
+pub struct ViewerFlags<'a> {
+	pub auth: Option<&'a AuthCtx>,
+	pub is_tenant: bool,
+	/// `abac`'s leader override, which a delegated (scoped) token never gets.
+	pub is_leader: bool,
+	pub is_moderator: bool,
+}
+
+/// The one place the action-listing viewer flags are decided.
+pub fn viewer_flags<'a>(maybe_auth: Option<&'a AuthCtx>, tenant_id_tag: &str) -> ViewerFlags<'a> {
+	let is_tenant = maybe_auth.is_some_and(|a| crate::abac::is_tenant_self(a, tenant_id_tag));
+	let auth = maybe_auth.filter(|a| !crate::abac::names_tenant_without_being_it(a, tenant_id_tag));
+	ViewerFlags {
+		auth,
+		is_tenant,
+		is_leader: auth.is_some_and(crate::abac::is_unscoped_leader),
+		is_moderator: auth.is_some_and(crate::abac::is_unscoped_moderator),
+	}
+}
+
+/// Fill `opts` with the action-listing guards for `viewer`, shared by `GET /api/actions` and
+/// `GET /api/tags?source=posts` so both see the same rows: viewer id, relayed-hat exclusion,
+/// channel gate, visibility guard, and `hide_pending` (pending moderation `C` rows, except
+/// the viewer's own) for anyone but the tenant and its moderators, unless `keep_pending`
+/// (the knock queue, already narrowed). Returns the viewer's relation when it was loaded
+/// (guarded authenticated callers), for later filters.
+pub async fn apply_viewer_guard(
+	app: &App,
+	tn_id: TnId,
+	tenant_id_tag: &str,
+	viewer: &ViewerFlags<'_>,
+	opts: &mut ListActionOptions,
+	exclude_relayed: bool,
+	keep_pending: bool,
+) -> ClResult<Option<ProfileRelation>> {
+	let ViewerFlags { auth: maybe_auth, is_tenant, is_leader, is_moderator } = *viewer;
+	let (subject, roles, hatted): (&str, &[Box<str>], bool) = match maybe_auth {
+		Some(auth) => (&auth.id_tag, &auth.roles[..], auth.hat.is_some()),
+		None => ("", &[], false),
+	};
+
+	if maybe_auth.is_some() {
+		opts.viewer_id_tag = Some(subject.to_string());
+	}
+	// Hatted actions we relayed as the hat (hat_tag == us) are addressed elsewhere, under the
+	// destination's visibility: only the tenant itself lists them.
+	if exclude_relayed || !is_tenant {
+		opts.exclude_hat_tag = Some(tenant_id_tag.to_string());
+	}
+	// Channel gate: rows in rooms the reader cannot enter are absent (None = the tenant).
+	opts.enterable_channels =
+		enterable_channels(app, tn_id, tenant_id_tag, subject, roles, hatted).await?;
+	// Pending moderation is the tenant's and its moderators'.
+	opts.hide_pending = !is_tenant && !is_moderator && !keep_pending;
+	// SQL visibility guard: tenant/leader sees everything; a viewer is guarded to what they
+	// may view; guest → Public only.
+	let mut known_rel = None;
+	opts.visibility_guard = if is_tenant || is_leader {
+		Patch::Undefined
+	} else if maybe_auth.is_some() {
+		opts.viewer_relation = crate::abac::subject_relation_to_tenant(app, tn_id, subject).await?;
+		known_rel = Some(opts.viewer_relation);
+		Patch::Value(subject.to_string())
+	} else {
+		Patch::Null
+	};
+	Ok(known_rel)
 }
 
 #[cfg(test)]

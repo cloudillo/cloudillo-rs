@@ -1003,6 +1003,7 @@ dependencies = [
  "async-trait",
  "cloudillo-types",
  "libsqlite3-sys",
+ "regex",
  "serde_json",
  "sqlx",
  "tempfile",

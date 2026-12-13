@@ -245,6 +245,7 @@ mod tests {
 			visibility: Some('S'),
 			flags: None,
 			reader_state: None,
+			user_data: None,
 			x: None,
 			hat: None,
 			channel: None,

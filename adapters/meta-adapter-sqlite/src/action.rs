@@ -7,9 +7,9 @@ use sqlx::{Row, SqlitePool};
 
 use crate::utils::{Db, begin_write, escape_like, inspect, parse_str_list, push_in};
 use cloudillo_types::meta_adapter::{
-	Action, ActionData, ActionId, ActionView, AttachmentView, AudienceType, FinalizeActionOptions,
-	ListActionOptions, ProfileRef, ProfileRelation, ProfileStatus, ProfileType,
-	UpdateActionDataOptions, VISIBLE_ACTION_STATUSES,
+	Action, ActionData, ActionId, ActionUserData, ActionView, AttachmentView, AudienceType,
+	FinalizeActionOptions, ListActionOptions, ProfileRef, ProfileRelation, ProfileStatus,
+	ProfileType, UpdateActionDataOptions, VISIBLE_ACTION_STATUSES,
 };
 use cloudillo_types::utils::normalize_id_tag;
 use cloudillo_types::{prelude::*, types::ApiTime};
@@ -27,6 +27,118 @@ fn content_text(row: &sqlx::sqlite::SqliteRow) -> Result<Option<String>, sqlx::E
 	row.try_get::<Option<String>, _>("content")
 		.or_else(|_| row.try_get::<Option<i64>, _>("content").map(|n| n.map(|n| n.to_string())))
 		.or_else(|_| row.try_get::<Option<f64>, _>("content").map(|n| n.map(|n| n.to_string())))
+}
+
+/// Most distinct hashtags indexed per post; the rest are ignored.
+const MAX_POST_TAGS: usize = 32;
+/// Longest indexed hashtag, in chars; longer ones are skipped.
+const MAX_TAG_LEN: usize = 64;
+
+/// `LEFT JOIN` of the owner's `action_user_data` row (stars) onto `actions a`, as `aud`, and
+/// of the tenant as `vt` when the viewer is its owner (stars are the owner's alone); the
+/// viewer id_tag is bound right after it. Select `aud_starred` and `aud_owner` with it.
+macro_rules! aud_join {
+	() => {
+		concat!(
+			" LEFT JOIN action_user_data aud ON aud.tn_id=a.tn_id",
+			" AND aud.action_id=coalesce(a.action_id, '@'||a.a_id)",
+			" LEFT JOIN tenants vt ON vt.tn_id=a.tn_id AND vt.id_tag="
+		)
+	};
+}
+
+/// The select columns [`aud_join!`] feeds: `aud_starred`, `aud_owner`.
+macro_rules! aud_cols {
+	() => {
+		"aud.starred AS aud_starred, vt.tn_id IS NOT NULL AS aud_owner, "
+	};
+}
+
+/// Read a row's [`ActionUserData`]: `Some` only when the viewer owns the tenant.
+fn user_data_from_row(
+	row: &sqlx::sqlite::SqliteRow,
+) -> Result<Option<ActionUserData>, sqlx::Error> {
+	if !row.try_get::<bool, _>("aud_owner")? {
+		return Ok(None);
+	}
+	Ok(Some(ActionUserData { starred: row.try_get::<Option<i64>, _>("aud_starred")? == Some(1) }))
+}
+
+/// Hashtags in a post's text: `#` followed by a run of letters, combining marks, digits or `_`
+/// — the frontend's `#[\p{L}\p{M}\p{N}_]+` (`shell/src/apps/feed.tsx` `feedTags`). Tags
+/// come without `#`, case kept, deduped in order, at most [`MAX_POST_TAGS`], each at most
+/// [`MAX_TAG_LEN`] chars.
+/// `content` is the stored JSON: a string, or (LDOC) an object whose commentary is `text`;
+/// anything unparsable is scanned raw.
+pub(crate) fn extract_hashtags(content: &str, sub_type: Option<&str>) -> Vec<String> {
+	static RE: std::sync::LazyLock<Option<regex::Regex>> =
+		std::sync::LazyLock::new(|| regex::Regex::new(r"#([\p{L}\p{M}\p{N}_]+)").ok());
+	let Some(re) = RE.as_ref() else { return Vec::new() };
+	let parsed = serde_json::from_str::<serde_json::Value>(content).ok();
+	let text = match &parsed {
+		Some(serde_json::Value::String(s)) => s.as_str(),
+		Some(v) if sub_type == Some("LDOC") => v.get("text").and_then(|t| t.as_str()).unwrap_or(""),
+		Some(_) => "",
+		None => content,
+	};
+	let mut tags: Vec<String> = Vec::new();
+	for tag in re.captures_iter(text).filter_map(|c| c.get(1)).map(|m| m.as_str()) {
+		if tag.chars().count() > MAX_TAG_LEN || tags.iter().any(|t| t == tag) {
+			continue;
+		}
+		tags.push(tag.to_owned());
+		if tags.len() == MAX_POST_TAGS {
+			break;
+		}
+	}
+	tags
+}
+
+/// Replace the `action_tags` rows of action `a_id` with the hashtags of its content.
+/// Only POSTs and REPOSTs are indexed; any other type just loses its rows.
+async fn write_tags(
+	conn: &mut sqlx::SqliteConnection,
+	tn_id: TnId,
+	a_id: i64,
+	typ: &str,
+	sub_type: Option<&str>,
+	content: Option<&str>,
+) -> ClResult<()> {
+	sqlx::query("DELETE FROM action_tags WHERE tn_id=? AND a_id=?")
+		.bind(tn_id.0)
+		.bind(a_id)
+		.execute(&mut *conn)
+		.await
+		.db()?;
+	if !matches!(typ, "POST" | "REPOST") {
+		return Ok(());
+	}
+	insert_tags(
+		conn,
+		i64::from(tn_id.0),
+		a_id,
+		extract_hashtags(content.unwrap_or_default(), sub_type),
+	)
+	.await
+	.db()
+}
+
+/// Insert `tags` for action `a_id` (duplicates ignored); shared with the v77 backfill.
+pub(crate) async fn insert_tags(
+	conn: &mut sqlx::SqliteConnection,
+	tn_id: i64,
+	a_id: i64,
+	tags: Vec<String>,
+) -> Result<(), sqlx::Error> {
+	for tag in tags {
+		sqlx::query("INSERT OR IGNORE INTO action_tags (tn_id, a_id, tag) VALUES (?, ?, ?)")
+			.bind(tn_id)
+			.bind(a_id)
+			.bind(tag)
+			.execute(&mut *conn)
+			.await?;
+	}
+	Ok(())
 }
 
 /// Build `ActionView.hat` from the `ph` join columns (`hat_tag`, `hat_name`,
@@ -84,9 +196,49 @@ fn push_action_filters(
 	// the status was asked for explicitly or not. No viewer → never visible.
 	query.push(" AND ");
 	push_draft_guard(&mut query, "a", opts.viewer_id_tag.as_deref());
+	if opts.hide_pending {
+		query.push(" AND ");
+		push_issuer_only_guard(&mut query, "a", opts.viewer_id_tag.as_deref(), "('C')");
+	}
 	if let Some(typ) = &opts.typ {
 		query.push(" AND a.type IN ");
 		query = push_in(query, typ.as_slice());
+	}
+	if let Some(sub_typ) = &opts.sub_typ {
+		// `none` selects rows without a sub-type (text posts); OR-ed with the named ones.
+		let named: Vec<&str> =
+			sub_typ.iter().map(String::as_str).filter(|v| *v != "none").collect();
+		let with_none = named.len() < sub_typ.len();
+		query.push(" AND (");
+		if with_none {
+			query.push("a.sub_type IS NULL");
+		}
+		if !named.is_empty() {
+			if with_none {
+				query.push(" OR ");
+			}
+			query.push("a.sub_type IN ");
+			query = push_in(query, named.as_slice());
+		}
+		query.push(")");
+	}
+	if let Some(starred) = opts.starred {
+		// EXISTS rather than a join, so `count`/`count_grouped` need no extra alias.
+		// Stars are the viewer's own: no viewer has none.
+		if let Some(viewer) = opts.viewer_id_tag.as_deref() {
+			query.push(if starred { " AND EXISTS (" } else { " AND NOT EXISTS (" });
+			query.push(
+				"SELECT 1 FROM action_user_data aud2
+				JOIN tenants t2 ON t2.tn_id=aud2.tn_id
+				WHERE aud2.tn_id=a.tn_id
+				AND aud2.action_id=coalesce(a.action_id, '@'||a.a_id)
+				AND aud2.starred=1 AND t2.id_tag=",
+			);
+			query.push_bind(normalize_id_tag(viewer).into_owned());
+			query.push(")");
+		} else if starred {
+			query.push(" AND 1=0");
+		}
 	}
 	if let Some(excluded_sub) = opts.exclude_sub_typ.as_ref().filter(|v| !v.is_empty()) {
 		let codes: Vec<&str> = excluded_sub.iter().map(AsRef::as_ref).collect();
@@ -269,10 +421,14 @@ fn push_action_filters(
 		query.push(")");
 	}
 	if let Some(tag) = &opts.tag {
+		// Exact, case-sensitive match on the post hashtag index (`write_tags`).
 		query
-			.push(" AND a.content LIKE ")
-			.push_bind(format!("%#{}%", escape_like(tag)))
-			.push(" ESCAPE '\\'");
+			.push(
+				" AND EXISTS (SELECT 1 FROM action_tags t \
+				 WHERE t.tn_id = a.tn_id AND t.a_id = a.a_id AND t.tag = ",
+			)
+			.push_bind(tag.clone())
+			.push(")");
 	}
 	if let Some(search) = &opts.search {
 		query
@@ -442,14 +598,24 @@ pub(crate) fn push_action_visibility_predicate(
 }
 
 /// Drafts ('R') and scheduled ('S') rows are visible only to their issuer.
-/// Self-contained parenthesised expression, like the visibility predicate;
-/// `viewer = None` hides every draft.
 pub(crate) fn push_draft_guard(
 	query: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
 	alias: &'static str,
 	viewer: Option<&str>,
 ) {
-	query.push(format!("(coalesce({alias}.status, 'A') NOT IN ('R', 'S')"));
+	push_issuer_only_guard(query, alias, viewer, "('R', 'S')");
+}
+
+/// Rows whose status is in `statuses` (a SQL list literal) are visible only to their issuer.
+/// Self-contained parenthesised expression, like the visibility predicate;
+/// `viewer = None` (or guest) hides every such row.
+pub(crate) fn push_issuer_only_guard(
+	query: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+	alias: &'static str,
+	viewer: Option<&str>,
+	statuses: &'static str,
+) {
+	query.push(format!("(coalesce({alias}.status, 'A') NOT IN {statuses}"));
 	if let Some(viewer) = viewer.filter(|v| !v.is_empty() && *v != "guest") {
 		query.push(format!(" OR {alias}.issuer_tag = "));
 		query.push_bind(normalize_id_tag(viewer).into_owned());
@@ -471,11 +637,21 @@ pub(crate) fn push_draft_guard(
 /// `Patch::Undefined` (the default for every in-crate test and internal caller)
 /// counts every matching row.
 pub(crate) async fn count(db: &SqlitePool, tn_id: TnId, opts: &ListActionOptions) -> ClResult<i64> {
-	let mut query = sqlx::QueryBuilder::new("SELECT COUNT(DISTINCT a.a_id) FROM actions a");
-	query = push_count_from_where(query, tn_id, opts);
-	query = push_action_filters(query, opts);
-	query = push_visibility_guard(query, opts);
+	let query = sqlx::QueryBuilder::new("SELECT COUNT(DISTINCT a.a_id) FROM actions a");
+	let mut query = push_guarded_where(query, tn_id, opts);
 	query.build_query_scalar::<i64>().fetch_one(db).await.db()
+}
+
+/// The guarded `WHERE a.tn_id=… AND <filters> AND <visibility>` that `count` uses, for any
+/// aggregate over `actions a` (post tags in `crate::tag`). The caller's FROM may join more.
+pub(crate) fn push_guarded_where(
+	query: sqlx::QueryBuilder<sqlx::Sqlite>,
+	tn_id: TnId,
+	opts: &ListActionOptions,
+) -> sqlx::QueryBuilder<sqlx::Sqlite> {
+	let query = push_count_from_where(query, tn_id, opts);
+	let query = push_action_filters(query, opts);
+	push_visibility_guard(query, opts)
 }
 
 /// Count actions matching `opts`, grouped by `group_by`. Returns
@@ -563,6 +739,7 @@ pub(crate) async fn list(
 		a.content, a.created_at, a.received_at, a.expires_at,
 		own.sub_type as own_reaction,
 		a.attachments, a.status, a.reactions, a.comments, a.comments_ts, a.reposts, a.visibility, a.flags, a.x, a.delivery_error, ",
+		aud_cols!(),
 		crate::reader_state::rs_cols!("rs"),
 		"
 		FROM actions a
@@ -576,10 +753,12 @@ pub(crate) async fn list(
 		LEFT JOIN actions own ON own.tn_id=a.tn_id AND own.subject=a.action_id AND own.issuer_tag=",
 	));
 	query.push_bind(opts.viewer_id_tag.as_deref().map(|v| normalize_id_tag(v).into_owned()));
-	query.push(
-		" AND own.type='REACT' AND own.sub_type!='DEL' AND coalesce(own.status, 'A') NOT IN ('D')
-		WHERE a.tn_id=",
-	);
+	query.push(concat!(
+		" AND own.type='REACT' AND own.sub_type!='DEL' AND coalesce(own.status, 'A') NOT IN ('D')",
+		aud_join!(),
+	));
+	query.push_bind(opts.viewer_id_tag.as_deref().map(|v| normalize_id_tag(v).into_owned()));
+	query.push(" WHERE a.tn_id=");
 	query.push_bind(tn_id.0);
 
 	query = push_action_filters(query, opts);
@@ -825,6 +1004,7 @@ pub(crate) async fn list(
 			visibility,
 			flags: row.try_get("flags").db()?,
 			reader_state: crate::reader_state::parse_row(&row, "rs").db()?,
+			user_data: user_data_from_row(&row).db()?,
 			x: row
 				.try_get::<Option<String>, _>("x")
 				.db()?
@@ -1004,12 +1184,14 @@ pub(crate) async fn create(
 		.fetch_one(&mut *tx)
 		.await
 		.db()?;
+	let a_id: i64 = res.get(0);
+	write_tags(&mut tx, tn_id, a_id, action.typ, action.sub_typ, action.content).await?;
 	tx.commit().await.db()?;
 
 	if superseded_on_arrival {
 		return Ok(ActionId::SupersededOnArrival);
 	}
-	Ok(ActionId::AId(res.get(0)))
+	Ok(ActionId::AId(a_id.cast_unsigned()))
 }
 
 /// Finalize action - atomically set action_id, update attachments/subject/audience/key, and transition from 'P' to 'A' status
@@ -1081,6 +1263,20 @@ pub(crate) async fn finalize(
 		.execute(&mut *tx)
 		.await
 		.db()?;
+
+	if res.rows_affected() > 0 {
+		// Stars set on the draft (`@<a_id>`) follow it to its published id.
+		sqlx::query(
+			"UPDATE OR REPLACE action_user_data SET action_id = ? \
+			 WHERE tn_id = ? AND action_id = '@' || ?",
+		)
+		.bind(action_id)
+		.bind(tn_id.0)
+		.bind(a_id.cast_signed())
+		.execute(&mut *tx)
+		.await
+		.db()?;
+	}
 
 	if res.rows_affected() == 0 {
 		// Race condition - someone else just set it between our check and update.
@@ -1643,11 +1839,33 @@ pub(crate) async fn update_data(
 		query = query.bind(action_id);
 	}
 
-	let res = query.execute(db).await.db()?;
+	let mut tx = begin_write(db).await?;
+	let res = query.execute(&mut *tx).await.db()?;
 
 	if res.rows_affected() == 0 {
 		return Err(Error::NotFound);
 	}
+
+	// Draft content or sub-type rewrite: re-index the hashtags from the row as it now stands.
+	if !opts.content.is_undefined() || !opts.sub_typ.is_undefined() {
+		let mut q = sqlx::QueryBuilder::new(
+			"SELECT a_id, type, sub_type, content FROM actions WHERE tn_id=",
+		);
+		q.push_bind(tn_id.0);
+		if let Some(a_id_str) = action_id.strip_prefix('@') {
+			let a_id: i64 = a_id_str.parse().map_err(|_| Error::NotFound)?;
+			q.push(" AND a_id=").push_bind(a_id);
+		} else {
+			q.push(" AND action_id=").push_bind(action_id);
+		}
+		let row = q.build().fetch_one(&mut *tx).await.db()?;
+		let a_id: i64 = row.try_get("a_id").db()?;
+		let typ: String = row.try_get("type").db()?;
+		let sub_type: Option<String> = row.try_get("sub_type").db()?;
+		let content = content_text(&row).db()?;
+		write_tags(&mut tx, tn_id, a_id, &typ, sub_type.as_deref(), content.as_deref()).await?;
+	}
+	tx.commit().await.db()?;
 
 	Ok(())
 }
@@ -1667,6 +1885,7 @@ pub(crate) async fn get(
 	viewer_id_tag: Option<&str>,
 	hydrate_subject: bool,
 ) -> ClResult<Option<ActionView>> {
+	let viewer_tag = viewer_id_tag.map(|v| normalize_id_tag(v).into_owned());
 	// Handle @{a_id} format for drafts/pending actions
 	let row = if let Some(a_id_str) = action_id.strip_prefix('@') {
 		let a_id: i64 = a_id_str.parse().map_err(|_| Error::NotFound)?;
@@ -1678,6 +1897,7 @@ pub(crate) async fn get(
 			a.hat_tag, a.via, a.channel, ph.name as hat_name, ph.profile_pic as hat_profile_pic,
 			a.content, a.created_at, a.received_at, a.expires_at,
 			a.attachments, a.status, a.reactions, a.comments, a.comments_ts, a.reposts, a.visibility, a.flags, a.x, a.delivery_error, ",
+			aud_cols!(),
 			crate::reader_state::rs_cols!("rs"),
 			"
 			FROM actions a
@@ -1688,8 +1908,12 @@ pub(crate) async fn get(
 				AND ps.id_tag = substr(a.subject, 2)
 			LEFT JOIN profiles ph ON ph.tn_id=a.tn_id AND ph.id_tag=a.hat_tag
 			LEFT JOIN reader_state rs ON rs.tn_id=a.tn_id AND rs.kind='A:'||a.type AND rs.ref=a.action_id
+			",
+			aud_join!(),
+			"?
 			WHERE a.tn_id=? AND a.a_id=? AND coalesce(a.status, 'A') NOT IN ('D', 'X')",
 		))
+		.bind(viewer_tag.as_deref())
 		.bind(tn_id.0)
 		.bind(a_id)
 		.fetch_optional(db)
@@ -1704,6 +1928,7 @@ pub(crate) async fn get(
 			a.hat_tag, a.via, a.channel, ph.name as hat_name, ph.profile_pic as hat_profile_pic,
 			a.content, a.created_at, a.received_at, a.expires_at,
 			a.attachments, a.status, a.reactions, a.comments, a.comments_ts, a.reposts, a.visibility, a.flags, a.x, a.delivery_error, ",
+			aud_cols!(),
 			crate::reader_state::rs_cols!("rs"),
 			"
 			FROM actions a
@@ -1714,8 +1939,12 @@ pub(crate) async fn get(
 				AND ps.id_tag = substr(a.subject, 2)
 			LEFT JOIN profiles ph ON ph.tn_id=a.tn_id AND ph.id_tag=a.hat_tag
 			LEFT JOIN reader_state rs ON rs.tn_id=a.tn_id AND rs.kind='A:'||a.type AND rs.ref=a.action_id
+			",
+			aud_join!(),
+			"?
 			WHERE a.tn_id=? AND a.action_id=? AND coalesce(a.status, 'A') NOT IN ('D', 'X')",
 		))
+		.bind(viewer_tag.as_deref())
 		.bind(tn_id.0)
 		.bind(action_id)
 		.fetch_optional(db)
@@ -1919,6 +2148,7 @@ pub(crate) async fn get(
 		visibility,
 		flags: row.try_get("flags").db()?,
 		reader_state: crate::reader_state::parse_row(&row, "rs").db()?,
+		user_data: user_data_from_row(&row).db()?,
 		x: row
 			.try_get::<Option<String>, _>("x")
 			.db()?
@@ -1980,29 +2210,48 @@ async fn supersede_by_key(
 }
 
 /// Delete action (soft delete for published, hard delete for drafts). A published action's
-/// managed attachment entries go in the same transaction (drafts never have any).
+/// managed attachment entries go in the same transaction (drafts never have any), as do the
+/// owner's `action_user_data` row (star) and its `action_tags`. A draft's hard delete
+/// leaves both to the `trg_actions_hard_delete` trigger.
 pub(crate) async fn delete(db: &SqlitePool, tn_id: TnId, action_id: &str) -> ClResult<()> {
+	let mut tx = begin_write(db).await?;
 	if let Some(a_id_str) = action_id.strip_prefix('@') {
 		// Draft action: hard delete by a_id, only if status='R'
 		let a_id: i64 = a_id_str.parse().map_err(|_| Error::NotFound)?;
 		sqlx::query("DELETE FROM actions WHERE tn_id=? AND a_id=? AND status='R'")
 			.bind(tn_id.0)
 			.bind(a_id)
-			.execute(db)
+			.execute(&mut *tx)
 			.await
 			.db()?;
 	} else {
-		// Published action: soft delete by marking status as 'D'
-		let mut tx = begin_write(db).await?;
+		// Published action: soft delete by marking status as 'D', and drop it from the
+		// hashtag index (the guard hides it already; housekeeping).
 		crate::file::delete_action_entries(&mut tx, tn_id, action_id).await?;
+		sqlx::query(
+			"DELETE FROM action_tags WHERE tn_id=? \
+			 AND a_id IN (SELECT a_id FROM actions WHERE tn_id=? AND action_id=?)",
+		)
+		.bind(tn_id.0)
+		.bind(tn_id.0)
+		.bind(action_id)
+		.execute(&mut *tx)
+		.await
+		.db()?;
 		sqlx::query("UPDATE actions SET status = 'D' WHERE tn_id = ? AND action_id = ?")
 			.bind(tn_id.0)
 			.bind(action_id)
 			.execute(&mut *tx)
 			.await
 			.db()?;
-		tx.commit().await.db()?;
+		sqlx::query("DELETE FROM action_user_data WHERE tn_id = ? AND action_id = ?")
+			.bind(tn_id.0)
+			.bind(action_id)
+			.execute(&mut *tx)
+			.await
+			.db()?;
 	}
+	tx.commit().await.db()?;
 
 	Ok(())
 }
@@ -2291,6 +2540,518 @@ mod tests {
 			vec!["alice.example"],
 			"only the active follow survives the DEL filter"
 		);
+	}
+
+	// Store a POST through the real create() path (which writes `action_tags`), then
+	// mark it active. `content` is the raw text; it is stored JSON-encoded.
+	async fn create_post(
+		db: &SqlitePool,
+		tn_id: TnId,
+		action_id: &str,
+		sub_type: Option<&str>,
+		visibility: Option<char>,
+		text: &str,
+	) {
+		let content = serde_json::to_string(text).expect("encode content");
+		let action = Action {
+			action_id,
+			typ: "POST",
+			sub_typ: sub_type,
+			issuer_tag: VIS_ISSUER,
+			content: Some(content.as_str()),
+			visibility,
+			..Default::default()
+		};
+		create(db, tn_id, &action, None).await.expect("create post");
+		sqlx::query("UPDATE actions SET status='A' WHERE tn_id=? AND action_id=?")
+			.bind(tn_id.0)
+			.bind(action_id)
+			.execute(db)
+			.await
+			.expect("activate post");
+	}
+
+	fn post_ids(listed: &[ActionView]) -> Vec<String> {
+		let mut ids: Vec<String> = listed.iter().map(|a| a.action_id.to_string()).collect();
+		ids.sort();
+		ids
+	}
+
+	#[tokio::test]
+	async fn list_filters_by_sub_type_with_none_token() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+		create_post(&db, tn_id, "a1~text", None, Some('P'), "plain").await;
+		create_post(&db, tn_id, "a1~img", Some("IMG"), Some('P'), "pic").await;
+		create_post(&db, tn_id, "a1~vid", Some("VIDEO"), Some('P'), "clip").await;
+
+		let opts = |sub: &[&str]| ListActionOptions {
+			typ: Some(vec!["POST".into()]),
+			status: Some(vec!["A".into()]),
+			sub_typ: Some(sub.iter().map(ToString::to_string).collect()),
+			..Default::default()
+		};
+		let listed = list(&db, tn_id, &opts(&["none"])).await.expect("list");
+		assert_eq!(post_ids(&listed), vec!["a1~text"], "`none` matches sub_type IS NULL");
+		let listed = list(&db, tn_id, &opts(&["none", "IMG"])).await.expect("list");
+		assert_eq!(post_ids(&listed), vec!["a1~img", "a1~text"], "tokens are OR-ed");
+	}
+
+	#[tokio::test]
+	async fn list_starred_filter_and_user_data() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+		own_tenant(&db, tn_id).await;
+		create_post(&db, tn_id, "a1~one", None, Some('P'), "one").await;
+		// Starred before the copy exists: the star waits for it.
+		crate::action_user_data::update(&db, tn_id, "a1~two", Patch::Value(true))
+			.await
+			.expect("star");
+		create_post(&db, tn_id, "a1~two", None, Some('P'), "two").await;
+
+		let opts = |starred: Option<bool>| ListActionOptions {
+			typ: Some(vec!["POST".into()]),
+			status: Some(vec!["A".into()]),
+			viewer_id_tag: Some(VIS_VIEWER.into()),
+			starred,
+			..Default::default()
+		};
+		let listed = list(&db, tn_id, &opts(Some(true))).await.expect("list");
+		assert_eq!(post_ids(&listed), vec!["a1~two"]);
+		assert_eq!(count(&db, tn_id, &opts(Some(true))).await.expect("count"), 1);
+
+		let listed = list(&db, tn_id, &opts(None)).await.expect("list");
+		for a in &listed {
+			let starred = a.user_data.as_ref().expect("owner → userData").starred;
+			assert_eq!(starred, &*a.action_id == "a1~two", "{}", a.action_id);
+		}
+
+		// Stars are the owner's: another viewer sees no userData and no starred rows.
+		let mut other = opts(Some(true));
+		other.viewer_id_tag = Some("someone.else".into());
+		assert!(list(&db, tn_id, &other).await.expect("list").is_empty());
+		assert_eq!(count(&db, tn_id, &other).await.expect("count"), 0);
+		other.starred = None;
+		assert!(
+			list(&db, tn_id, &other)
+				.await
+				.expect("list")
+				.iter()
+				.all(|a| a.user_data.is_none())
+		);
+		let got = get(&db, tn_id, "a1~two", Some("someone.else"), false).await.expect("get");
+		assert!(got.expect("row").user_data.is_none());
+		let got = get(&db, tn_id, "a1~two", Some(VIS_VIEWER), false).await.expect("get");
+		assert!(got.expect("row").user_data.expect("owner").starred);
+
+		let listed = list(&db, tn_id, &opts(Some(false))).await.expect("list");
+		assert_eq!(post_ids(&listed), vec!["a1~one"]);
+		assert_eq!(count(&db, tn_id, &opts(Some(false))).await.expect("count"), 1);
+
+		// No viewer: `starred=false` is no filter at all.
+		let mut anon = opts(Some(false));
+		anon.viewer_id_tag = None;
+		let listed = list(&db, tn_id, &anon).await.expect("list");
+		assert_eq!(post_ids(&listed), vec!["a1~one", "a1~two"]);
+	}
+
+	/// Make [`VIS_VIEWER`] the owner of `tn_id`, so it sees the tenant's stars.
+	async fn own_tenant(db: &SqlitePool, tn_id: TnId) {
+		sqlx::query("INSERT INTO tenants (tn_id, id_tag, type) VALUES (?, ?, 'P')")
+			.bind(tn_id.0)
+			.bind(VIS_VIEWER)
+			.execute(db)
+			.await
+			.expect("tenant");
+	}
+
+	#[tokio::test]
+	async fn list_tag_filter_is_exact() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+		create_post(&db, tn_id, "a1~design", None, Some('P'), "about #design").await;
+		create_post(&db, tn_id, "a1~des", None, Some('P'), "about #des stuff").await;
+
+		let opts = |tag: &str| ListActionOptions {
+			typ: Some(vec!["POST".into()]),
+			status: Some(vec!["A".into()]),
+			tag: Some(tag.into()),
+			..Default::default()
+		};
+		let listed = list(&db, tn_id, &opts("des")).await.expect("list");
+		assert_eq!(post_ids(&listed), vec!["a1~des"], "#des must not match #design");
+		let listed = list(&db, tn_id, &opts("Design")).await.expect("list");
+		assert!(listed.is_empty(), "tag match is case-sensitive");
+	}
+
+	#[tokio::test]
+	async fn post_tags_are_guarded_and_kept_out_of_file_tags() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+		create_post(&db, tn_id, "a1~pub", None, Some('P'), "#open #shared").await;
+		create_post(&db, tn_id, "a1~direct", None, None, "#secret #shared").await;
+
+		let tags = |v: &[crate::TagInfo]| -> Vec<(String, Option<u32>)> {
+			v.iter().map(|t| (t.tag.clone(), t.count)).collect()
+		};
+
+		// Guest: only the public post's tags, counted over visible posts only.
+		let guest = vis_count_opts(Patch::Null);
+		let got = crate::tag::list_posts(&db, tn_id, None, true, None, &guest)
+			.await
+			.expect("tags");
+		assert_eq!(tags(&got), vec![("open".into(), Some(1)), ("shared".into(), Some(1))]);
+		let got = crate::tag::list_posts(&db, tn_id, Some("se"), false, None, &guest)
+			.await
+			.expect("tags");
+		assert!(got.is_empty(), "prefix autocomplete must not reveal #secret");
+
+		// Unguarded (tenant): both posts.
+		let owner = vis_count_opts(Patch::Undefined);
+		let got = crate::tag::list_posts(&db, tn_id, None, true, None, &owner)
+			.await
+			.expect("tags");
+		assert_eq!(
+			tags(&got),
+			vec![("shared".into(), Some(2)), ("open".into(), Some(1)), ("secret".into(), Some(1))]
+		);
+
+		// The default (files) source never sees post hashtags.
+		for with_counts in [true, false] {
+			let got = crate::tag::list(&db, tn_id, None, with_counts, None).await.expect("tags");
+			assert!(got.is_empty(), "file tags leaked post tags: {got:?}");
+		}
+	}
+
+	// Store a draft-stage row (no action_id) through create(); `status` is 'P' as create()
+	// leaves it, or 'R' for a draft. Returns its a_id.
+	async fn create_unpublished(
+		db: &SqlitePool,
+		tn_id: TnId,
+		typ: &str,
+		text: &str,
+		status: &str,
+	) -> i64 {
+		let content = serde_json::to_string(text).expect("encode content");
+		let action = Action {
+			action_id: "",
+			typ,
+			issuer_tag: VIS_ISSUER,
+			content: Some(content.as_str()),
+			visibility: Some('P'),
+			..Default::default()
+		};
+		let ActionId::AId(a_id) = create(db, tn_id, &action, None).await.expect("create") else {
+			panic!("expected an a_id");
+		};
+		let a_id = a_id.cast_signed();
+		sqlx::query("UPDATE actions SET status=? WHERE tn_id=? AND a_id=?")
+			.bind(status)
+			.bind(tn_id.0)
+			.bind(a_id)
+			.execute(db)
+			.await
+			.expect("set status");
+		a_id
+	}
+
+	async fn tags_of(db: &SqlitePool, a_id: i64) -> Vec<String> {
+		sqlx::query_scalar("SELECT tag FROM action_tags WHERE a_id=? ORDER BY tag")
+			.bind(a_id)
+			.fetch_all(db)
+			.await
+			.expect("tags")
+	}
+
+	#[test]
+	fn hashtag_extraction_parity_and_caps() {
+		assert_eq!(extract_hashtags("\"#हिंदी\"", None), vec!["हिंदी"], "combining marks stay");
+		assert_eq!(extract_hashtags("\"#cafe\u{301}\"", None), vec!["cafe\u{301}"], "decomposed");
+		assert_eq!(extract_hashtags("\"#a-b\"", None), vec!["a"]);
+
+		let many = (0..40).map(|i| format!("#t{i}")).collect::<Vec<_>>().join(" ");
+		let got = extract_hashtags(&serde_json::to_string(&many).expect("json"), None);
+		assert_eq!(got.len(), MAX_POST_TAGS);
+		assert_eq!(got.first().map(String::as_str), Some("t0"));
+
+		let long = format!("#{} #ok", "x".repeat(MAX_TAG_LEN + 1));
+		let got = extract_hashtags(&serde_json::to_string(&long).expect("json"), None);
+		assert_eq!(got, vec!["ok"], "an over-long tag is dropped");
+		let edge = format!("#{}", "y".repeat(MAX_TAG_LEN));
+		assert_eq!(extract_hashtags(&serde_json::to_string(&edge).expect("json"), None).len(), 1);
+	}
+
+	#[tokio::test]
+	async fn repost_hashtags_are_indexed() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let a_id = create_unpublished(&db, TnId(1), "REPOST", "look #x", "A").await;
+		assert_eq!(tags_of(&db, a_id).await, vec!["x"]);
+		let a_id = create_unpublished(&db, TnId(1), "CMNT", "no #y", "A").await;
+		assert!(tags_of(&db, a_id).await.is_empty(), "only POST/REPOST are indexed");
+	}
+
+	#[tokio::test]
+	async fn update_data_reindexes_on_content_and_sub_type() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+		let a_id = create_unpublished(&db, tn_id, "POST", "#old", "R").await;
+		let id = format!("@{a_id}");
+
+		let opts = UpdateActionDataOptions {
+			content: Patch::Value(serde_json::to_string("#new #two").expect("json")),
+			..Default::default()
+		};
+		update_data(&db, tn_id, &id, &opts).await.expect("update content");
+		assert_eq!(tags_of(&db, a_id).await, vec!["new", "two"]);
+
+		// LDOC reads `text` from an object: a sub_type-only patch must re-index.
+		sqlx::query("UPDATE actions SET content=? WHERE a_id=?")
+			.bind(r##"{"text":"#ldoc"}"##)
+			.bind(a_id)
+			.execute(&db)
+			.await
+			.expect("raw content");
+		let opts =
+			UpdateActionDataOptions { sub_typ: Patch::Value("LDOC".into()), ..Default::default() };
+		update_data(&db, tn_id, &id, &opts).await.expect("update sub_type");
+		assert_eq!(tags_of(&db, a_id).await, vec!["ldoc"]);
+	}
+
+	#[tokio::test]
+	async fn count_matches_list_for_sub_type_and_tag() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+		create_post(&db, tn_id, "a1~text", None, Some('P'), "#a").await;
+		create_post(&db, tn_id, "a1~img", Some("IMG"), Some('P'), "#a #b").await;
+		create_post(&db, tn_id, "a1~vid", Some("VIDEO"), Some('P'), "#b").await;
+
+		let base = || ListActionOptions {
+			typ: Some(vec!["POST".into()]),
+			status: Some(vec!["A".into()]),
+			..Default::default()
+		};
+		let cases = [
+			ListActionOptions { sub_typ: Some(vec!["none".into()]), ..base() },
+			ListActionOptions { tag: Some("b".into()), ..base() },
+			ListActionOptions {
+				sub_typ: Some(vec!["none".into(), "IMG".into()]),
+				tag: Some("a".into()),
+				..base()
+			},
+		];
+		for opts in &cases {
+			let n = list(&db, tn_id, opts).await.expect("list").len();
+			assert_eq!(
+				count(&db, tn_id, opts).await.expect("count"),
+				i64::try_from(n).unwrap_or(-1)
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn draft_hard_delete_drops_tags_and_stars() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+		let a_id = create_unpublished(&db, tn_id, "POST", "#gone", "R").await;
+		let id = format!("@{a_id}");
+		crate::action_user_data::update(&db, tn_id, &id, Patch::Value(true))
+			.await
+			.expect("star");
+
+		delete(&db, tn_id, &id).await.expect("delete draft");
+		assert!(tags_of(&db, a_id).await.is_empty(), "trigger drops the draft's tags");
+		let stars: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM action_user_data")
+			.fetch_one(&db)
+			.await
+			.expect("count");
+		assert_eq!(stars, 0, "trigger drops the draft's stars");
+	}
+
+	#[tokio::test]
+	async fn soft_delete_drops_tags() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		create_post(&db, TnId(1), "a1~p", None, Some('P'), "#bye").await;
+		delete(&db, TnId(1), "a1~p").await.expect("delete");
+		let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM action_tags")
+			.fetch_one(&db)
+			.await
+			.expect("count");
+		assert_eq!(n, 0);
+	}
+
+	#[tokio::test]
+	async fn finalize_keeps_draft_star() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+		own_tenant(&db, tn_id).await;
+		let a_id = create_unpublished(&db, tn_id, "POST", "star me", "P").await;
+		crate::action_user_data::update(&db, tn_id, &format!("@{a_id}"), Patch::Value(true))
+			.await
+			.expect("star draft");
+
+		finalize(&db, tn_id, a_id.cast_unsigned(), "a1~pub", FinalizeActionOptions::default())
+			.await
+			.expect("finalize");
+
+		let opts = ListActionOptions {
+			typ: Some(vec!["POST".into()]),
+			status: Some(vec!["A".into()]),
+			viewer_id_tag: Some(VIS_VIEWER.into()),
+			starred: Some(true),
+			..Default::default()
+		};
+		let listed = list(&db, tn_id, &opts).await.expect("list");
+		assert_eq!(post_ids(&listed), vec!["a1~pub"], "the star follows the published id");
+
+		// The `@<a_id>` of a published row is no longer starrable (reads still answer).
+		let err = crate::action_user_data::update(&db, tn_id, &format!("@{a_id}"), Patch::Null)
+			.await
+			.expect_err("published @a_id");
+		assert!(matches!(err, Error::NotFound), "{err:?}");
+		let err =
+			crate::action_user_data::update(&db, tn_id, &format!("@{a_id}"), Patch::Value(true))
+				.await
+				.expect_err("star published @a_id");
+		assert!(matches!(err, Error::NotFound), "{err:?}");
+	}
+
+	#[tokio::test]
+	async fn unstar_deletes_and_never_inserts() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+		let rows = |db: SqlitePool| async move {
+			sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM action_user_data")
+				.fetch_one(&db)
+				.await
+				.expect("count")
+		};
+		let ud = crate::action_user_data::update(&db, tn_id, "a1~never", Patch::Value(false))
+			.await
+			.expect("unstar");
+		assert!(!ud.starred);
+		assert_eq!(rows(db.clone()).await, 0, "unstarring a never-starred id inserts nothing");
+
+		crate::action_user_data::update(&db, tn_id, "a1~x", Patch::Value(true))
+			.await
+			.expect("star");
+		assert_eq!(rows(db.clone()).await, 1);
+		let ud = crate::action_user_data::update(&db, tn_id, "a1~x", Patch::Null)
+			.await
+			.expect("unstar");
+		assert!(!ud.starred);
+		assert_eq!(rows(db.clone()).await, 0, "unstar deletes the row");
+	}
+
+	#[tokio::test]
+	async fn post_tags_hide_pending_moderation_under_default_status() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+		create_post(&db, tn_id, "a1~ok", None, Some('P'), "#open").await;
+		create_post(&db, tn_id, "a1~pend", None, Some('P'), "#pending").await;
+		sqlx::query("UPDATE actions SET status='C' WHERE action_id='a1~pend'")
+			.execute(&db)
+			.await
+			.expect("pending");
+		// The tags route's status plus `apply_viewer_guard`'s flag for a non-moderator.
+		let mut guest = vis_count_opts(Patch::Null);
+		guest.status = Some(vec!["A".into(), "C".into()]);
+		guest.hide_pending = true;
+		let got = crate::tag::list_posts(&db, tn_id, None, false, None, &guest)
+			.await
+			.expect("tags");
+		let names: Vec<&str> = got.iter().map(|t| t.tag.as_str()).collect();
+		assert_eq!(names, vec!["open"]);
+	}
+
+	#[tokio::test]
+	async fn post_tags_skip_drafts_under_tags_route_status() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+		create_post(&db, tn_id, "a1~ok", None, Some('P'), "#open").await;
+		create_unpublished(&db, tn_id, "POST", "#draft", "R").await;
+		let opts = ListActionOptions {
+			status: Some(vec!["A".into(), "C".into()]),
+			viewer_id_tag: Some(VIS_ISSUER.into()),
+			..Default::default()
+		};
+		let got = crate::tag::list_posts(&db, tn_id, None, false, None, &opts)
+			.await
+			.expect("tags");
+		let names: Vec<&str> = got.iter().map(|t| t.tag.as_str()).collect();
+		assert_eq!(names, vec!["open"]);
+	}
+
+	#[tokio::test]
+	async fn hide_pending_keeps_container_history_and_own_pending() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+		for (id, typ, issuer, parent, subject, status) in [
+			("a1~subs-old", "SUBS", VIS_ISSUER, None, Some(VIS_CONTAINER), "D"),
+			("a1~knock", "POST", VIS_VIEWER, Some(VIS_CONTAINER), None, "C"),
+		] {
+			sqlx::query(
+				"INSERT INTO actions (tn_id, action_id, type, issuer_tag, parent_id, subject,
+				status, visibility, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'P', unixepoch())",
+			)
+			.bind(tn_id.0)
+			.bind(id)
+			.bind(typ)
+			.bind(issuer)
+			.bind(parent)
+			.bind(subject)
+			.bind(status)
+			.execute(&db)
+			.await
+			.expect("insert");
+		}
+		let opts = |viewer: &str| ListActionOptions {
+			container: Some(VIS_CONTAINER.into()),
+			viewer_id_tag: Some(viewer.into()),
+			hide_pending: true,
+			..Default::default()
+		};
+		let own = opts(VIS_VIEWER);
+		let listed = list(&db, tn_id, &own).await.expect("list");
+		assert_eq!(post_ids(&listed), vec!["a1~knock", "a1~subs-old"]);
+		assert_eq!(count(&db, tn_id, &own).await.expect("count"), 2);
+		let other = opts("someone.else");
+		let listed = list(&db, tn_id, &other).await.expect("list");
+		assert_eq!(post_ids(&listed), vec!["a1~subs-old"], "D SUBS kept, other's C hidden");
+		assert_eq!(count(&db, tn_id, &other).await.expect("count"), 1);
+	}
+
+	#[tokio::test]
+	async fn hard_delete_keeps_published_star() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let db = test_pool(dir.path()).await;
+		let tn_id = TnId(1);
+		create_post(&db, tn_id, "a1~x", None, Some('P'), "x").await;
+		crate::action_user_data::update(&db, tn_id, "a1~x", Patch::Value(true))
+			.await
+			.expect("star");
+		sqlx::query("DELETE FROM actions WHERE action_id='a1~x'")
+			.execute(&db)
+			.await
+			.expect("purge");
+		let stars: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM action_user_data")
+			.fetch_one(&db)
+			.await
+			.expect("count");
+		assert_eq!(stars, 1, "a star may name an action with no local copy");
 	}
 
 	// A boost (own wall) and a wall-repost (community) of the same subject by the

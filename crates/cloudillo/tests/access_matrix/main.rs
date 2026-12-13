@@ -1041,6 +1041,322 @@ async fn channel_patch() {
 	assert_eq!(channel(reply).await, inherited, "the inherited room is unchanged");
 }
 
+/// `GET /api/tags?source=posts` lists only hashtags of posts the caller may list: a direct
+/// post's and a pending (`C`) post's tags stay with the owner; a stranger, a follower and an
+/// identity's `idp_` key see the public one only. (A share link is refused outright: AC-276.)
+#[tokio::test]
+async fn tags_posts_guarded() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let posts = [
+		("a1~zqm-tags-open", Some('P'), "#zqmopen", 'A'),
+		("a1~zqm-tags-secret", None, "#zqmsecret", 'A'),
+		("a1~zqm-tags-pending", Some('P'), "#zqmpending", 'C'),
+	];
+	for (id, visibility, text, status) in posts {
+		seed_alice_post(fx, id, ALICE, text, status, visibility).await;
+	}
+	let tags = |name: &'static str| async move {
+		let s = fx.subject(name);
+		let uri = "/api/tags?source=posts&prefix=zqm";
+		let (status, body) =
+			call(&fx.api, req(ALICE, Method::GET, uri, bearer(s), Body::empty())).await;
+		assert!(status.is_success(), "{name}: {status} {body}");
+		let mut got: Vec<String> = body["data"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|t| t["tag"].as_str().unwrap().to_owned())
+			.collect();
+		got.sort();
+		got
+	};
+	assert_eq!(tags("owner@alice").await, ["zqmopen", "zqmpending", "zqmsecret"]);
+	for name in ["stranger@alice.test", "follower@alice.test", "idp-ident@alice"] {
+		assert_eq!(tags(name).await, ["zqmopen"], "{name}");
+	}
+	for (id, ..) in posts {
+		meta.delete_action(alice, id).await.unwrap();
+	}
+}
+
+/// Store a finalized POST at alice under `id`, issued by `issuer`, with `status` and
+/// `visibility`.
+async fn seed_alice_post(
+	fx: &Fixture,
+	id: &str,
+	issuer: &str,
+	text: &str,
+	status: char,
+	visibility: Option<char>,
+) {
+	use cloudillo::meta_adapter::{
+		Action, ActionId, FinalizeActionOptions, UpdateActionDataOptions,
+	};
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let content = serde_json::to_string(text).unwrap();
+	let row = Action {
+		typ: "POST",
+		issuer_tag: issuer,
+		content: Some(content.as_str()),
+		visibility,
+		created_at: cloudillo::types::Timestamp::now(),
+		..Default::default()
+	};
+	let ActionId::AId(a_id) = meta.create_action(alice, &row, None).await.unwrap() else {
+		panic!("{id} existed")
+	};
+	meta.finalize_action(alice, a_id, id, FinalizeActionOptions::default())
+		.await
+		.unwrap();
+	if status != 'A' {
+		let opts = UpdateActionDataOptions { status: Patch::Value(status), ..Default::default() };
+		meta.update_action_data(alice, id, &opts).await.unwrap();
+	}
+}
+
+/// `GET /api/actions{query}` at alice as `name`: the listed ids among `ids`.
+async fn listed_among(fx: &Fixture, name: &str, query: &str, ids: &[&str]) -> Vec<String> {
+	let s = fx.subject(name);
+	let (status, body) = call(
+		&fx.api,
+		req(ALICE, Method::GET, &format!("/api/actions{query}"), bearer(s), Body::empty()),
+	)
+	.await;
+	assert!(status.is_success(), "{name}: {status} {body}");
+	let mut got: Vec<String> = body["data"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|a| a["id"].as_str())
+		.filter(|id| ids.contains(id))
+		.map(ToOwned::to_owned)
+		.collect();
+	got.sort();
+	got
+}
+
+async fn count_of(fx: &Fixture, name: &str, query: &str) -> u64 {
+	let s = fx.subject(name);
+	let uri = format!("/api/actions{query}&count=true");
+	let (status, body) =
+		call(&fx.api, req(ALICE, Method::GET, &uri, bearer(s), Body::empty())).await;
+	assert!(status.is_success(), "{name}: {status} {body}");
+	body["total"].as_u64().unwrap()
+}
+
+/// Pending moderation (`C`) rows list only for the tenant (and moderators) and for their own
+/// issuer: a stranger sees its own pending post, not anyone else's.
+#[tokio::test]
+async fn list_hides_pending() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let stranger = fx.subject("stranger@alice.test").facts.id_tag.clone().unwrap();
+	let (own, theirs) = ("a1~zqm-pend-owner", "a1~zqm-pend-stranger");
+	let ids = [own, theirs];
+	let q = "?type=POST";
+	let cases: [(&str, &[&str]); 5] = [
+		("owner@alice", &[own, theirs]),
+		("stranger@alice.test", &[theirs]),
+		("follower@alice.test", &[]),
+		("anon@alice.test", &[]),
+		("sharelink-w@alice", &[]),
+	];
+	// Counts cover every fixture POST: compare against the count before seeding.
+	let mut before = Vec::new();
+	for (name, _) in cases {
+		before.push(count_of(fx, name, q).await);
+	}
+	seed_alice_post(fx, own, ALICE, "zqm owner pending", 'C', Some('P')).await;
+	seed_alice_post(fx, theirs, &stranger, "zqm stranger pending", 'C', Some('P')).await;
+	for ((name, want), before) in cases.into_iter().zip(before) {
+		let got = listed_among(fx, name, q, &ids).await;
+		assert_eq!(got, want, "{name}");
+		let added = count_of(fx, name, q).await - before;
+		assert_eq!(added, want.len() as u64, "{name} count");
+	}
+	// An explicit `status=active,confirmation` still limits `C` to the caller's own rows.
+	let q = "?type=POST&status=active,confirmation";
+	assert_eq!(listed_among(fx, "stranger@alice.test", q, &ids).await, [theirs]);
+	for id in ids {
+		fx.app.meta_adapter.delete_action(alice, id).await.unwrap();
+	}
+}
+
+/// Stars are the owner's: `starred=true` and `userData` never surface them to anyone else,
+/// including credentials that carry alice's id_tag without being her (share link, scoped key).
+/// The via-embed credential runs through the same `names_tenant_without_being_it` filter as
+/// the share link.
+#[tokio::test]
+async fn stars_stay_with_owner() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let id = "a1~zqm-starred";
+	seed_alice_post(fx, id, ALICE, "zqm starred", 'A', Some('P')).await;
+	fx.app
+		.meta_adapter
+		.update_action_user_data(alice, id, Patch::Value(true))
+		.await
+		.unwrap();
+	let q = "?starred=true";
+	let one = format!("/api/actions/{id}");
+
+	assert_eq!(listed_among(fx, "owner@alice", q, &[id]).await, [id]);
+	let owner = fx.subject("owner@alice");
+	let (status, body) =
+		call(&fx.api, req(ALICE, Method::GET, &one, bearer(owner), Body::empty())).await;
+	assert!(status.is_success(), "owner: {status} {body}");
+	assert_eq!(body["data"]["userData"]["starred"], true, "{body}");
+
+	for name in [
+		"sharelink-w@alice",
+		"owner-scoped-w@alice",
+		"stranger@alice.test",
+		"follower@alice.test",
+		"anon@alice.test",
+	] {
+		assert!(listed_among(fx, name, q, &[id]).await.is_empty(), "{name}");
+		assert_eq!(count_of(fx, name, q).await, 0, "{name} count");
+		let s = fx.subject(name);
+		let (status, body) =
+			call(&fx.api, req(ALICE, Method::GET, &one, bearer(s), Body::empty())).await;
+		if status.is_success() {
+			assert!(body["data"].get("userData").is_none(), "{name}: {body}");
+		}
+	}
+	fx.app.meta_adapter.delete_action(alice, id).await.unwrap();
+}
+
+/// `GET /api/tags?source=posts` at a community: a closed room, a hat-relayed post and an `S`
+/// (subscriber) post keep their tags from members who cannot list them. Followers enter no
+/// supporter room and hold no SUBS on the `S` root; the leader's override lifts visibility,
+/// not the closed room's roster. Relayed posts stay out of every caller's tag list (as the
+/// home feed), the tenant's too.
+#[tokio::test]
+async fn tags_posts_guarded_club() {
+	use cloudillo::meta_adapter::{Action, ActionId, FinalizeActionOptions};
+	use cloudillo_core::channels::absolute_channel;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let closed = absolute_channel(CLUB, "closed-w");
+	// (id, tag, visibility, channel, hat_tag, audience) — fields as `cur-chan-closed-w-post`
+	// and `cur-hatrelay-own`.
+	let posts = [
+		("a1~zqmc-closed", "#zqmcclosed", Some('P'), Some(&*closed), None, None),
+		("a1~zqmc-relay", "#zqmcrelay", Some('P'), None, Some(CLUB), Some("peer.test")),
+		("a1~zqmc-subs", "#zqmcsubs", Some('S'), None, None, None),
+		("a1~zqmc-open", "#zqmcopen", Some('P'), None, None, None),
+	];
+	for (id, text, visibility, channel, hat_tag, audience_tag) in posts {
+		let content = serde_json::to_string(text).unwrap();
+		let row = Action {
+			typ: "POST",
+			issuer_tag: CLUB,
+			content: Some(content.as_str()),
+			visibility,
+			channel,
+			hat_tag,
+			audience_tag,
+			created_at: cloudillo::types::Timestamp::now(),
+			..Default::default()
+		};
+		let ActionId::AId(a_id) = meta.create_action(club, &row, None).await.unwrap() else {
+			panic!("{id} existed")
+		};
+		meta.finalize_action(club, a_id, id, FinalizeActionOptions::default())
+			.await
+			.unwrap();
+	}
+	let tags = |name: &'static str| async move {
+		let s = fx.subject(name);
+		let uri = "/api/tags?source=posts&prefix=zqmc";
+		let (status, body) =
+			call(&fx.api, req(CLUB, Method::GET, uri, bearer(s), Body::empty())).await;
+		assert!(status.is_success(), "{name}: {status} {body}");
+		let mut got: Vec<String> = body["data"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|t| t["tag"].as_str().unwrap().to_owned())
+			.collect();
+		got.sort();
+		got
+	};
+	let cases: [(&str, &[&str]); 4] = [
+		("owner@club", &["zqmcclosed", "zqmcopen", "zqmcsubs"]),
+		("m-leader@club.test", &["zqmcopen", "zqmcsubs"]),
+		("m-follower@club.test", &["zqmcopen"]),
+		("hatted@club", &["zqmcopen"]),
+	];
+	for (name, want) in cases {
+		assert_eq!(tags(name).await, want, "{name}");
+	}
+	for (id, ..) in posts {
+		meta.delete_action(club, id).await.unwrap();
+	}
+}
+
+/// `GET /api/actions/user-data` refuses more than 100 ids; `PATCH …/user-data` with `{}`
+/// changes nothing and answers the current star.
+#[tokio::test]
+async fn action_user_data_limits_and_noop() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let owner = fx.subject("owner@alice");
+	let ids = (0..101).map(|i| format!("zqm-{i}")).collect::<Vec<_>>().join(",");
+	let uri = format!("/api/actions/user-data?ids={ids}");
+	let (status, body) =
+		call(&fx.api, req(ALICE, Method::GET, &uri, bearer(owner), Body::empty())).await;
+	assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+	let id = "a1~zqm-star-noop";
+	fx.app
+		.meta_adapter
+		.update_action_user_data(alice, id, Patch::Value(true))
+		.await
+		.unwrap();
+	let uri = format!("/api/actions/{id}/user-data");
+	let (status, body) =
+		call(&fx.api, req(ALICE, Method::PATCH, &uri, bearer(owner), Body::from("{}"))).await;
+	assert!(status.is_success(), "{status} {body}");
+	assert_eq!(body["data"]["starred"], true, "{body}");
+	fx.app
+		.meta_adapter
+		.update_action_user_data(alice, id, Patch::Null)
+		.await
+		.unwrap();
+}
+
+/// `?subType=none` lists text posts only; `?tag=` matches the post's hashtag exactly.
+#[tokio::test]
+async fn list_sub_type_none_and_tag() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let (tagged, plain) = ("a1~zqm-list-tagged", "a1~zqm-list-plain");
+	let ids = [tagged, plain];
+	seed_alice_post(fx, tagged, ALICE, "about #zqmlisttag", 'A', Some('P')).await;
+	seed_alice_post(fx, plain, ALICE, "about #zqmlisttagx", 'A', Some('P')).await;
+	let q = "?type=POST&subType=none";
+	assert_eq!(listed_among(fx, "owner@alice", q, &ids).await, [plain, tagged]);
+	let q = "?type=POST&subType=IMG";
+	assert!(listed_among(fx, "owner@alice", q, &ids).await.is_empty());
+	let q = "?type=POST&tag=zqmlisttag";
+	assert_eq!(listed_among(fx, "owner@alice", q, &ids).await, [tagged]);
+	assert_eq!(listed_among(fx, "stranger@alice.test", q, &ids).await, [tagged]);
+	for id in ids {
+		fx.app.meta_adapter.delete_action(alice, id).await.unwrap();
+	}
+}
+
 /// An action's managed attachment entry carries the action's audience: a stranger reads
 /// alice's Follower file through it, and loses that read when the action is deleted.
 ///
@@ -6836,6 +7152,47 @@ async fn inactive_tenant_refresh_denied() {
 		.unwrap();
 	check("MG-523/524", Actual::Deny).await;
 	auth.set_tenant_expiry(trash, None).await.unwrap();
+}
+
+/// `GET /api/profiles` first-page `total` counts what the caller may list, never more: the
+/// owner's covers every contact, a stranger's only the connections it sees. `limit=1` forces
+/// the COUNT path (a short page is counted in place).
+#[tokio::test]
+async fn profiles_total_matches_visible_rows() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	seed_membership(fx, club, "zqm-total-a.test").await;
+	seed_membership(fx, club, "zqm-total-b.test").await;
+	// A person contact a stranger must not count (no person connections visible).
+	fx.app
+		.meta_adapter
+		.upsert_profile(club, "zqm-total-person.test", &prof(ProfileType::Person))
+		.await
+		.unwrap();
+	set_club(fx, COMMUNITY_VIS, "public").await;
+	let get = |who: &'static str, uri: String| {
+		let r = req(CLUB, Method::GET, &uri, bearer(fx.subject(who)), Body::empty());
+		call(&fx.api, r)
+	};
+	let mut totals = Vec::new();
+	for who in ["owner@club", "stranger@club.test"] {
+		let (st, one) = get(who, "/api/profiles?limit=1".into()).await;
+		assert!(st.is_success(), "{who}: {st} {one}");
+		// Other tests leave club many contacts: walk every page.
+		let (mut listed, mut uri) = (0, Some("/api/profiles?limit=100".to_string()));
+		while let Some(u) = uri.take() {
+			let (st, page) = get(who, u).await;
+			assert!(st.is_success(), "{who}: {st} {page}");
+			listed += page["data"].as_array().map_or(0, Vec::len);
+			uri = page["next"].as_str().map(|c| format!("/api/profiles?limit=100&cursor={c}"));
+		}
+		assert!(listed >= 2, "{who} lists the seeded connections");
+		assert_eq!(one["total"].as_u64(), Some(listed as u64), "{who}: {one}");
+		totals.push(listed);
+	}
+	fx.app.settings.delete(club, COMMUNITY_VIS).await.unwrap();
+	assert!(totals[0] > totals[1], "the owner counts contacts a stranger cannot see");
 }
 
 /// `GET /api/profiles/batch` carries `badges` for the tenant account only: a share link, an

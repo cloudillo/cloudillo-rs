@@ -89,9 +89,10 @@ fn build_action_view_message(
 ) -> BroadcastMessage {
 	let mut data = serde_json::to_value(action_view).unwrap_or_default();
 	// Reaches other users' sockets (the audience, a community's members): the tenant's reader
-	// state stays home.
+	// state and the viewer's private user data (stars) stay home.
 	if let Some(obj) = data.as_object_mut() {
 		obj.remove("readerState");
+		obj.remove("userData");
 	}
 	if let Some(tid) = temp_id {
 		data["tempId"] = json!(tid);
@@ -216,6 +217,7 @@ mod tests {
 				action: None,
 				last: None,
 			}),
+			user_data: Some(cloudillo_types::meta_adapter::ActionUserData { starred: true }),
 			x: None,
 			hat: None,
 			channel: None,
@@ -224,8 +226,10 @@ mod tests {
 			delivery_error: None,
 		};
 		assert!(serde_json::to_value(&view).is_ok_and(|v| v.get("readerState").is_some()));
+		assert!(serde_json::to_value(&view).is_ok_and(|v| v.get("userData").is_some()));
 		let msg = build_action_view_message(&view, Some("@1"), None);
 		assert!(msg.data.get("readerState").is_none());
+		assert!(msg.data.get("userData").is_none());
 		assert_eq!(msg.data.get("tempId"), Some(&json!("@1")));
 		assert!(msg.data.get("notify").is_none());
 		let msg = build_action_view_message(&view, None, Some("mention"));

@@ -13,6 +13,7 @@ macro_rules! canon_f_id {
 }
 
 mod action;
+mod action_user_data;
 mod calendar;
 mod channel;
 mod contact;
@@ -45,19 +46,19 @@ use tokio::fs;
 
 use cloudillo_types::{
 	meta_adapter::{
-		Action, ActionData, ActionId, ActionView, AddressBook, AppTrust, Calendar, CalendarObject,
-		CalendarObjectExtracted, CalendarObjectSyncEntry, CalendarObjectView, CalendarObjectWrite,
-		Channel, Contact, ContactExtracted, ContactSyncEntry, ContactView, ContentInfo,
-		CreateCalendarData, CreateFile, CreateRefOptions, CreateShareEntry, CreatedFile,
-		DeleteFileResult, DocFormat, EntryVersion, FileId, FileResolution, FileUserData,
-		FileVariant, FileView, FinalizeActionOptions, InstallApp, InstalledApp, ListActionOptions,
-		ListCalendarObjectOptions, ListContactOptions, ListFileOptions, ListNotificationOptions,
-		ListProfileOptions, ListReaderStateOptions, ListRefsOptions, ListTaskOptions,
-		ListTenantsMetaOptions, MetaAdapter, NewNotification, Notification, NotificationCounts,
-		PartnerEdge, PatchReaderState, Profile, ProfileBadgeRow, ProfileData, ProfileRelation,
-		PublicProfileRow, PublishSiteDoc, PushSubscription, PushSubscriptionData, ReaderState,
-		RefData, SearchObject, SearchOptions, SearchPart, SearchRow, ShareEntry, Site, SiteDoc,
-		SpaceReport, Task, TaskPatch, Tenant, TenantListMeta, UpdateActionDataOptions,
+		Action, ActionData, ActionId, ActionUserData, ActionView, AddressBook, AppTrust, Calendar,
+		CalendarObject, CalendarObjectExtracted, CalendarObjectSyncEntry, CalendarObjectView,
+		CalendarObjectWrite, Channel, Contact, ContactExtracted, ContactSyncEntry, ContactView,
+		ContentInfo, CreateCalendarData, CreateFile, CreateRefOptions, CreateShareEntry,
+		CreatedFile, DeleteFileResult, DocFormat, EntryVersion, FileId, FileResolution,
+		FileUserData, FileVariant, FileView, FinalizeActionOptions, InstallApp, InstalledApp,
+		ListActionOptions, ListCalendarObjectOptions, ListContactOptions, ListFileOptions,
+		ListNotificationOptions, ListProfileOptions, ListReaderStateOptions, ListRefsOptions,
+		ListTaskOptions, ListTenantsMetaOptions, MetaAdapter, NewNotification, Notification,
+		NotificationCounts, PartnerEdge, PatchReaderState, Profile, ProfileBadgeRow, ProfileData,
+		ProfileRelation, PublicProfileRow, PublishSiteDoc, PushSubscription, PushSubscriptionData,
+		ReaderState, RefData, SearchObject, SearchOptions, SearchPart, SearchRow, ShareEntry, Site,
+		SiteDoc, SpaceReport, Task, TaskPatch, Tenant, TenantListMeta, UpdateActionDataOptions,
 		UpdateAddressBookData, UpdateCalendarData, UpdateChannelData, UpdateFileOptions,
 		UpdateRefOptions, UpdateShareEntryOptions, UpdateTenantData, UpsertDocFormat,
 		UpsertProfileFields, UpsertResult, UpsertSite,
@@ -167,6 +168,10 @@ impl MetaAdapter for MetaAdapterSqlite {
 		opts: &ListProfileOptions,
 	) -> ClResult<Vec<Profile<Box<str>>>> {
 		profile::list(&self.dbr, tn_id, opts).await
+	}
+
+	async fn count_profiles(&self, tn_id: TnId, opts: &ListProfileOptions) -> ClResult<i64> {
+		profile::count(&self.dbr, tn_id, opts).await
 	}
 
 	async fn list_follower_tags(&self, tn_id: TnId) -> ClResult<Vec<Box<str>>> {
@@ -753,8 +758,13 @@ impl MetaAdapter for MetaAdapterSqlite {
 	// Phase 2: Action Management
 	//***************************
 
-	async fn get_action(&self, tn_id: TnId, action_id: &str) -> ClResult<Option<ActionView>> {
-		action::get(&self.dbr, tn_id, action_id, None, true).await
+	async fn get_action_for_viewer(
+		&self,
+		tn_id: TnId,
+		action_id: &str,
+		viewer_id_tag: Option<&str>,
+	) -> ClResult<Option<ActionView>> {
+		action::get(&self.dbr, tn_id, action_id, viewer_id_tag, true).await
 	}
 
 	async fn get_action_type(&self, tn_id: TnId, action_id: &str) -> ClResult<Option<Box<str>>> {
@@ -903,6 +913,17 @@ impl MetaAdapter for MetaAdapterSqlite {
 		tag::list(&self.dbr, tn_id, prefix, with_counts, limit).await
 	}
 
+	async fn list_post_tags(
+		&self,
+		tn_id: TnId,
+		prefix: Option<&str>,
+		with_counts: bool,
+		limit: Option<u32>,
+		viewer: &ListActionOptions,
+	) -> ClResult<Vec<TagInfo>> {
+		tag::list_posts(&self.dbr, tn_id, prefix, with_counts, limit, viewer).await
+	}
+
 	async fn add_tag(&self, tn_id: TnId, file_id: &str, tag: &str) -> ClResult<Vec<String>> {
 		tag::add(&self.db, tn_id, file_id, tag).await
 	}
@@ -986,6 +1007,23 @@ impl MetaAdapter for MetaAdapterSqlite {
 	) -> ClResult<FileUserData> {
 		file_user_data::update(&self.db, tn_id, id_tag, file_id, pinned, starred, access_level)
 			.await
+	}
+
+	async fn update_action_user_data(
+		&self,
+		tn_id: TnId,
+		action_id: &str,
+		starred: cloudillo_types::types::Patch<bool>,
+	) -> ClResult<ActionUserData> {
+		action_user_data::update(&self.db, tn_id, action_id, starred).await
+	}
+
+	async fn get_action_user_data(
+		&self,
+		tn_id: TnId,
+		action_ids: &[&str],
+	) -> ClResult<std::collections::HashMap<Box<str>, ActionUserData>> {
+		action_user_data::get_many(&self.dbr, tn_id, action_ids).await
 	}
 
 	// Push Subscription Management

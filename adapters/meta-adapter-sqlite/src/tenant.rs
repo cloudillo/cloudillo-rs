@@ -268,6 +268,8 @@ const TENANT_CASCADE_TABLES: &[&str] = &[
 	"entry_version_names",
 	"pending_replaces",
 	"entry_purges",
+	"action_user_data",
+	"action_tags",
 ];
 
 /// Delete a tenant and all its associated data (cascading delete)

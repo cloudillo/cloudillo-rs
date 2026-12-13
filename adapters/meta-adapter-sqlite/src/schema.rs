@@ -82,6 +82,43 @@ const READER_STATE_DDL: [&str; 2] = [
 	"CREATE INDEX IF NOT EXISTS idx_reader_state_last ON reader_state(tn_id, kind, last_at DESC)",
 ];
 
+/// `action_user_data`: the tenant owner's private state about one action (stars), keyed
+/// `(tn_id, action_id)`. Kept only on the reader's home node (a community node never stores
+/// it), never federated; `action_id` may name an action with no local copy yet. Run by the
+/// base schema and by migration 76.
+const ACTION_USER_DATA_DDL: [&str; 2] = [
+	"CREATE TABLE IF NOT EXISTS action_user_data (
+		tn_id INTEGER NOT NULL,
+		action_id TEXT NOT NULL,	-- actions.action_id, or `@<a_id>` for a draft
+		starred INTEGER,
+		starred_at INTEGER,
+		PRIMARY KEY (tn_id, action_id)
+	)",
+	"CREATE INDEX IF NOT EXISTS idx_aud_starred ON action_user_data(tn_id, starred_at) \
+	 WHERE starred = 1",
+];
+
+/// `action_tags`: the post hashtag index, keyed by `a_id` (local posts get their `action_id`
+/// only in `finalize`, drafts never). Written by `action::create`/`update_data`, read only
+/// under the action-listing guards. The trigger drops a hard-deleted action's tags, and its
+/// stars only for a draft: a star on a published id may name an action with no local copy, so
+/// it survives cache or key purges (soft deletes clean up in `action::delete`). Run by the
+/// base schema and by migration 77, both after `ACTION_USER_DATA_DDL`.
+const ACTION_TAGS_DDL: [&str; 3] = [
+	"CREATE TABLE IF NOT EXISTS action_tags (
+		tn_id INTEGER NOT NULL,
+		a_id INTEGER NOT NULL,
+		tag TEXT NOT NULL,
+		PRIMARY KEY (tn_id, a_id, tag)
+	)",
+	"CREATE INDEX IF NOT EXISTS idx_action_tags_tag ON action_tags(tn_id, tag)",
+	"CREATE TRIGGER IF NOT EXISTS trg_actions_hard_delete AFTER DELETE ON actions BEGIN
+		DELETE FROM action_tags WHERE tn_id = OLD.tn_id AND a_id = OLD.a_id;
+		DELETE FROM action_user_data WHERE OLD.action_id IS NULL AND tn_id = OLD.tn_id
+			AND action_id = '@' || OLD.a_id;
+	END",
+];
+
 /// `notifications`: the tenant's inbox, one row per notification (`MetaAdapter::Notification`).
 /// `[0]` (the table) runs in the base schema; the indexes run in the fresh-DB block and in
 /// migration 69, since on a pre-69 DB the base `CREATE TABLE IF NOT EXISTS` meets the old
@@ -484,7 +521,7 @@ const CALENDAR_ALARM_INDEX_DDL: &str = "CREATE INDEX IF NOT EXISTS idx_cobj_next
 /// Initialize the database schema with all required tables and indexes
 pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 	// Current schema version - update this when adding new migrations
-	const CURRENT_DB_VERSION: i64 = 75;
+	const CURRENT_DB_VERSION: i64 = 77;
 
 	let mut tx = db.begin().await?;
 
@@ -1081,6 +1118,16 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 	)
 	.execute(&mut *tx)
 	.await?;
+
+	// Action user data (the tenant owner's private stars)
+	for ddl in ACTION_USER_DATA_DDL {
+		sqlx::query(ddl).execute(&mut *tx).await?;
+	}
+
+	// Post hashtag index
+	for ddl in ACTION_TAGS_DDL {
+		sqlx::query(ddl).execute(&mut *tx).await?;
+	}
 
 	// Share entries (unified sharing: user shares, link shares, file-to-file links)
 	sqlx::query(
@@ -3574,6 +3621,42 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 		set_db_version(&mut tx, 75).await?;
 	}
 
+	// Migration v76: the owner's action stars (`action_user_data`).
+	if version < 76 {
+		for ddl in ACTION_USER_DATA_DDL {
+			sqlx::query(ddl).execute(&mut *tx).await?;
+		}
+		set_db_version(&mut tx, 76).await?;
+	}
+
+	// Migration v77: post hashtag index (`action_tags`), backfilled from every POST/REPOST.
+	if version < 77 {
+		for ddl in ACTION_TAGS_DDL {
+			sqlx::query(ddl).execute(&mut *tx).await?;
+		}
+		let mut last: i64 = 0;
+		loop {
+			let rows = sqlx::query(
+				"SELECT tn_id, a_id, sub_type, CAST(content AS TEXT) AS content FROM actions \
+				 WHERE type IN ('POST','REPOST') AND a_id > ? ORDER BY a_id LIMIT 500",
+			)
+			.bind(last)
+			.fetch_all(&mut *tx)
+			.await?;
+			let Some(tail) = rows.last() else { break };
+			last = tail.try_get("a_id")?;
+			for row in &rows {
+				let content: Option<String> = row.try_get("content")?;
+				let sub_type: Option<String> = row.try_get("sub_type")?;
+				let Some(content) = content else { continue };
+				let tags = crate::action::extract_hashtags(&content, sub_type.as_deref());
+				let (tn, a_id): (i64, i64) = (row.try_get("tn_id")?, row.try_get("a_id")?);
+				crate::action::insert_tags(&mut tx, tn, a_id, tags).await?;
+			}
+		}
+		set_db_version(&mut tx, 77).await?;
+	}
+
 	// Unversioned and idempotent: a DB that reached v58 on a pre-rename build still has
 	// `f_id`. e_id = old f_id, so the rename is the whole rekey; SQLite rewrites the PK and
 	// the `file_user_data_*_at` trigger bodies along with it.
@@ -3613,6 +3696,94 @@ mod tests {
 			.expect("stamp");
 		let err = super::init_db(&db).await.err().map(|e| e.to_string()).unwrap_or_default();
 		assert!(err.contains("newer than this binary"), "got {err:?}");
+	}
+
+	// v76 creates `action_user_data` on a v75 DB; stars set/clear `starred_at`, may name an
+	// action not stored here, and go with the action on delete (soft and draft paths).
+	#[tokio::test]
+	async fn v76_action_user_data_stars() {
+		use cloudillo_types::types::{Patch, TnId};
+		let db = SqlitePoolOptions::new()
+			.max_connections(1)
+			.connect("sqlite::memory:")
+			.await
+			.expect("connect");
+		super::init_db(&db).await.expect("init");
+		for sql in [
+			"DROP TABLE action_user_data",
+			"UPDATE vars SET value = '75' WHERE key = 'db_version'",
+		] {
+			sqlx::query(sql).execute(&db).await.expect("rewind");
+		}
+		super::init_db(&db).await.expect("migrate");
+		let idx: i64 = sqlx::query_scalar(
+			"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_aud_starred'",
+		)
+		.fetch_one(&db)
+		.await
+		.expect("index");
+		assert_eq!(idx, 1);
+
+		let tn = TnId(1);
+		let upd = crate::action_user_data::update;
+		let starred_at = || async {
+			sqlx::query_scalar::<_, Option<i64>>(
+				"SELECT starred_at FROM action_user_data WHERE action_id = 'a1'",
+			)
+			.fetch_optional(&db)
+			.await
+			.expect("starred_at")
+			.flatten()
+		};
+		assert!(!upd(&db, tn, "a1", Patch::Undefined).await.expect("get").starred);
+		assert!(upd(&db, tn, "a1", Patch::Value(true)).await.expect("star").starred);
+		assert!(upd(&db, tn, "a1", Patch::Undefined).await.expect("get").starred);
+		assert!(!upd(&db, TnId(2), "a1", Patch::Undefined).await.expect("get").starred);
+		assert!(starred_at().await.is_some(), "starring stamps starred_at");
+		assert!(!upd(&db, tn, "a1", Patch::Null).await.expect("clear").starred);
+		assert!(starred_at().await.is_none(), "clearing deletes the row");
+
+		upd(&db, tn, "a1", Patch::Value(true)).await.expect("star");
+		// A draft's stars go with its row (`trg_actions_hard_delete`): see the action tests.
+		crate::action::delete(&db, tn, "a1").await.expect("delete");
+		let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM action_user_data")
+			.fetch_one(&db)
+			.await
+			.expect("count");
+		assert_eq!(left, 0, "delete removes the star");
+	}
+
+	// v77 creates and backfills `action_tags` from POSTs (string and LDOC content), and
+	// `extract_hashtags` matches whole tags only.
+	#[tokio::test]
+	async fn v77_action_tags_backfill() {
+		let db = SqlitePoolOptions::new()
+			.max_connections(1)
+			.connect("sqlite::memory:")
+			.await
+			.expect("connect");
+		super::init_db(&db).await.expect("init");
+		for sql in [
+			"DROP TABLE action_tags",
+			"INSERT INTO actions (tn_id, a_id, action_id, type, issuer_tag, content, created_at) \
+			 VALUES (1, 1, 'p1', 'POST', 'bob', '\"hi #design and #Café_2 #design\"', 0)",
+			"INSERT INTO actions (tn_id, a_id, action_id, type, sub_type, issuer_tag, content, created_at) \
+			 VALUES (1, 2, 'p2', 'POST', 'LDOC', 'bob', '{\"doc\":\"x\",\"text\":\"see #des\"}', 0)",
+			"INSERT INTO actions (tn_id, a_id, action_id, type, issuer_tag, content, created_at) \
+			 VALUES (1, 3, 'c1', 'CMNT', 'bob', '\"#nope\"', 0)",
+			"UPDATE vars SET value = '76' WHERE key = 'db_version'",
+		] {
+			sqlx::query(sql).execute(&db).await.expect("rewind");
+		}
+		super::init_db(&db).await.expect("migrate");
+		let rows: Vec<(i64, String)> =
+			sqlx::query_as("SELECT a_id, tag FROM action_tags ORDER BY a_id, tag")
+				.fetch_all(&db)
+				.await
+				.expect("tags");
+		let want: Vec<(i64, String)> =
+			vec![(1, "Café_2".into()), (1, "design".into()), (2, "des".into())];
+		assert_eq!(rows, want);
 	}
 
 	// v59 on a DB whose `installed_apps` predates `trusted`: existing apps come out untrusted.

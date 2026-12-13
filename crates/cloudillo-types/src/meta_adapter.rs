@@ -478,7 +478,17 @@ pub struct ListProfileOptions {
 	/// making a full walk of a tenant's profiles possible.
 	pub limit: Option<u32>,
 	/// Keyset cursor: return only profiles whose `id_tag` sorts after this one.
+	/// With `sort = "role"` it is the tiebreak inside [`Self::after_rank`].
 	pub after_id_tag: Option<String>,
+	/// Sort order: `None` (the default above) or `"role"` (role rank, then `id_tag`)
+	pub sort: Option<String>,
+	/// Sort direction: 'asc' or 'desc' (default: desc for role)
+	pub sort_dir: Option<String>,
+	/// Only profiles whose role rank (index into `ROLE_HIERARCHY`; a follower or connection
+	/// without stored roles ranks as `follower`) is at least this.
+	pub min_role: Option<usize>,
+	/// Role keyset cursor: the last row's role rank, paired with [`Self::after_id_tag`].
+	pub after_rank: Option<i64>,
 }
 
 /// Profile data returned from adapter queries
@@ -752,6 +762,15 @@ pub enum ActionCountGroupBy {
 /// is unset, and the filter applied to an explicit one.
 pub const VISIBLE_ACTION_STATUSES: &[&str] = &["A", "C", "R", "S", "P"];
 
+/// Which tags `GET /api/tags` lists (`source=`): file tags (default) or post hashtags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TagSource {
+	#[default]
+	Files,
+	Posts,
+}
+
 /// Options for listing actions
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -769,9 +788,18 @@ pub struct ListActionOptions {
 	pub sort_dir: Option<String>,
 	#[serde(default, rename = "type", deserialize_with = "deserialize_split")]
 	pub typ: Option<Vec<String>>,
+	/// Sub-type include filter (wire `subType`, comma list). The token `none` matches rows
+	/// without a sub-type (text posts); OR-ed with the named sub-types.
+	#[serde(default, rename = "subType", deserialize_with = "deserialize_split")]
+	pub sub_typ: Option<Vec<String>>,
+	/// HTTP boolean flag on the viewer's stars (`action_user_data`): `true` = only starred,
+	/// `false` = only unstarred. No viewer → `true` gives no rows, `false` no filter.
+	pub starred: Option<bool>,
 	/// Status words (`api_enums::action_status`), converted to the stored chars.
 	#[serde(default, deserialize_with = "crate::api_enums::action_status::list::deserialize")]
 	pub status: Option<Vec<String>>,
+	/// Exact, case-sensitive match on a POST/REPOST hashtag (`action_tags`); the value comes
+	/// from `GET /api/tags?source=posts`.
 	pub tag: Option<String>,
 	/// Free-text search (wire `q`).
 	#[serde(rename = "q")]
@@ -852,6 +880,10 @@ pub struct ListActionOptions {
 	/// filter (the tenant itself); `Some(empty)` = open floor only.
 	#[serde(skip)]
 	pub enterable_channels: Option<Vec<Box<str>>>,
+	/// Hide pending moderation (`C`) rows except the viewer's own
+	/// (`issuer_tag = viewer_id_tag`). Server-set.
+	#[serde(skip)]
+	pub hide_pending: bool,
 	/// Channels the tenant muted from its unfiltered home feed. Server-set.
 	#[serde(skip)]
 	pub muted_channels: Option<Vec<Box<str>>>,
@@ -996,6 +1028,10 @@ pub struct ActionView {
 	/// Reader's own state for this action (`reader_state` row `A:<type>`).
 	#[serde(rename = "readerState", skip_serializing_if = "Option::is_none")]
 	pub reader_state: Option<ReaderState>,
+	/// The tenant owner's private data (`action_user_data`); `None` unless the viewer is the
+	/// tenant owner.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub user_data: Option<ActionUserData>,
 	/// Extensible metadata (stored / signed as `x`; `x.role` for SUBS, etc.)
 	#[serde(rename = "extra")]
 	pub x: Option<serde_json::Value>,
@@ -1126,6 +1162,15 @@ pub struct FileUserData {
 	/// never been refreshed (frontend renders no badge).
 	#[serde(default)]
 	pub access_level: Option<crate::types::AccessLevel>,
+}
+
+/// The tenant owner's private per-action state (stars), keyed `(tn_id, action_id)`; never
+/// federated.
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionUserData {
+	#[serde(default)]
+	pub starred: bool,
 }
 
 #[skip_serializing_none]
@@ -2629,6 +2674,10 @@ pub trait MetaAdapter: Debug + Send + Sync {
 		opts: &ListProfileOptions,
 	) -> ClResult<Vec<Profile<Box<str>>>>;
 
+	/// Counts the profiles [`Self::list_profiles`] would match, ignoring `limit`, `sort` and
+	/// the keyset fields.
+	async fn count_profiles(&self, tn_id: TnId, opts: &ListProfileOptions) -> ClResult<i64>;
+
 	/// List the id_tags of every profile that follows this tenant (i.e. should
 	/// receive its broadcasts). This is the broadcast/Announce recipient set:
 	/// profiles with `follower = true`, excluding Suspended/Blocked/Banned issuers.
@@ -3250,7 +3299,18 @@ pub trait MetaAdapter: Debug + Send + Sync {
 	// Phase 2: Action Management
 	//***************************
 	/// Get a single action by action_id
-	async fn get_action(&self, tn_id: TnId, action_id: &str) -> ClResult<Option<ActionView>>;
+	async fn get_action(&self, tn_id: TnId, action_id: &str) -> ClResult<Option<ActionView>> {
+		self.get_action_for_viewer(tn_id, action_id, None).await
+	}
+
+	/// [`get_action`](Self::get_action) with `user_data` filled for `viewer_id_tag` (the
+	/// caller's own stars); `None` leaves it unset.
+	async fn get_action_for_viewer(
+		&self,
+		tn_id: TnId,
+		action_id: &str,
+		viewer_id_tag: Option<&str>,
+	) -> ClResult<Option<ActionView>>;
 
 	/// Lightweight probe: the action's `type` column only (no joins/hydration).
 	async fn get_action_type(&self, tn_id: TnId, action_id: &str) -> ClResult<Option<Box<str>>>;
@@ -3397,6 +3457,18 @@ pub trait MetaAdapter: Debug + Send + Sync {
 		limit: Option<u32>,
 	) -> ClResult<Vec<TagInfo>>;
 
+	/// List post hashtags (`action_tags`); counts = distinct posts. Guarded by `viewer`'s
+	/// action-listing fields (`status`, `viewer_id_tag`, `visibility_guard`,
+	/// `viewer_relation`, `enterable_channels`, `hide_pending`, `exclude_hat_tag`).
+	async fn list_post_tags(
+		&self,
+		tn_id: TnId,
+		prefix: Option<&str>,
+		with_counts: bool,
+		limit: Option<u32>,
+		viewer: &ListActionOptions,
+	) -> ClResult<Vec<TagInfo>>;
+
 	/// Add a tag to an entry (`file_id` resolved like [`read_file`]; tags live on the entry)
 	async fn add_tag(&self, tn_id: TnId, file_id: &str, tag: &str) -> ClResult<Vec<String>>;
 
@@ -3493,6 +3565,23 @@ pub trait MetaAdapter: Debug + Send + Sync {
 		starred: crate::types::Patch<bool>,
 		access_level: crate::types::Patch<char>,
 	) -> ClResult<FileUserData>;
+
+	/// Update the tenant owner's private action state (star). Kept only on the owner's home
+	/// node; the action need not be stored here. `Patch::Value(true)` stars (stamps
+	/// `starred_at`); `Value(false)`/`Null` clears; `Undefined` returns the current state.
+	async fn update_action_user_data(
+		&self,
+		tn_id: TnId,
+		action_id: &str,
+		starred: crate::types::Patch<bool>,
+	) -> ClResult<ActionUserData>;
+
+	/// The tenant owner's data for each of `action_ids` that has any; the rest are absent.
+	async fn get_action_user_data(
+		&self,
+		tn_id: TnId,
+		action_ids: &[&str],
+	) -> ClResult<std::collections::HashMap<Box<str>, ActionUserData>>;
 
 	// Push Subscription Management
 	//*****************************
