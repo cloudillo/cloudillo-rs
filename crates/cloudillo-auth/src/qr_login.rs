@@ -24,6 +24,8 @@ use crate::qr_common::{QrStore, client_info, secret_from};
 pub struct LoginMeta {
 	user_agent: Option<String>,
 	ip_address: Option<String>,
+	/// The desktop's IP, for the sign-in alert and audit row.
+	ip: std::net::IpAddr,
 }
 
 /// Shared store for QR login sessions, registered as an extension on App.
@@ -50,7 +52,7 @@ pub fn create_session(
 	let store = app.ext::<QrLoginStore>()?;
 	// User-Agent of the desktop browser request
 	let (user_agent, ip_address) = client_info(addr, headers);
-	let meta = LoginMeta { user_agent, ip_address };
+	let meta = LoginMeta { user_agent, ip_address, ip: addr.ip() };
 	let (session_id, secret) = store.create(tn_id, addr.ip(), meta)?;
 
 	Ok(InitResponse { session_id, secret })
@@ -146,7 +148,6 @@ pub struct RespondRequest {
 
 pub async fn post_respond(
 	State(app): State<App>,
-	ConnectInfo(addr): ConnectInfo<SocketAddr>,
 	IdTag(id_tag): IdTag,
 	Auth(auth): Auth,
 	Path(session_id): Path<String>,
@@ -157,7 +158,9 @@ pub async fn post_respond(
 	// Validate under the short guard — never held across .await. The approver must BE the
 	// account: `create_tenant_login` refuses the mismatch too; failing here keeps the
 	// desktop's long-poll pending instead of resolving it with a foreign login.
-	store.with_pending(&session_id, &auth, &id_tag, |_| Ok(()))?;
+	// Also reads the desktop's IP, for the sign-in alert and audit row.
+	let desktop_ip = store.with_pending(&session_id, &auth, &id_tag, |m| Ok(m.ip))?;
+	let desktop_addr = SocketAddr::new(desktop_ip, 0);
 
 	let result = if body.approved {
 		// Approval mints a fresh owner session from the approver's, so it is a renewal: it
@@ -178,18 +181,11 @@ pub async fn post_respond(
 		.map_err(|_| crate::qr_common::already_responded())?;
 
 	if body.approved {
-		// Only once the session holds the login. `addr` is the approving phone's; the
-		// desktop's IP is not known here.
-		crate::audit::record_auth(
-			&app,
-			"auth.login",
-			"success",
-			Some(auth.tn_id),
-			&auth.id_tag,
-			&addr,
-			Some(serde_json::json!({ "method": "qr" })),
-		)
-		.await;
+		// Only once the session holds the login. The desktop is the device signing in, never
+		// the approving phone.
+		let (tn_id, actor) = (auth.tn_id, &auth.id_tag);
+		let ip = Some(desktop_ip);
+		crate::handler::login_succeeded(&app, tn_id, actor, &desktop_addr, "qr", ip).await;
 	}
 
 	let response = ApiResponse::new(StatusResponse { status: status_str, login: None });

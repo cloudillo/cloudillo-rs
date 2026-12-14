@@ -4830,4 +4830,285 @@ async fn mixed_level_scope_entries() {
 	}
 }
 
+/// `security.login` alerts only for a sign-in from a network (IPv4 /24, IPv6 /64) with no
+/// successful login in 30 days since the latest credential change; an IPv4-mapped IPv6 address
+/// counts as its IPv4 /24. A QR login alerts and audits with the desktop's IP, not the
+/// approving phone's. A password change resets the familiar networks, and a reset-link login
+/// always alerts.
+#[tokio::test]
+async fn login_alert_only_from_new_network() {
+	use cloudillo::meta_adapter::{CreateRefOptions, PASSWORD_REF_TYPE};
+	use std::net::{IpAddr, SocketAddr};
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let host = "zqm-signin.test";
+	let tn = crate::fixture::tenant(&fx.app, host, None).await.tn_id;
+	let pinned = |m: Method, uri: &str, tok: Option<&str>, body: String, ip: &str| {
+		let mut r = req(host, m, uri, tok, Body::from(body));
+		let ip: IpAddr = ip.parse().unwrap();
+		r.extensions_mut().insert(axum::extract::ConnectInfo(SocketAddr::new(ip, 443)));
+		r
+	};
+	let login_pw = async |ip: &str, pw: &str| {
+		let body = format!(r#"{{"idTag":"{host}","password":"{pw}"}}"#);
+		let (st, b) = call(&fx.api, pinned(Method::POST, "/api/auth/login", None, body, ip)).await;
+		find_str(&b, "token").unwrap_or_else(|| panic!("login from {ip}: {st} {b}"))
+	};
+	let login = async |ip: &str| login_pw(ip, PASSWORD).await;
+	// Rows are grouped by `security.login`: sum each row's `count` (1 when unset), plus the
+	// newest row's `data.ip` (a group upsert stores the latest alert's data).
+	let alerts = async |tok: &str| {
+		let uri = "/api/notifications?kind=security.login&limit=100";
+		let (st, b) = call(&fx.api, req(host, Method::GET, uri, Some(tok), Body::empty())).await;
+		assert!(st.is_success(), "list alerts: {st} {b}");
+		let items = b["data"].as_array().cloned().unwrap_or_default();
+		let n = items.iter().map(|i| i["data"]["count"].as_u64().unwrap_or(1)).sum::<u64>();
+		let ip = items.first().and_then(|i| i["data"]["ip"].as_str()).map(str::to_owned);
+		(n, ip)
+	};
+	let shown = |ip: &str| ip.parse::<IpAddr>().unwrap().to_string();
+
+	// The newest alert names the login that raised it; a quiet login leaves it unchanged.
+	let mut newest = None;
+	for (ip, want, alerting) in [
+		("203.0.113.7", 1, true),
+		("203.0.113.200", 1, false),
+		("198.51.100.7", 2, true),
+		("::ffff:198.51.100.9", 2, false),
+		("::ffff:192.0.2.5", 3, true),
+	] {
+		let tok = login(ip).await;
+		let (n, alert_ip) = alerts(&tok).await;
+		assert_eq!(n, want, "alerts after a login from {ip}");
+		if alerting {
+			newest = Some(shown(ip));
+		}
+		assert_eq!(alert_ip, newest, "newest alert's ip after a login from {ip}");
+	}
+
+	// QR: the desktop (198.18.0.77, a new /24) signs in; the approver's IP is a fresh /64.
+	let tok = login("198.51.100.8").await;
+	let (st, body) = call(
+		&fx.api,
+		pinned(Method::POST, "/api/auth/login/qr", None, String::new(), "198.18.0.77"),
+	)
+	.await;
+	assert!(st.is_success(), "qr init: {st} {body}");
+	let id = find_str(&body, "sessionId").expect("sessionId");
+	let uri = format!("/api/auth/login/qr/{id}/respond");
+	let yes = Body::from(r#"{"approved":true}"#);
+	let (st, b) = call(&fx.api, req(host, Method::POST, &uri, Some(&tok), yes)).await;
+	assert!(st.is_success(), "qr approve: {st} {b}");
+	assert_eq!(alerts(&tok).await, (4, Some(shown("198.18.0.77"))), "a QR login alerts");
+	let q = cloudillo::auth_adapter::AuditQuery {
+		tn_id: Some(tn),
+		event_prefix: Some("auth.login".into()),
+		..Default::default()
+	};
+	let rows = fx.app.auth_adapter.list_audit_events(&q).await.unwrap();
+	let qr = rows
+		.iter()
+		.find(|r| r.event.details.as_ref().is_some_and(|d| d["method"] == "qr"))
+		.unwrap_or_else(|| panic!("no QR auth.login row: {rows:?}"));
+	assert_eq!(qr.event.ip.as_deref(), Some("198.18.0.77"), "QR row has the desktop's IP");
+
+	// A password change forgets every network: the familiar 203.0.113.7 alerts again, once.
+	let change = format!(r#"{{"currentPassword":"{PASSWORD}","newPassword":"zqm-pass-9999"}}"#);
+	let r = pinned(Method::POST, "/api/auth/password", Some(&tok), change, "198.51.100.8");
+	let (st, b) = call(&fx.api, r).await;
+	assert!(st.is_success(), "password change: {st} {b}");
+	let tok = login_pw("203.0.113.7", "zqm-pass-9999").await;
+	let after_change = (5, Some(shown("203.0.113.7")));
+	assert_eq!(alerts(&tok).await, after_change, "first login after a password change");
+	let tok = login_pw("203.0.113.8", "zqm-pass-9999").await;
+	assert_eq!(alerts(&tok).await, after_change, "second login from that network is quiet");
+
+	// A reset-link login alerts even from that now-familiar network.
+	let opts =
+		CreateRefOptions { typ: PASSWORD_REF_TYPE.into(), count: Some(1), ..Default::default() };
+	fx.app.meta_adapter.create_ref(tn, "zqref-signin-reset", &opts).await.unwrap();
+	let body = r#"{"refId":"zqref-signin-reset","newPassword":"zqm-pass-8888"}"#.to_owned();
+	let r = pinned(Method::POST, "/api/auth/password/set", None, body, "203.0.113.9");
+	let (st, b) = call(&fx.api, r).await;
+	assert!(st.is_success(), "reset-link password set: {st} {b}");
+	let tok = find_str(&b, "token").expect("reset-link token");
+	assert_eq!(alerts(&tok).await, (6, Some(shown("203.0.113.9"))), "reset-link login alerts");
+	let tok = login_pw("203.0.113.7", "zqm-pass-8888").await;
+	assert_eq!(alerts(&tok).await.0, 6, "a login after the reset, same network, is quiet");
+}
+
+/// `unreadConversations` pages past the first 200 reader-state rows and caps at 99.
+#[tokio::test]
+async fn me_summary_unread_pages_and_caps() {
+	use cloudillo::meta_adapter::PatchReaderState;
+	use cloudillo::types::Timestamp;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let host = "zqm-unread.test";
+	let tn = crate::fixture::tenant(&fx.app, host, None).await.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let unread = PatchReaderState { unread_flag: Patch::Value(true), ..Default::default() };
+	let peer = |i: i64| format!("zqm-peer{i}.test");
+	// 205 newer read rows fill page 1; the 5 older unread ones land on page 2.
+	for i in 0..210 {
+		let at = if i < 205 { 100_000 + i } else { 1_000 + i };
+		meta.stamp_reader_activity(tn, "P:MSG", &peer(i), "x", Timestamp(at), true)
+			.await
+			.unwrap();
+		if i >= 205 {
+			meta.patch_reader_state(tn, "P:MSG", &peer(i), &unread, false).await.unwrap();
+		}
+	}
+	let body = format!(r#"{{"idTag":"{host}","password":"{PASSWORD}"}}"#);
+	let (st, b) =
+		call(&fx.api, req(host, Method::POST, "/api/auth/login", None, body.into())).await;
+	let tok = find_str(&b, "token").unwrap_or_else(|| panic!("login: {st} {b}"));
+	let count = async || {
+		let r = req(host, Method::GET, "/api/me/summary", Some(&tok), Body::empty());
+		let (st, b) = call(&fx.api, r).await;
+		assert!(st.is_success(), "summary: {st} {b}");
+		b["data"]["unreadConversations"].as_i64()
+	};
+	assert_eq!(count().await, Some(5), "unread rows on page 2 are counted");
+
+	for i in 0..205 {
+		meta.patch_reader_state(tn, "P:MSG", &peer(i), &unread, false).await.unwrap();
+	}
+	assert_eq!(count().await, Some(99), "210 unread conversations cap at 99");
+}
+
+/// Inbox frames go to the tenant's user sockets with fresh counts, never to slot sockets.
+#[tokio::test]
+async fn inbox_frame_skips_slot_sockets() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let slot = cloudillo_core::ws_broadcast::FILE_CHANGES_SLOT;
+	let bc = &fx.app.broadcast;
+	let mut user = bc.register_user(alice, ALICE, "zqm-inbox-user").await;
+	let mut slot_rx = bc.register_user(alice, slot, "zqm-inbox-slot").await;
+	let (st, b) =
+		send(fx, fx.subject("owner@alice"), Method::PUT, "/api/notifications/seen", "{}").await;
+	assert!(st.is_success(), "seen: {st} {b}");
+	let mut seen = None;
+	while let Ok(m) = user.try_recv() {
+		if m.cmd == "notificationsSeen" {
+			seen = Some(m.data);
+		}
+	}
+	let slot_got = slot_rx.try_recv();
+	bc.unregister_user(alice, ALICE, "zqm-inbox-user").await;
+	bc.unregister_user(alice, slot, "zqm-inbox-slot").await;
+	let seen = seen.expect("the user socket got no notificationsSeen frame");
+	assert!(seen["counts"].is_object(), "frame without counts: {seen}");
+	assert!(slot_got.is_err(), "the slot socket got an inbox frame: {slot_got:?}");
+}
+
+/// Switching sign-in alerts off (a master switch or the `signins` category) raises a
+/// `security.signins.off` alert, once per on→off transition. Subjects that cannot write the
+/// setting are refused and raise nothing.
+#[tokio::test]
+async fn disabling_signin_alerts_raises_security_alert() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let owner = fx.subject("owner@alice");
+	let uri = "/api/settings/notify.push.signins";
+	let (off, on) = (r#"{"value":false}"#, r#"{"value":true}"#);
+	let count = async || {
+		let list = "/api/notifications?kind=security.signins.off&limit=100";
+		let (st, b) = send(fx, owner, Method::GET, list, "").await;
+		assert!(st.is_success(), "list: {st} {b}");
+		b["data"].as_array().map_or(0, Vec::len)
+	};
+	let base = count().await;
+
+	for n in [
+		"stranger@alice.test",
+		"follower@alice.test",
+		"sharelink-w@alice",
+		"idp-mgmt@alice",
+	] {
+		let (st, b) = send(fx, fx.subject(n), Method::PUT, uri, off).await;
+		assert_eq!(status_class(st), Actual::Deny, "{n} turns sign-in alerts off: {st} {b}");
+	}
+	assert_eq!(count().await, base, "a refused PUT raises nothing");
+
+	let (st, b) = send(fx, owner, Method::PUT, uri, off).await;
+	assert!(st.is_success(), "owner turns sign-in alerts off: {st} {b}");
+	assert_eq!(count().await, base + 1, "on -> off alerts");
+	let (st, b) = send(fx, owner, Method::PUT, uri, off).await;
+	assert!(st.is_success(), "owner turns them off again: {st} {b}");
+	assert_eq!(count().await, base + 1, "off -> off is silent");
+	let (st, b) = send(fx, owner, Method::PUT, uri, on).await;
+	assert!(st.is_success(), "owner turns them back on: {st} {b}");
+	assert_eq!(count().await, base + 1, "off -> on is silent");
+
+	// The effective channel state counts: email is off by default (`notify.email`), so its
+	// `signins` switch silences nothing; the push master does.
+	let email = "/api/settings/notify.email.signins";
+	let (st, b) = send(fx, owner, Method::GET, email, "").await;
+	assert!(st.is_success(), "read email signins: {st} {b}");
+	let restore = serde_json::json!({ "value": b["data"]["value"] }).to_string();
+	let (st, b) = send(fx, owner, Method::PUT, email, off).await;
+	assert!(st.is_success(), "owner turns email sign-in alerts off: {st} {b}");
+	assert_eq!(count().await, base + 1, "email channel already off: silent");
+	let (st, b) = send(fx, owner, Method::PUT, email, &restore).await;
+	assert!(st.is_success(), "restore email signins: {st} {b}");
+
+	let master = "/api/settings/notify.push";
+	let (st, b) = send(fx, owner, Method::PUT, master, off).await;
+	assert!(st.is_success(), "owner turns push off: {st} {b}");
+	assert_eq!(count().await, base + 2, "push master on -> off alerts");
+	let (st, b) = send(fx, owner, Method::PUT, master, on).await;
+	assert!(st.is_success(), "owner turns push back on: {st} {b}");
+}
+
+/// Resetting a tenant override (`DELETE ?level=tenant`) that falls back to "off" is a switch-off
+/// too: `notify.email` defaults to off, so clearing an explicit `true` alerts once. Refused
+/// resets raise nothing.
+#[tokio::test]
+async fn resetting_signin_alerts_to_off_raises_security_alert() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let owner = fx.subject("owner@alice");
+	let (master, signins) = ("/api/settings/notify.email", "/api/settings/notify.email.signins");
+	let reset = "/api/settings/notify.email?level=tenant";
+	let count = async || {
+		let list = "/api/notifications?kind=security.signins.off&limit=100";
+		let (st, b) = send(fx, owner, Method::GET, list, "").await;
+		assert!(st.is_success(), "list: {st} {b}");
+		b["data"].as_array().map_or(0, Vec::len)
+	};
+
+	let (st, b) = send(fx, owner, Method::GET, signins, "").await;
+	assert!(st.is_success(), "read email signins: {st} {b}");
+	let restore = serde_json::json!({ "value": b["data"]["value"] }).to_string();
+	let (st, b) = send(fx, owner, Method::PUT, signins, r#"{"value":true}"#).await;
+	assert!(st.is_success(), "owner turns email sign-in alerts on: {st} {b}");
+	let (st, b) = send(fx, owner, Method::PUT, master, r#"{"value":true}"#).await;
+	assert!(st.is_success(), "owner turns email on: {st} {b}");
+	let base = count().await;
+
+	for n in [
+		"stranger@alice.test",
+		"follower@alice.test",
+		"sharelink-w@alice",
+		"idp-mgmt@alice",
+	] {
+		let (st, b) = send(fx, fx.subject(n), Method::DELETE, reset, "").await;
+		assert_eq!(status_class(st), Actual::Deny, "{n} resets email: {st} {b}");
+	}
+	assert_eq!(count().await, base, "a refused DELETE raises nothing");
+
+	let (st, b) = send(fx, owner, Method::DELETE, reset, "").await;
+	assert!(st.is_success(), "owner resets email: {st} {b}");
+	assert_eq!(count().await, base + 1, "reset to the off default alerts");
+	let (st, b) = send(fx, owner, Method::DELETE, reset, "").await;
+	assert!(st.is_success(), "owner resets email again: {st} {b}");
+	assert_eq!(count().await, base + 1, "already off: silent");
+
+	let (st, b) = send(fx, owner, Method::PUT, signins, &restore).await;
+	assert!(st.is_success(), "restore email signins: {st} {b}");
+}
+
 // vim: ts=4

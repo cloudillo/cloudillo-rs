@@ -101,6 +101,30 @@ pub(crate) async fn list_audit_events(
 		.db()
 }
 
+pub(crate) async fn list_login_ips(
+	db: &SqlitePool,
+	tn_id: TnId,
+	from: Timestamp,
+) -> ClResult<Vec<Box<str>>> {
+	// 5000 distinct IPs cap; past it a familiar network may alert. Group by network prefix
+	// in SQL if a tenant ever gets there.
+	let ips: Vec<String> = sqlx::query_scalar(
+		"SELECT DISTINCT ip FROM audit_event WHERE tn_id = ?1 AND outcome = 'success' \
+		AND event = 'auth.login' AND ip IS NOT NULL \
+		AND ts >= max(?2, coalesce((SELECT max(ts) FROM audit_event WHERE tn_id = ?1 \
+			AND outcome = 'success' AND (event IN ('auth.password.change', 'auth.mfa.enroll', \
+			'auth.mfa.disable', 'auth.passkey.add', 'auth.passkey.remove') \
+			OR (event = 'auth.login' AND json_extract(details, '$.method') = 'link'))), 0)) \
+		LIMIT 5000",
+	)
+	.bind(tn_id.0)
+	.bind(from.0)
+	.fetch_all(db)
+	.await
+	.db()?;
+	Ok(ips.into_iter().map(Into::into).collect())
+}
+
 pub(crate) async fn purge_audit_events(db: &SqlitePool, before: Timestamp) -> ClResult<u64> {
 	let res = sqlx::query("DELETE FROM audit_event WHERE ts < ?")
 		.bind(before.0)
@@ -186,6 +210,55 @@ mod tests {
 		// Purge strictly before the cutoff
 		assert_eq!(adapter.purge_audit_events(Timestamp(2000)).await.unwrap(), 1);
 		assert_eq!(adapter.list_audit_events(&AuditQuery::default()).await.unwrap().len(), 2);
+	}
+
+	#[tokio::test]
+	async fn login_ips_reset_at_credential_change() {
+		let tmp = tempfile::TempDir::new().unwrap();
+		let adapter = AuthAdapterSqlite::new(Arc::new(WorkerPool::new(1, 1, 1)), tmp.path())
+			.await
+			.unwrap();
+		let ev = |ts, event, ip: &str, method: &str| AuditEvent {
+			ts: ApiTime(ts),
+			tn_id: Some(TnId(1)),
+			ip: Some(ip.into()),
+			details: Some(serde_json::json!({ "method": method })),
+			..AuditEvent::new(AuditCategory::Auth, event, "success")
+		};
+		let ips = || async { adapter.list_login_ips(TnId(1), Timestamp(0)).await.unwrap() };
+
+		adapter
+			.append_audit_event(&ev(10, "auth.login", "10.0.0.1", "password"))
+			.await
+			.unwrap();
+		adapter
+			.append_audit_event(&ev(20, "auth.password.change", "10.0.0.1", ""))
+			.await
+			.unwrap();
+		adapter
+			.append_audit_event(&ev(30, "auth.login", "10.0.0.2", "password"))
+			.await
+			.unwrap();
+		assert_eq!(ips().await, vec![Box::<str>::from("10.0.0.2")]);
+
+		// A reset-link login resets too, and is itself in the new window
+		adapter
+			.append_audit_event(&ev(40, "auth.login", "10.0.0.3", "link"))
+			.await
+			.unwrap();
+		assert_eq!(ips().await, vec![Box::<str>::from("10.0.0.3")]);
+
+		// A failed credential event does not reset
+		let failed =
+			AuditEvent { outcome: "fail".into(), ..ev(50, "auth.mfa.disable", "10.0.0.3", "") };
+		adapter.append_audit_event(&failed).await.unwrap();
+		adapter
+			.append_audit_event(&ev(60, "auth.login", "10.0.0.4", "password"))
+			.await
+			.unwrap();
+		let mut got = ips().await;
+		got.sort();
+		assert_eq!(got, vec![Box::<str>::from("10.0.0.3"), "10.0.0.4".into()]);
 	}
 }
 

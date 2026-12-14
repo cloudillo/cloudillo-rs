@@ -58,6 +58,7 @@ pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 		("invites", "invitations and join requests", true),
 		("mentions", "mentions", true),
 		("social", "comments, reactions, follows and badges", false),
+		("signins", "sign-ins from a new network", true),
 		("calendar", "calendar reminders", true),
 		("system", "system and background task events", false),
 	] {
@@ -105,13 +106,14 @@ mod tests {
 			"action.REACT",
 			"calendar.alarm",
 			"system.quota",
+			"security.login",
 		] {
 			let cat = category_of(kind);
 			assert!(exact(&format!("notify.push.{cat}")), "notify.push.{cat}");
 			assert!(exact(&format!("notify.email.{cat}")), "notify.email.{cat}");
 		}
 		// Security notifications always go out: no toggle.
-		assert_eq!(category_of("security.login"), "security");
+		assert_eq!(category_of("security.passkey"), "security");
 		assert!(!exact("notify.push.security"));
 		assert!(!exact("notify.email.security"));
 	}

@@ -282,6 +282,8 @@ pub async fn update_setting(
 
 	// Update the setting using the service
 	let prev = prev_alert_email(&app, target_tn_id, &name).await;
+	let will_be_on = !matches!(req.value, SettingValue::Bool(false));
+	notify_if_signins_off(&app, target_tn_id, &name, will_be_on).await;
 	app.settings.set(target_tn_id, &name, req.value.clone(), &auth.roles).await?;
 	invalidate_profile_me(&app, target_tn_id, &name);
 	audit_setting_change(&app, &auth, &addr, &name, target_tn_id, definition, prev).await;
@@ -308,6 +310,35 @@ pub async fn update_setting(
 fn invalidate_profile_me(app: &App, tn_id: TnId, name: &str) {
 	if name == "profile.badges" {
 		app.profile_me.invalidate(tn_id);
+	}
+}
+
+/// Whether sign-in alerts are effectively on for the channel `name` controls (its master and
+/// `signins` category), so switching it off can alert. Stored-or-registered defaults come back
+/// from `get_bool`; a failed read counts as on (a spurious alert beats a missed one). `false`
+/// for every other setting and the shared global row.
+async fn signin_alerts_on(app: &App, tn_id: TnId, name: &str) -> bool {
+	let channel = match name {
+		"notify.push" | "notify.push.signins" => "push",
+		"notify.email" | "notify.email.signins" => "email",
+		_ => return false,
+	};
+	if tn_id == SHARED_TN {
+		return false;
+	}
+	let get = |key: String| async move { app.settings.get_bool(tn_id, &key).await.unwrap_or(true) };
+	get(format!("notify.{channel}")).await && get(format!("notify.{channel}.signins")).await
+}
+
+/// Raise `security.signins.off` when writing `name` turns sign-in alerts off (`will_be_on` is
+/// what `name` resolves to after the write; the other key of the pair is unchanged). Raised
+/// before the write so the channel being switched off still delivers it; a failed write only
+/// costs a spurious alert.
+async fn notify_if_signins_off(app: &App, tn_id: TnId, name: &str, will_be_on: bool) {
+	if !will_be_on && signin_alerts_on(app, tn_id, name).await {
+		let data = serde_json::json!({ "setting": name });
+		let n = crate::notify::NewNotification::system("security.signins.off", data, None);
+		crate::notify::notify(app, tn_id, n).await;
 	}
 }
 
@@ -362,6 +393,10 @@ pub async fn delete_setting(
 	Query(query): Query<SettingScopeQuery>,
 ) -> ClResult<StatusCode> {
 	let definition = app.settings_registry.get(&name).ok_or(Error::NotFound)?;
+	// `clear` checks this too; checked first so a refused reset raises no sign-in notice.
+	if !definition.permission.check(&auth.roles) {
+		return Err(Error::PermissionDenied);
+	}
 
 	let target_tn_id = match query.level.as_deref() {
 		Some("tenant") => {
@@ -397,6 +432,17 @@ pub async fn delete_setting(
 	};
 
 	let prev = prev_alert_email(&app, target_tn_id, &name).await;
+	if target_tn_id != SHARED_TN {
+		// What the tenant resolves to once its row is gone: the global row, else the default.
+		// `get_raw` keeps the shared cache untouched; a failed read counts as on.
+		let resolved = match app.settings.get_raw(SHARED_TN, &name).await {
+			Ok(Some(v)) => Some(v),
+			Ok(None) => definition.default.clone(),
+			Err(_) => None,
+		};
+		let will_be_on = !matches!(resolved, Some(SettingValue::Bool(false)));
+		notify_if_signins_off(&app, target_tn_id, &name, will_be_on).await;
+	}
 	app.settings.clear(target_tn_id, &name, &auth.roles).await?;
 	invalidate_profile_me(&app, target_tn_id, &name);
 	audit_setting_change(&app, &auth, &addr, &name, target_tn_id, definition, prev).await;

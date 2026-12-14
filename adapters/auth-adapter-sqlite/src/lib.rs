@@ -627,6 +627,10 @@ impl AuthAdapter for AuthAdapterSqlite {
 		audit::list_audit_events(&self.db, q).await
 	}
 
+	async fn list_login_ips(&self, tn_id: TnId, from: Timestamp) -> ClResult<Vec<Box<str>>> {
+		audit::list_login_ips(&self.db, tn_id, from).await
+	}
+
 	async fn purge_audit_events(&self, before: Timestamp) -> ClResult<u64> {
 		audit::purge_audit_events(&self.db, before).await
 	}

@@ -13,9 +13,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast};
 
-/// Registry key for `/ws/file-changes` sockets. `#` never occurs in an id_tag, so
-/// `send_to_user` / `is_user_online` never see it, while `send_to_tenant` still reaches it.
+/// Registry key for `/ws/file-changes` sockets. `#` never occurs in an id_tag, so it is a slot,
+/// not a user: `send_to_tenant` reaches it; `send_to_users`, `online_users`, `send_to_user` and
+/// `is_user_online` skip it.
 pub const FILE_CHANGES_SLOT: &str = "#file-changes";
+
+/// Slot keys (`FILE_CHANGES_SLOT`) start with `#`; user keys are id_tags.
+fn is_slot(key: &str) -> bool {
+	key.starts_with('#')
+}
 
 /// A message to send to a user
 #[derive(Clone, Debug)]
@@ -204,11 +210,26 @@ impl BroadcastManager {
 	/// account, whose own traffic (inbound actions, file and maintenance events) this is.
 	/// Returns the total number of connections that received the message.
 	pub async fn send_to_tenant(&self, tn_id: TnId, msg: BroadcastMessage) -> usize {
+		self.send_where(tn_id, msg, |_| true).await
+	}
+
+	/// [`Self::send_to_tenant`] minus slot sockets (`#`-keys such as `FILE_CHANGES_SLOT`).
+	pub async fn send_to_users(&self, tn_id: TnId, msg: BroadcastMessage) -> usize {
+		self.send_where(tn_id, msg, |k| !is_slot(k)).await
+	}
+
+	/// Send to the tenant's connections whose user key passes `keep`; returns the count.
+	async fn send_where(
+		&self,
+		tn_id: TnId,
+		msg: BroadcastMessage,
+		keep: impl Fn(&str) -> bool,
+	) -> usize {
 		let users = self.users.read().await;
 
 		let mut delivered = 0;
 		if let Some(tenant_users) = users.get(&tn_id) {
-			for connections in tenant_users.values() {
+			for (_, connections) in tenant_users.iter().filter(|(k, _)| keep(k)) {
 				for conn in connections {
 					if conn.sender.send(msg.clone()).is_ok() {
 						delivered += 1;
@@ -235,10 +256,7 @@ impl BroadcastManager {
 
 		users
 			.get(&tn_id)
-			.map(|tenant_users| {
-				// `#`-keys are slots (`FILE_CHANGES_SLOT`), not users.
-				tenant_users.keys().filter(|k| !k.starts_with('#')).cloned().collect()
-			})
+			.map(|tenant_users| tenant_users.keys().filter(|k| !is_slot(k)).cloned().collect())
 			.unwrap_or_default()
 	}
 
@@ -251,7 +269,7 @@ impl BroadcastManager {
 		let mut users_per_tenant = HashMap::new();
 
 		for (tn_id, tenant_users) in users.iter() {
-			let tenant_user_count = tenant_users.keys().filter(|k| !k.starts_with('#')).count();
+			let tenant_user_count = tenant_users.keys().filter(|k| !is_slot(k)).count();
 			online_users += tenant_user_count;
 			users_per_tenant.insert(*tn_id, tenant_user_count);
 
@@ -278,7 +296,8 @@ pub fn now_timestamp() -> u64 {
 		.as_secs()
 }
 
-/// Fire-and-forget system message to a tenant's open tabs; logs the delivered count.
+/// Fire-and-forget system message to a tenant's open tabs, slot sockets included; logs the
+/// delivered count.
 pub async fn notify_tenant(
 	app: &crate::app::App,
 	tn_id: TnId,
@@ -288,6 +307,19 @@ pub async fn notify_tenant(
 	let msg = BroadcastMessage::new(kind, data, "system");
 	let delivered = app.broadcast.send_to_tenant(tn_id, msg).await;
 	tracing::debug!(tn_id = %tn_id, delivered, kind, "system message broadcast");
+}
+
+/// [`notify_tenant`] minus slot sockets; returns the delivered count.
+pub async fn notify_users(
+	app: &crate::app::App,
+	tn_id: TnId,
+	kind: &'static str,
+	data: serde_json::Value,
+) -> usize {
+	let msg = BroadcastMessage::new(kind, data, "system");
+	let delivered = app.broadcast.send_to_users(tn_id, msg).await;
+	tracing::debug!(tn_id = %tn_id, delivered, kind, "system message broadcast");
+	delivered
 }
 
 #[cfg(test)]
@@ -311,6 +343,19 @@ mod tests {
 		assert!(manager.online_users(tn_id).await.is_empty());
 		let stats = manager.user_stats().await;
 		assert_eq!((stats.online_users, stats.total_connections), (0, 1));
+	}
+
+	#[tokio::test]
+	async fn send_to_users_skips_slots() {
+		let manager = BroadcastManager::new();
+		let tn_id = TnId(1);
+		let mut slot = manager.register_user(tn_id, FILE_CHANGES_SLOT, "conn-1").await;
+		let mut user = manager.register_user(tn_id, "alice", "conn-2").await;
+
+		let msg = BroadcastMessage::new("notification", Value::Null, "system");
+		assert_eq!(manager.send_to_users(tn_id, msg).await, 1);
+		assert_eq!(user.try_recv().map(|m| m.cmd).ok().as_deref(), Some("notification"));
+		assert!(slot.try_recv().is_err());
 	}
 
 	#[tokio::test]

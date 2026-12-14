@@ -25,12 +25,9 @@ impl Notifier for PushNotifier {
 		// `inserted` lets the client toast inserts only (a group upsert is an update)
 		let mut data = serde_json::to_value(&row)?;
 		data["inserted"] = json!(inserted);
-		cloudillo_core::ws_broadcast::notify_tenant(app, tn_id, "notification", data).await;
-		// Presence is the owner's own sockets: `send_to_tenant` also counts slot sockets
-		// (`#file-changes` sync clients), which are not the owner.
-		let online = app.broadcast.online_users(tn_id).await;
-		debug!(tn_id = %tn_id, kind = %row.kind, ?online, "notification frame sent");
-		if online.is_empty() {
+		let delivered = send_inbox_frame(app, tn_id, "notification", data).await;
+		// The session switching sign-in alerts off is usually the live one: deliver anyway.
+		if delivered == 0 || &*row.kind == "security.signins.off" {
 			deliver(app, tn_id, &row).await;
 		}
 		Ok(())
@@ -48,11 +45,26 @@ impl Notifier for PushNotifier {
 			..Default::default()
 		};
 		for row in app.meta_adapter.list_notifications(tn_id, &opts).await? {
-			let data = serde_json::to_value(&row)?;
-			cloudillo_core::ws_broadcast::notify_tenant(app, tn_id, "notification", data).await;
+			send_inbox_frame(app, tn_id, "notification", serde_json::to_value(&row)?).await;
 		}
 		Ok(())
 	}
+}
+
+/// Sends an inbox WS frame with the tenant-owner `counts` to the tenant's user sockets only
+/// (slot sockets such as `#file-changes` have no inbox right). Best effort: a failed count
+/// read omits `counts` instead of failing the caller after its write. Returns the sockets reached.
+pub(crate) async fn send_inbox_frame(
+	app: &App,
+	tn_id: TnId,
+	kind: &'static str,
+	mut data: Value,
+) -> usize {
+	match app.meta_adapter.count_notifications(tn_id, None).await {
+		Ok(counts) => data["counts"] = json!(counts),
+		Err(err) => warn!(tn_id = %tn_id, kind, %err, "inbox counts unavailable"),
+	}
+	cloudillo_core::ws_broadcast::notify_users(app, tn_id, kind, data).await
 }
 
 /// Offline push and email for a direct message, which has no inbox row (its unread state is
@@ -134,7 +146,7 @@ async fn email(
 }
 
 /// Settings category of a notification kind (`notify.push.<category>` /
-/// `notify.email.<category>`). `security` has no toggle.
+/// `notify.email.<category>`). `security` has no toggle; sign-ins (`signins`) do.
 pub(crate) fn category_of(kind: &str) -> &'static str {
 	match kind {
 		"action.CONN" => "connections",
@@ -143,6 +155,7 @@ pub(crate) fn category_of(kind: &str) -> &'static str {
 		"msg.mention" => "mentions",
 		"msg" => "messages",
 		"action.BDG" | "action.CMNT" | "action.REACT" | "action.FLLW" => "social",
+		"security.login" => "signins",
 		k if k.starts_with("security.") => "security",
 		k if k.starts_with("calendar.") => "calendar",
 		_ => "system",
@@ -251,8 +264,12 @@ fn render(kind: &str, actor_tag: Option<&str>, ref_: Option<&str>, d: &Value) ->
 			None => "Storage almost full".to_string(),
 		},
 		"system.delivery" => "Delivery failed".to_string(),
-		"security.login" => "New sign-in".to_string(),
+		"security.login" => match s("ip") {
+			Some(ip) => format!("New sign-in from {ip}"),
+			None => "New sign-in".to_string(),
+		},
 		"security.passkey" => "Passkey added".to_string(),
+		"security.signins.off" => "Sign-in alerts turned off".to_string(),
 		"security.apikey" => "API key created".to_string(),
 		"security.apikey.widen" => "API key access widened".to_string(),
 		"security.apikey.expiring" => "API key expires soon".to_string(),
@@ -461,7 +478,9 @@ mod tests {
 			("action.CMNT", "social"),
 			("action.REACT", "social"),
 			("action.FLLW", "social"),
-			("security.login", "security"),
+			("security.login", "signins"),
+			("security.passkey", "security"),
+			("security.signins.off", "security"),
 			("security.apikey.widen", "security"),
 			("security.apikey.expiring", "security"),
 			("security.anything", "security"),
@@ -477,7 +496,8 @@ mod tests {
 	fn throttle_group_by_category() {
 		assert_eq!(throttle_group("social"), "social");
 		assert_eq!(throttle_group("system"), "engagement");
-		for c in ["connections", "files", "invites", "mentions", "security", "calendar"] {
+		for c in ["connections", "files", "invites", "mentions", "security", "signins", "calendar"]
+		{
 			assert_eq!(throttle_group(c), "direct", "{c}");
 		}
 	}

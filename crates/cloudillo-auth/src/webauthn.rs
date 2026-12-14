@@ -634,18 +634,8 @@ pub async fn post_login(
 		.auth_adapter
 		.create_tenant_login(&id_tag, &host_id_tag, Timestamp::now())
 		.await?;
-	record_auth(
-		&app,
-		"auth.login",
-		"success",
-		Some(auth_login.tn_id),
-		&auth_login.id_tag,
-		&addr,
-		Some(serde_json::json!({ "method": "passkey" })),
-	)
-	.await;
-	let method = serde_json::json!({ "method": "passkey" });
-	super::handler::notify_security(&app, auth_login.tn_id, "security.login", method).await;
+	let (tn_id, actor) = (auth_login.tn_id, &auth_login.id_tag);
+	super::handler::login_succeeded(&app, tn_id, actor, &addr, "passkey", Some(addr.ip())).await;
 
 	// Return login response using existing pattern
 	let tn_id = auth_login.tn_id;

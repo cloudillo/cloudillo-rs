@@ -20,6 +20,7 @@ pub(crate) mod post_store;
 mod process;
 pub mod settings;
 pub mod subject_ref;
+pub mod summary;
 pub mod task;
 
 mod prelude;

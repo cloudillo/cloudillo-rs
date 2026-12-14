@@ -11,7 +11,7 @@ use cloudillo_types::hasher::{ref_hash, ref_log_id};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_with::skip_serializing_none;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use crate::audit::{penalize, record_auth, verify_own_password};
 use crate::totp;
@@ -157,12 +157,62 @@ pub enum LoginRes {
 	Mfa(totp::MfaChallenge),
 }
 
-/// `security.*` notification to the tenant (and a community's leaders); logins group under
-/// `security.login`. Best effort: `notify` logs its own errors.
+/// `security.*` notification to the tenant (and a community's leaders), grouped into one
+/// unread row per `group_key`. Best effort: `notify` logs its own errors.
 pub(crate) async fn notify_security(app: &App, tn_id: TnId, kind: &str, data: serde_json::Value) {
 	let group_key = (kind == "security.login").then(|| kind.into());
 	let n = cloudillo_core::notify::NewNotification::system(kind, data, group_key);
 	cloudillo_core::notify::notify(app, tn_id, n).await;
+}
+
+/// IPv4 /24 or IPv6 /64 of `a` matches the stored IP `b`; unparsable `b` never matches.
+fn same_network(a: IpAddr, b: &str) -> bool {
+	match (a.to_canonical(), b.parse::<IpAddr>().map(|b| b.to_canonical())) {
+		(IpAddr::V4(a), Ok(IpAddr::V4(b))) => a.octets()[..3] == b.octets()[..3],
+		(IpAddr::V6(a), Ok(IpAddr::V6(b))) => a.segments()[..4] == b.segments()[..4],
+		_ => false,
+	}
+}
+
+/// `security.login` only for a sign-in from a network with no successful login since the later
+/// of 30 days ago and the latest credential change (see `list_login_ips`), so the first sign-in
+/// after a recovery step always alerts. Call before `record_auth` so this login is not in the
+/// history yet. A failed history read, or an unknown `ip`, alerts (without an `ip` field).
+// IP-prefix only; a shared /24 (CGNAT, VPN/cloud egress, office NAT) never alerts, and
+// one login quiets its network for 30d. Add UA/device signal if that matters.
+async fn notify_login(app: &App, tn_id: TnId, ip: Option<IpAddr>, method: &str) {
+	// A reset-link login is a recovery step: alert whatever network it came from.
+	let familiar = method != "link"
+		&& match ip {
+			Some(ip) => app
+				.auth_adapter
+				.list_login_ips(tn_id, Timestamp::from_now(-30 * 24 * 3600))
+				.await
+				.is_ok_and(|ips| ips.iter().any(|seen| same_network(ip, seen))),
+			None => false,
+		};
+	if !familiar {
+		let mut data = json!({ "method": method });
+		if let Some(ip) = ip {
+			data["ip"] = json!(ip.to_string());
+		}
+		notify_security(app, tn_id, "security.login", data).await;
+	}
+}
+
+/// A successful sign-in: new-network alert for `alert_ip`, then the `auth.login` audit row
+/// with `addr`.
+pub(crate) async fn login_succeeded(
+	app: &App,
+	tn_id: TnId,
+	actor: &str,
+	addr: &SocketAddr,
+	method: &str,
+	alert_ip: Option<IpAddr>,
+) {
+	notify_login(app, tn_id, alert_ip, method).await;
+	let details = Some(json!({ "method": method }));
+	record_auth(app, "auth.login", "success", Some(tn_id), actor, addr, details).await;
 }
 
 pub async fn post_login(
@@ -181,17 +231,7 @@ pub async fn post_login(
 			return Ok((StatusCode::OK, Json(response)));
 		}
 		let (_status, Json(mut login_data)) = return_login(&app, auth).await?;
-		record_auth(
-			&app,
-			"auth.login",
-			"success",
-			Some(tn_id),
-			&actor,
-			&addr,
-			Some(json!({ "method": "password" })),
-		)
-		.await;
-		notify_security(&app, tn_id, "security.login", json!({ "method": "password" })).await;
+		login_succeeded(&app, tn_id, &actor, &addr, "password", Some(addr.ip())).await;
 		if login.remember == Some(true) {
 			let name = login.device_name.as_deref();
 			login_data.api_key =
@@ -284,17 +324,7 @@ pub async fn post_login_mfa(
 	// the same identity `check_tenant_password` mints for.
 	let auth = app.auth_adapter.create_tenant_login(&id_tag, &id_tag, Timestamp::now()).await?;
 	let (_status, Json(mut login_data)) = return_login(&app, auth).await?;
-	record_auth(
-		&app,
-		"auth.login",
-		"success",
-		Some(tn_id),
-		&id_tag,
-		&addr,
-		Some(json!({ "method": "mfa" })),
-	)
-	.await;
-	notify_security(&app, tn_id, "security.login", json!({ "method": "mfa" })).await;
+	login_succeeded(&app, tn_id, &id_tag, &addr, "mfa", Some(addr.ip())).await;
 	if req.remember == Some(true) {
 		let name = req.device_name.as_deref();
 		login_data.api_key =
@@ -2086,6 +2116,7 @@ pub async fn post_set_password(
 
 	// Return login info using the existing return_login helper
 	let (_status, Json(mut login_data)) = return_login(&app, auth).await?;
+	login_succeeded(&app, tn_id, &id_tag, &addr, "link", Some(addr.ip())).await;
 	// `cut_sessions` above dropped this device's remembered key too: hand it a new one
 	if req.remember == Some(true) {
 		let name = req.device_name.as_deref();
@@ -2374,6 +2405,23 @@ mod tests {
 			anonymous,
 			..auth_adapter::AuthCtx::subject(TnId(1), "alice.example.com", Box::default())
 		}
+	}
+
+	#[test]
+	fn same_network_matches_v4_24_and_v6_64() {
+		let v4: IpAddr = [203, 0, 113, 7].into();
+		assert!(same_network(v4, "203.0.113.200"));
+		assert!(!same_network(v4, "203.0.114.7"));
+		let v6: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+		assert!(same_network(v6, "2001:db8:1:2:ffff::9"));
+		assert!(!same_network(v6, "2001:db8:1:3::1"));
+		assert!(!same_network(v4, "garbage"));
+		assert!(!same_network(v4, "2001:db8:1:2::1"));
+		// IPv4-mapped IPv6 compares as IPv4, either side
+		assert!(same_network(v4, "::ffff:203.0.113.9"));
+		let mapped: IpAddr = "::ffff:203.0.113.9".parse().unwrap();
+		assert!(same_network(mapped, "203.0.113.7"));
+		assert!(!same_network(mapped, "203.0.114.7"));
 	}
 
 	#[test]

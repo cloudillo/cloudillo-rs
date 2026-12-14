@@ -1741,6 +1741,8 @@ const IDP_STATUS: Route = Call("GET", "/api/me/idp-status", "");
 const ME_IMAGE: Route = Call("PUT", "/api/me/image", "");
 const ME_COVER: Route = Call("PUT", "/api/me/cover", "");
 const IDP_RESEND: Route = Call("POST", "/api/me/idp/resend", "");
+/// The per-node status read; each field is gated by the caller's tier.
+const ME_SUMMARY: &str = "/api/me/summary?since=feed:2020-01-01T00:00:00Z";
 const APPS_INSTALLED: Route = Call("GET", "/api/apps/installed", "");
 const APPS_INSTALL: Route = Call("POST", "/api/apps/install", "{}");
 const REF_FIELDS: Route = Fields("/api/refs/zqref-alice-r", &["resourceId", "accessLevel"]);
@@ -1788,7 +1790,7 @@ const FILE_META: Route = Call("GET", "/api/files/{obj}/metadata", "");
 /// Management routes: admin, settings writes, profile writes and settings, tags, doc formats,
 /// the `require_leader` and `require_tenant_self` groups, session helpers, IdP, file shares and
 /// refs. Allow rows run in table order, so a write precedes the delete that clears it.
-/// Ids are grouped by topic, not number. Next free id: MG-1086 (bump when adding; the
+/// Ids are grouped by topic, not number. Next free id: MG-1111 (bump when adding; the
 /// [`GRIDS`] route tables such as `OWNER_CRED_ROUTES` draw from the same sequence).
 pub const MG: &[Row] = &[
 	// `/api/admin/*`: SADM only.
@@ -3044,6 +3046,115 @@ pub const MG: &[Row] = &[
 	("MG-932", "stranger@alice", "", NOTIF_READ_ALL, "Deny"),
 	("MG-933", "sharelink-r@alice", "", NOTIF_READ_ALL, "Deny"),
 	("MG-934", "idp-key@alice", "", NOTIF_READ_ALL, "Deny"),
+	// `/api/me/summary`: auth only; the owner gets its inbox counts and unread conversations
+	// (no knocks or CONN requests on a personal node), a proxied member its community's knocks,
+	// a moderator also the inbox counts and member requests, a leader also partner requests.
+	("MG-1086", "owner@alice", "", Get(ME_SUMMARY), "Allow"),
+	("MG-1087", "anon@alice", "", Get(ME_SUMMARY), "Deny"),
+	("MG-1088", "owner@alice", "", Get("/api/me/summary?since=feed:bogus"), "400"),
+	(
+		"MG-1089",
+		"owner@alice",
+		"",
+		Fields(ME_SUMMARY, &["activity.feed.count"]),
+		"Leak:activity.feed.count",
+	),
+	("MG-1090", "owner@alice", "", Fields(ME_SUMMARY, &["notifications"]), "Leak:notifications"),
+	(
+		"MG-1091",
+		"owner@alice",
+		"",
+		Fields(ME_SUMMARY, &["unreadConversations"]),
+		"Leak:unreadConversations",
+	),
+	("MG-1092", "owner@alice", "", Fields(ME_SUMMARY, &["knocks", "connRequests"]), "Clean"),
+	("MG-1093", "m_follower@club", "", Get(ME_SUMMARY), "Allow"),
+	(
+		"MG-1094",
+		"m_contributor@club",
+		"",
+		Fields(ME_SUMMARY, &["activity.feed.count"]),
+		"Leak:activity.feed.count",
+	),
+	("MG-1095", "m_contributor@club", "", Fields(ME_SUMMARY, &["knocks"]), "Leak:knocks"),
+	(
+		"MG-1096",
+		"m_contributor@club",
+		"",
+		Fields(ME_SUMMARY, &["notifications", "connRequests", "unreadConversations"]),
+		"Clean",
+	),
+	(
+		"MG-1097",
+		"m_moderator@club",
+		"",
+		Fields(ME_SUMMARY, &["notifications"]),
+		"Leak:notifications",
+	),
+	(
+		"MG-1098",
+		"m_moderator@club",
+		"",
+		Fields(ME_SUMMARY, &["connRequests.members"]),
+		"Leak:connRequests.members",
+	),
+	(
+		"MG-1099",
+		"m_moderator@club",
+		"",
+		Fields(ME_SUMMARY, &["connRequests.partners", "unreadConversations"]),
+		"Clean",
+	),
+	(
+		"MG-1100",
+		"m_leader@club",
+		"",
+		Fields(ME_SUMMARY, &["connRequests.partners"]),
+		"Leak:connRequests.partners",
+	),
+	// Tenant-id credentials (share link, IdP key), scoped keys and anon get no summary.
+	// Strangers and lower roles get one (their own visible feed), but no inbox, conversation
+	// or request counts; `knocks` is on every community caller, narrowed by `list_actions`.
+	(
+		"MG-1101",
+		"stranger@alice",
+		"",
+		Fields(ME_SUMMARY, &["notifications", "unreadConversations", "knocks", "connRequests"]),
+		"Clean",
+	),
+	("MG-1102", "sharelink-r@alice", "", Get(ME_SUMMARY), "Deny"),
+	("MG-1103", "idp-key@alice", "", Get(ME_SUMMARY), "Deny"),
+	(
+		"MG-1104",
+		"stranger@club",
+		"",
+		Fields(ME_SUMMARY, &["notifications", "unreadConversations", "connRequests"]),
+		"Clean",
+	),
+	("MG-1105", "sharelink-r@club", "", Get(ME_SUMMARY), "Deny"),
+	("MG-1106", "anon@club", "", Get(ME_SUMMARY), "Deny"),
+	(
+		"MG-1107",
+		"follower@alice",
+		"",
+		Fields(ME_SUMMARY, &["notifications", "unreadConversations", "knocks", "connRequests"]),
+		"Clean",
+	),
+	(
+		"MG-1108",
+		"g_read@alice",
+		"",
+		Fields(ME_SUMMARY, &["notifications", "unreadConversations", "knocks", "connRequests"]),
+		"Clean",
+	),
+	("MG-1109", "owner-scoped-r@alice", "", Get(ME_SUMMARY), "Deny"),
+	(
+		"MG-1110",
+		"m_follower@club",
+		"",
+		Fields(ME_SUMMARY, &["notifications", "unreadConversations", "connRequests"]),
+		"Clean",
+	),
 	("MG-935", "owner@alice", "", NOTIF_SEEN, "Allow"),
 	("MG-936", "m_leader@club", "", NOTIF_SEEN, "Allow"),
 	("MG-937", "m_moderator@club", "", NOTIF_SEEN, "Allow"),

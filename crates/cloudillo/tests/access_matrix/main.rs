@@ -6481,6 +6481,162 @@ async fn outbound_hooks() {
 	assert!(creator.is_some(), "the CONV's creator SUBS ({key}) is missing");
 }
 
+/// `knocks` in `GET /api/me/summary` counts a real pending SUBS on a club group for the
+/// group's moderator subscriber and the community leader; a contributor who moderates no group,
+/// a follower and a stranger see 0, and a share link gets no summary. The knock is stored as a
+/// real one is, `S` (inherited from its group), so the SQL visibility guard shows it to the
+/// group's subscribers: a community moderator outside the group does not see it.
+#[tokio::test]
+async fn me_summary_knocks() {
+	use cloudillo::meta_adapter::{Action, UpdateActionDataOptions};
+	use cloudillo::types::Timestamp;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let group = "a1~zqm-summary-group";
+	let (mod_id, mod_tag) = ("a1~zqm-summary-mod", "m-moderator.test");
+	let moderator = Action {
+		action_id: mod_id,
+		typ: "SUBS",
+		issuer_tag: mod_tag,
+		audience_tag: Some(CLUB),
+		subject: Some(group),
+		visibility: Some('S'),
+		created_at: Timestamp::now(),
+		x: Some(serde_json::json!({ "role": "moderator" })),
+		..Default::default()
+	};
+	seed_row(fx, club, &moderator, Some(&format!("SUBS:{group}:{mod_tag}"))).await;
+	let (id, knocker) = ("a1~zqm-summary-knock", "zqm-knocker.test");
+	let knock = Action {
+		action_id: id,
+		typ: "SUBS",
+		issuer_tag: knocker,
+		audience_tag: Some(CLUB),
+		subject: Some(group),
+		visibility: Some('S'),
+		created_at: Timestamp::now(),
+		..Default::default()
+	};
+	meta.create_action(club, &knock, Some(&format!("SUBS:{group}:{knocker}")))
+		.await
+		.unwrap();
+	let pending = UpdateActionDataOptions { status: Patch::Value('C'), ..Default::default() };
+	meta.update_action_data(club, id, &pending).await.unwrap();
+
+	let mut got = Vec::new();
+	for n in [
+		"m-moderator@club.test",
+		"m-leader@club.test",
+		"m-contributor@club.test",
+		"m-follower@club.test",
+		"stranger@club.test",
+		"sharelink-r@club",
+	] {
+		let (st, b) =
+			send_as(fx, n, Method::GET, "/api/me/summary".into(), serde_json::Value::Null).await;
+		got.push((n, ops::status_class(st), b["data"]["knocks"].as_i64()));
+	}
+	meta.delete_action(club, id).await.unwrap();
+	meta.delete_action(club, mod_id).await.unwrap();
+
+	for (n, class, knocks) in got {
+		match n {
+			"m-moderator@club.test" | "m-leader@club.test" => {
+				assert!(knocks.is_some_and(|k| k >= 1), "{n} misses the knock: {knocks:?}");
+			}
+			"sharelink-r@club" => assert_eq!(class, Actual::Deny, "{n} reads the summary"),
+			_ => assert_eq!(knocks, Some(0), "{n} sees a knock it cannot answer"),
+		}
+	}
+}
+
+/// `activity.feed` in `GET /api/me/summary` counts a foreign POST received after the `since`
+/// watermark, with `latestAt`; a watermark after it counts nothing. `received_at` is the
+/// insert time, so the watermarks are relative to now and the count is a delta.
+#[tokio::test]
+async fn me_summary_feed_activity() {
+	use cloudillo::types::{ApiTime, Timestamp};
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let summary = async |since: i64| {
+		let uri = format!("/api/me/summary?since=feed:{}", ApiTime(since).to_iso_string());
+		let (st, b) = send_as(fx, "owner@alice", Method::GET, uri, serde_json::Value::Null).await;
+		assert!(st.is_success(), "summary since {since}: {st} {b}");
+		b["data"]["activity"]["feed"].clone()
+	};
+	let now = Timestamp::now().0;
+	let base = summary(now - 1).await["count"].as_i64().unwrap_or(0);
+	let id = "a1~zqm-summary-feed";
+	seed_row(fx, alice, &row(id, "POST", "zqm-summary-poster.test"), None).await;
+	let before = summary(now - 1).await;
+	let after = summary(now + 3600).await;
+	fx.app.meta_adapter.delete_action(alice, id).await.unwrap();
+
+	assert_eq!(before["count"].as_i64(), Some((base + 1).min(99)), "post missed: {before}");
+	assert!(before["latestAt"].is_string(), "no latestAt: {before}");
+	assert_eq!(after["count"].as_i64(), Some(0), "post after its watermark: {after}");
+	assert!(after.get("latestAt").is_none(), "latestAt with no rows: {after}");
+}
+
+/// `connRequests` in `GET /api/me/summary` splits pending CONNs to the community by issuer
+/// type: a person's is a member request (moderator and up), a community's a partner request
+/// (leader only). Counted as deltas over the fixture's own pending CONNs.
+#[tokio::test]
+async fn me_summary_conn_requests() {
+	use cloudillo::meta_adapter::{Action, ProfileType, UpdateActionDataOptions};
+	use cloudillo::types::Timestamp;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let club = fx.tenants.club.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let reqs = async || {
+		let mut got = Vec::new();
+		for n in ["m-leader@club.test", "m-moderator@club.test"] {
+			let uri = "/api/me/summary".to_string();
+			let (st, b) = send_as(fx, n, Method::GET, uri, serde_json::Value::Null).await;
+			assert!(st.is_success(), "{n} summary: {st} {b}");
+			got.push(b["data"]["connRequests"].clone());
+		}
+		got
+	};
+	let base = reqs().await;
+
+	let seeded = [
+		("a1~zqm-summary-conn-p", "zqm-summary-person.test", ProfileType::Person),
+		("a1~zqm-summary-conn-c", "zqm-summary-comm.test", ProfileType::Community),
+	];
+	for (id, tag, typ) in seeded {
+		meta.upsert_profile(club, tag, &crate::fixture::prof(typ)).await.unwrap();
+		let conn = Action {
+			action_id: id,
+			typ: "CONN",
+			issuer_tag: tag,
+			audience_tag: Some(CLUB),
+			created_at: Timestamp::now(),
+			..Default::default()
+		};
+		meta.create_action(club, &conn, Some(&format!("CONN:{tag}:{CLUB}")))
+			.await
+			.unwrap();
+		let pending = UpdateActionDataOptions { status: Patch::Value('C'), ..Default::default() };
+		meta.update_action_data(club, id, &pending).await.unwrap();
+	}
+	let got = reqs().await;
+	for (id, _, _) in seeded {
+		meta.delete_action(club, id).await.unwrap();
+	}
+
+	let delta =
+		|i: usize, k: &str| got[i][k].as_i64().map(|n| n - base[i][k].as_i64().unwrap_or(0));
+	assert_eq!(delta(0, "members"), Some(1), "leader members: {:?} -> {:?}", base[0], got[0]);
+	assert_eq!(delta(0, "partners"), Some(1), "leader partners: {:?} -> {:?}", base[0], got[0]);
+	assert_eq!(delta(1, "members"), Some(1), "moderator members: {:?} -> {:?}", base[1], got[1]);
+	assert!(got[1].get("partners").is_none(), "moderator sees partner requests: {}", got[1]);
+}
+
 /// `POST /api/actions` as the subject `name`, on its host.
 async fn post_action_as(
 	fx: &Fixture,

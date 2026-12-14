@@ -855,6 +855,9 @@ pub trait AuthAdapter: Debug + Send + Sync {
 	// Audit trail (append-only; write through `cloudillo_core::audit::record`)
 	async fn append_audit_event(&self, ev: &AuditEvent) -> ClResult<()>;
 	async fn list_audit_events(&self, q: &AuditQuery) -> ClResult<Vec<AuditEventRow>>;
+	/// Distinct IPs of successful `auth.login` events of `tn_id` since `from` and since the
+	/// latest credential change (password, MFA, passkey, or a reset-link login).
+	async fn list_login_ips(&self, tn_id: TnId, from: Timestamp) -> ClResult<Vec<Box<str>>>;
 	/// Delete events with `ts < before`; returns the number of rows deleted.
 	async fn purge_audit_events(&self, before: Timestamp) -> ClResult<u64>;
 

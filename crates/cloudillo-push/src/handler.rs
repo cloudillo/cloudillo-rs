@@ -12,10 +12,10 @@ use axum::{
 use cloudillo_types::extract::JsonBody;
 use serde::{Deserialize, Serialize};
 
+use crate::notify::send_inbox_frame;
 use crate::prelude::*;
 use cloudillo_core::abac;
 use cloudillo_core::extract::{Auth, IdTag};
-use cloudillo_core::ws_broadcast::notify_tenant;
 use cloudillo_types::auth_adapter::AuthCtx;
 use cloudillo_types::extract::Query;
 use cloudillo_types::meta_adapter::{
@@ -190,7 +190,7 @@ pub async fn get_vapid_public_key(
 /// - Anyone else is refused: on a personal tenant a non-owner holding `moderator` passes the tier
 ///   but must not read the inbox. Mutations never accept a scoped key; malformed scope lists
 ///   are refused too.
-async fn inbox_roles(
+pub async fn inbox_roles(
 	app: &App,
 	tn_id: TnId,
 	tenant_id_tag: &str,
@@ -293,7 +293,7 @@ pub async fn patch_notification(
 		.update_notification(tn_id, &notif_id, body.read, body.archived, roles.as_deref())
 		.await?;
 	// Other devices of the tenant follow the change.
-	notify_tenant(&app, tn_id, "notification", serde_json::to_value(&row)?).await;
+	send_inbox_frame(&app, tn_id, "notification", serde_json::to_value(&row)?).await;
 	Ok(Json(ApiResponse::new(row)))
 }
 
@@ -328,7 +328,7 @@ pub async fn read_all_notifications(
 	if let Some(kind) = &body.kind {
 		frame["kindPrefix"] = serde_json::json!(kind);
 	}
-	notify_tenant(&app, tn_id, "notificationsReadAll", frame).await;
+	send_inbox_frame(&app, tn_id, "notificationsReadAll", frame).await;
 	Ok(Json(ApiResponse::new(ReadAllResponse { updated })))
 }
 
@@ -355,13 +355,8 @@ pub async fn put_notifications_seen(
 		.map_or_else(Timestamp::now, Timestamp::from)
 		.min(Timestamp::now().add_seconds(-1));
 	app.meta_adapter.set_notification_seen(tn_id, until).await?;
-	notify_tenant(
-		&app,
-		tn_id,
-		"notificationsSeen",
-		serde_json::json!({ "until": ApiTime::from(until) }),
-	)
-	.await;
+	let frame = serde_json::json!({ "until": ApiTime::from(until) });
+	send_inbox_frame(&app, tn_id, "notificationsSeen", frame).await;
 	Ok(StatusCode::NO_CONTENT)
 }
 

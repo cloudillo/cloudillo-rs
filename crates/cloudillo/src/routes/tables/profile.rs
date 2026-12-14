@@ -21,6 +21,7 @@
 //! | `/api/me/cover`                        | | | `tenant_profile()` ᴸ ᴮ | | |
 //! | `/api/me/idp-status`                   | `own()` ᴱ | | | | |
 //! | `/api/me/idp/resend`                   | | `own()` ᴱ | | | |
+//! | `/api/me/summary`                      | `own()` ᴱ | | | | |
 //! | `/api/profiles`                        | `own()` ᴱ ᵀ | | | | |
 //! | `/api/profiles/batch`                  | `batch()` ᴾ | | | | |
 //! | `/api/profiles/resync`                 | | `tenant_profile()` ᴸ | | | |
@@ -136,6 +137,9 @@ pub(crate) fn partners_own() -> Router<App> {
 /// - `/api/me/idp-status` and `/api/me/idp/resend` are the pull-on-demand IDP
 ///   onboarding gate. Active only during onboarding (`ui.onboarding === 'verify-idp'`);
 ///   once cleared, no client should be calling them.
+/// - `/api/me/summary` is the caller's per-node status read (new-activity counts, knocks,
+///   inbox counts, CONN requests, unread conversations). Every node serves it, to its owner and
+///   to proxied community members; the handler gates each field by the caller's tier itself.
 /// - `POST /api/communities` creates a community profile (`idTag` in the body).
 /// - `POST /api/profiles/{idTag}/refresh` forces an immediate re-sync of the
 ///   caller's local mirror of `{idTag}`, bypassing the scheduled
@@ -152,6 +156,7 @@ pub(crate) fn own() -> Router<App> {
 		.route("/api/profiles", get(list::list_profiles))
 		.route("/api/me/idp-status", get(idp_status::get_me_idp_status))
 		.route("/api/me/idp/resend", post(idp_status::post_me_resend_activation))
+		.route("/api/me/summary", get(cloudillo_action::summary::get_me_summary))
 		.route("/api/communities", post(community::post_community))
 		.route("/api/profiles/{idTag}/refresh", post(update::post_profile_refresh))
 		.route("/api/profiles/{idTag}/settings", get(settings::handler::list_profile_settings))

@@ -40,11 +40,23 @@ pub async fn list_actions(
 	tn_id: TnId,
 	IdTag(tenant_id_tag): IdTag,
 	OptionalAuth(maybe_auth): OptionalAuth,
-	Query(mut opts): Query<meta_adapter::ListActionOptions>,
+	Query(opts): Query<meta_adapter::ListActionOptions>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<Vec<meta_adapter::ActionView>>>)> {
+	let res = list_actions_for(&app, tn_id, &tenant_id_tag, maybe_auth.as_ref(), opts).await?;
+	Ok((StatusCode::OK, Json(res)))
+}
+
+/// `GET /api/actions` for `maybe_auth`, with its visibility guards (also `/api/me/summary`).
+pub(crate) async fn list_actions_for(
+	app: &App,
+	tn_id: TnId,
+	tenant_id_tag: &str,
+	maybe_auth: Option<&cloudillo_types::auth_adapter::AuthCtx>,
+	mut opts: meta_adapter::ListActionOptions,
+) -> ClResult<ApiResponse<Vec<meta_adapter::ActionView>>> {
 	opts.apply_include();
 	// A share link or via-embed naming the tenant is anonymous here (`viewer.auth = None`).
-	let viewer = cloudillo_core::channels::viewer_flags(maybe_auth.as_ref(), &tenant_id_tag);
+	let viewer = cloudillo_core::channels::viewer_flags(maybe_auth, tenant_id_tag);
 	let cloudillo_core::channels::ViewerFlags { is_tenant, is_leader, is_moderator, .. } = viewer;
 	// `subscribed` reads the tenant's own follow state.
 	if opts.subscribed == Some(true) && !is_tenant {
@@ -64,7 +76,7 @@ pub async fn list_actions(
 			.collect();
 		if knocks_only && !status.is_empty() {
 			let groups = match viewer.auth {
-				Some(auth) => moderated_groups(&app, tn_id, &auth.id_tag).await?,
+				Some(auth) => moderated_groups(app, tn_id, &auth.id_tag).await?,
 				None => Vec::new(),
 			};
 			let subject: Vec<String> = match opts.subject.take() {
@@ -85,7 +97,7 @@ pub async fn list_actions(
 			} else {
 				ApiResponse::with_next(Vec::new(), None)
 			};
-			return Ok((StatusCode::OK, Json(response)));
+			return Ok(response);
 		}
 		opts.status = Some(status);
 	}
@@ -139,9 +151,9 @@ pub async fn list_actions(
 	// private aggregate nor a cursor anchored on a hidden row leaks on this guest route.
 	// `known_rel` is reused by the defense-in-depth filters below.
 	let known_rel = cloudillo_core::channels::apply_viewer_guard(
-		&app,
+		app,
 		tn_id,
-		&tenant_id_tag,
+		tenant_id_tag,
 		&viewer,
 		&mut opts,
 		is_home_feed,
@@ -167,7 +179,7 @@ pub async fn list_actions(
 	// Read-receipt reciprocity: a tenant that sends none is shown none but its own. The CONV
 	// owner still stores and relays members' receipts; only listing hides them.
 	if !app.settings.get_bool(tn_id, "msg.send_read_receipts").await.unwrap_or(true) {
-		opts.rcpt_issuer = Some(tenant_id_tag.clone());
+		opts.rcpt_issuer = Some(tenant_id_tag.into());
 	}
 
 	// Default 20, hard max 200; the adapter reads `opts.limit` and fetches one extra row.
@@ -180,7 +192,7 @@ pub async fn list_actions(
 	// array and surfaces the count only under the top-level `total`.
 	if opts.count == Some(true) {
 		let n = app.meta_adapter.count_actions(tn_id, &opts).await?;
-		return Ok((StatusCode::OK, Json(ApiResponse::count_only(n))));
+		return Ok(ApiResponse::count_only(n));
 	}
 
 	let mut actions = app.meta_adapter.list_actions(tn_id, &opts).await?;
@@ -210,11 +222,11 @@ pub async fn list_actions(
 		actions
 	} else {
 		filter_actions_by_visibility(
-			&app,
+			app,
 			tn_id,
 			subject_id_tag,
 			is_authenticated,
-			&tenant_id_tag,
+			tenant_id_tag,
 			known_rel,
 			actions,
 		)
@@ -243,11 +255,11 @@ pub async fn list_actions(
 			subjects
 		} else {
 			filter_actions_by_visibility(
-				&app,
+				app,
 				tn_id,
 				subject_id_tag,
 				is_authenticated,
-				&tenant_id_tag,
+				tenant_id_tag,
 				known_rel,
 				subjects,
 			)
@@ -267,7 +279,7 @@ pub async fn list_actions(
 
 	let response = ApiResponse::with_next(filtered, next_cursor);
 
-	Ok((StatusCode::OK, Json(response)))
+	Ok(response)
 }
 
 /// Drops the tenant's own state from a view served to anyone else (embedded subject included).
