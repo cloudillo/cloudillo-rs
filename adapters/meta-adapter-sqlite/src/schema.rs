@@ -521,7 +521,7 @@ const CALENDAR_ALARM_INDEX_DDL: &str = "CREATE INDEX IF NOT EXISTS idx_cobj_next
 /// Initialize the database schema with all required tables and indexes
 pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 	// Current schema version - update this when adding new migrations
-	const CURRENT_DB_VERSION: i64 = 77;
+	const CURRENT_DB_VERSION: i64 = 78;
 
 	let mut tx = db.begin().await?;
 
@@ -3655,6 +3655,22 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			}
 		}
 		set_db_version(&mut tx, 77).await?;
+	}
+
+	// Migration v78: legacy push subscriptions stored TEXT created_at; `push::list` reads i64.
+	// Digit text is cast (unixepoch would read it as a Julian day), date text is parsed, and
+	// anything else becomes "now".
+	if version < 78 {
+		sqlx::query(
+			"UPDATE subscriptions SET created_at = CASE \
+			 WHEN created_at NOT GLOB '*[^0-9]*' AND created_at != '' \
+			 THEN CAST(created_at AS INTEGER) \
+			 ELSE coalesce(unixepoch(created_at), unixepoch()) END \
+			 WHERE typeof(created_at) = 'text'",
+		)
+		.execute(&mut *tx)
+		.await?;
+		set_db_version(&mut tx, 78).await?;
 	}
 
 	// Unversioned and idempotent: a DB that reached v58 on a pre-rename build still has
