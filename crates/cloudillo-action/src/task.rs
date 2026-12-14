@@ -389,7 +389,6 @@ pub async fn create_action_as(
 	// resolved 'S' never is; see `helpers::apply_open_flag_visibility` for why.
 	let visibility = helpers::apply_open_flag_visibility(action.flags.as_deref(), visibility);
 
-	let mut action = action;
 	action.visibility = visibility;
 	action.channel = channel;
 

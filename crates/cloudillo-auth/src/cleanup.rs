@@ -61,8 +61,8 @@ impl Task<App> for AuthCleanupTask {
 						"keyId": key.key_id,
 						"expiresAt": key.expires_at,
 					});
-					crate::handler::notify_security(app, tn_id, "security.apikey.expiring", data)
-						.await;
+					let kind = "security.apikey.expiring";
+					crate::handler::notify_security(app, tn_id, kind, data).await;
 					if let Err(e) = app.auth_adapter.mark_api_key_expiry_warned(key.key_id).await {
 						warn!("Failed to mark API key {} expiry warned: {}", key.key_id, e);
 					}
