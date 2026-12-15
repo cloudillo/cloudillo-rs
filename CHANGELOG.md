@@ -12,6 +12,58 @@ advisories published under this repository's
 as described in [SECURITY.md](SECURITY.md). `release.sh` refuses a tag whose version has
 no section here.
 
+## [0.8.23] - 2026-12-15
+
+### Security
+- Federation and push refuse private and loopback IP addresses (SSRF).
+- Inbound federated actions are checked for audience and signing-key expiry.
+- Federation keys are algorithm-prefixed; the peer policy fails closed.
+- Share-link codes are stored hashed (`ref_hash`); sessions can be revoked.
+- Unscoped API keys cannot be given an expiry past the `auth.remember_days` cap.
+- Scoped API keys: several roots per key, binding to a member, rate tiers; device-scoped keys.
+- SMTP requires STARTTLS before authentication.
+- Untrusted bundled apps and unknown stored file types are served sandboxed.
+- Media and PDF tools run through `run_tool` with `prlimit` resource limits.
+- Names containing invisible or bidi control characters are rejected.
+- Security alerts for sign-ins from a new network and for API key changes.
+- Adapters refuse to open a database whose schema is newer than the binary.
+
+### Added
+- Notification inbox with per-category push and e-mail settings, calendar alarms, and a
+  "shared with me" file list.
+- `GET /api/me/summary`: unread and notification counts in one call.
+- File version history: named versions, version delete, retention policy
+  (`file.version_*` settings) and authorship.
+- Device pairing by QR code, scope sets, and an upload-profile setting (`file.profiles`).
+- Posts can be held for moderation; new `POST:IMG`, `POST:VIDEO` and `POST:DOC` action subtypes.
+- Owner stars, post hashtags, and profile lists sorted by role.
+- File lists: sort by size and a folders-first option.
+- Large CRDT updates go over an HTTP side channel.
+- Profiles: contact refresh, expiry of unknown profiles (`profile.unknown_expire_days`),
+  re-sync, and garbage collection for the administrator; public profile settings
+  (default relation, connection mode, followers).
+- `X-Cloudillo-Version` response header and the `E-CORE-NOROUTE` error code.
+- The site shell receives the owner's profile type.
+
+### Changed
+- **Breaking REST changes**: the API follows REST naming conventions, enums travel as words
+  (visibility included), and the second-degree visibility level is gone.
+- Every non-2xx answer from a peer maps through one status contract.
+- Clients and peers tolerate unknown fields, statuses and versions (compat rules in
+  `docs/compat-rules.md`, registry in `COMPAT.md`).
+- Auth DB schema v16.
+- `redb` 4.5.
+- `release.sh` also publishes a GitHub release for the web client.
+
+### Fixed
+- The `last_seen_at` timestamp is saved when a user disconnects.
+- Recent and modified file sorts page correctly when items fall back to creation time.
+- `mask_email` no longer panics on multi-byte characters.
+- `Retry-After` is exposed to cross-origin clients.
+- Missing timestamp columns on the API keys table.
+- Legacy text-push `created_at` values are migrated to epoch time.
+- The Docker build fails when the frontend postinstall leaves fonts missing.
+
 ## [0.8.22] - 2026-10-30
 
 ### Security
