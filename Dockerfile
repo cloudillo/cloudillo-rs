@@ -51,8 +51,8 @@ RUN npm install -g pnpm@11.4.0
 RUN git init -q && git fetch --depth 1 https://github.com/cloudillo/cloudillo.git "${FRONTEND_REF:?pass --build-arg FRONTEND_REF=<tag>}" && git checkout -q FETCH_HEAD
 # Lockfile-bound only; @symbion/opalui comes from npm, pinned by the lockfile.
 RUN pnpm install --frozen-lockfile
-# Ensure fonts are downloaded with TTF files (postinstall may run before fonttools is set up)
-RUN node libs/fonts/scripts/download-fonts.js --force
+# Fails the build if postinstall left fonts missing
+RUN node libs/fonts/scripts/download-fonts.js
 ENV COMPRESS=true
 RUN pnpm -r --filter '!@cloudillo/storybook' build
 
