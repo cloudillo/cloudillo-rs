@@ -1202,3 +1202,57 @@ async fn the_change_feed_orders_rows_and_keysets_on_after() {
 	assert_eq!(ids(&page.rows), ids(&all[..1]));
 	assert!(page.purged_at.is_none(), "nothing purged yet");
 }
+
+/// `set_managed_entries_visibility` overwrites every managed entry of the action, `'D'` and
+/// owner-only `NULL` alike, and leaves other actions' entries alone.
+#[tokio::test]
+async fn set_managed_entries_visibility_overwrites_d_and_null() {
+	let (adapter, temp) = create_test_adapter().await;
+	upload(&adapter, MANAGED_PARENT_ID, None, "b1~v1", "f1~v1").await;
+	upload(&adapter, MANAGED_PARENT_ID, None, "b1~v2", "f1~v2").await;
+	let d = adapter
+		.create_managed_entry(TN, "f1~v1", "x", Some("a1~held"), Some('D'), None)
+		.await
+		.expect("D entry");
+	let null = adapter
+		.create_managed_entry(TN, "f1~v2", "x", Some("a1~held"), None, None)
+		.await
+		.expect("NULL entry");
+	let other = adapter
+		.create_managed_entry(TN, "f1~v1", "x", Some("a1~other"), None, None)
+		.await
+		.expect("other action's entry");
+
+	let pool = sqlx::sqlite::SqlitePoolOptions::new()
+		.connect(&format!("sqlite://{}/meta.db", temp.path().display()))
+		.await
+		.expect("open meta.db");
+	let vis = |id: Box<str>| {
+		let pool = pool.clone();
+		async move {
+			sqlx::query_scalar::<_, Option<String>>(
+				"SELECT visibility FROM entries WHERE entry_id = ?",
+			)
+			.bind(&*id)
+			.fetch_one(&pool)
+			.await
+			.expect("read visibility")
+		}
+	};
+
+	adapter
+		.set_managed_entries_visibility(TN, "a1~held", Some('F'))
+		.await
+		.expect("widen");
+	assert_eq!(vis(d.clone()).await.as_deref(), Some("F"));
+	assert_eq!(vis(null.clone()).await.as_deref(), Some("F"));
+	assert_eq!(vis(other.clone()).await, None, "another action's entry changed");
+
+	adapter
+		.set_managed_entries_visibility(TN, "a1~held", None)
+		.await
+		.expect("narrow");
+	assert_eq!(vis(d).await, None);
+	assert_eq!(vis(null).await, None);
+	pool.close().await;
+}

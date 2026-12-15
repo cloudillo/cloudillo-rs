@@ -10,13 +10,16 @@ use axum::{
 };
 use serde::Deserialize;
 
+use cloudillo_core::channels::ViewerFlags;
 use cloudillo_core::{
 	abac::Environment,
 	extract::{IdTag, OptionalAuth},
 	middleware::PermissionCheckOutput,
 };
 use cloudillo_types::auth_adapter::AuthCtx;
+use cloudillo_types::meta_adapter::ActionView;
 use cloudillo_types::types::ActionAttrs;
+use std::collections::HashMap;
 
 use crate::prelude::*;
 
@@ -90,7 +93,7 @@ async fn check_action_permission(
 	let auth_ctx = maybe_auth_ctx.unwrap_or_else(|| AuthCtx::guest(tn_id));
 
 	// Load action attributes
-	let attrs = load_action_attrs(&app, tn_id, &action_id, &auth_ctx, &tenant_id_tag).await?;
+	let (attrs, _) = load_action_attrs(&app, tn_id, &action_id, &auth_ctx, &tenant_id_tag).await?;
 
 	// Check permission
 	let environment = Environment::new();
@@ -115,8 +118,9 @@ async fn check_action_permission(
 	Ok(next.run(req).await)
 }
 
-/// Require read on `action_id` through the same path as `GET /api/actions/{id}`.
-/// NotFound on denial, so a hidden (or deleted) parent is indistinguishable from a missing one.
+/// Require read on `action_id` through the same path as `GET /api/actions/{id}`, held ('C')
+/// rows included ([`may_see_pending`]). NotFound on denial, so a hidden (or deleted) parent is
+/// indistinguishable from a missing one.
 pub(crate) async fn check_action_read(
 	app: &App,
 	tn_id: TnId,
@@ -124,25 +128,63 @@ pub(crate) async fn check_action_read(
 	auth_ctx: &AuthCtx,
 	tenant_id_tag: &str,
 ) -> ClResult<()> {
-	let attrs = load_action_attrs(app, tn_id, action_id, auth_ctx, tenant_id_tag)
+	let (attrs, view) = load_action_attrs(app, tn_id, action_id, auth_ctx, tenant_id_tag)
 		.await
 		.map_err(|e| if matches!(e, Error::PermissionDenied) { Error::NotFound } else { e })?;
-	let checker = app.permission_checker.read().await;
-	if checker.has_permission(auth_ctx, "action:read", &attrs, &Environment::new()) {
+	let readable = app.permission_checker.read().await.has_permission(
+		auth_ctx,
+		"action:read",
+		&attrs,
+		&Environment::new(),
+	);
+	let flags = cloudillo_core::channels::viewer_flags(Some(auth_ctx), tenant_id_tag);
+	if readable && may_see_pending(app, tn_id, &flags, &view, &mut HashMap::new()).await? {
 		Ok(())
 	} else {
 		Err(Error::NotFound)
 	}
 }
 
-// Load action attributes from MetaAdapter
+/// May this viewer see `a` if it is held for moderation (`'C'`)? By id the rule is the list's
+/// `hide_pending` (the tenant, unscoped moderators, the issuer) plus the profile the action is
+/// addressed to and, for a held knock, a moderator of its group (`knock_authority`, memoized per
+/// group in `knocks`). Anything not at `'C'` passes.
+pub(crate) async fn may_see_pending(
+	app: &App,
+	tn_id: TnId,
+	flags: &ViewerFlags<'_>,
+	a: &ActionView,
+	knocks: &mut HashMap<Box<str>, bool>,
+) -> ClResult<bool> {
+	if a.status.as_deref() != Some("C") || flags.is_tenant || flags.is_moderator {
+		return Ok(true);
+	}
+	let Some(au) = flags.auth else {
+		return Ok(false);
+	};
+	if au.id_tag == a.issuer.id_tag || a.audience.as_ref().is_some_and(|x| x.id_tag == au.id_tag) {
+		return Ok(true);
+	}
+	let Some(group) = a.subject.as_deref().filter(|_| &*a.typ == "SUBS") else {
+		return Ok(false);
+	};
+	if let Some(&seen) = knocks.get(group) {
+		return Ok(seen);
+	}
+	let seen =
+		crate::native_hooks::ownership::knock_authority(app, tn_id, a, &au.id_tag, &["C"]).await?;
+	knocks.insert(group.into(), seen);
+	Ok(seen)
+}
+
+// Load action attributes from MetaAdapter, with the action they were read from
 async fn load_action_attrs(
 	app: &App,
 	tn_id: TnId,
 	action_id: &str,
 	auth: &AuthCtx,
 	tenant_id_tag: &str,
-) -> ClResult<ActionAttrs> {
+) -> ClResult<(ActionAttrs, ActionView)> {
 	use cloudillo_core::abac::{self, VisibilityLevel};
 
 	// A credential naming the tenant without being it (share link, via-embed) is a guest here:
@@ -218,17 +260,18 @@ async fn load_action_attrs(
 		cloudillo_types::meta_adapter::ProfileRelation::default()
 	};
 
-	Ok(ActionAttrs {
-		typ: action_view.typ,
-		sub_typ: action_view.sub_typ,
+	let attrs = ActionAttrs {
+		typ: action_view.typ.clone(),
+		sub_typ: action_view.sub_typ.clone(),
 		tenant_id_tag: tenant_id_tag.into(),
-		issuer_id_tag: action_view.issuer.id_tag,
-		parent_id: action_view.parent_id,
-		root_id: action_view.root_id,
+		issuer_id_tag: action_view.issuer.id_tag.clone(),
+		parent_id: action_view.parent_id.clone(),
+		root_id: action_view.root_id.clone(),
 		audience_tag,
 		tags: vec![], // TODO: Extract tags from action metadata when available
 		visibility,
 		is_follower: rel.follower,
 		connected: rel.connected,
-	})
+	};
+	Ok((attrs, action_view))
 }

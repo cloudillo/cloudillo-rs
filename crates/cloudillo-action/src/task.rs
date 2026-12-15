@@ -133,67 +133,37 @@ pub(crate) async fn may_attach(
 	Ok(Some(own.map_or_else(|| file_id.into(), |e| e.file_name.clone())))
 }
 
-/// Create an action issued as `id_tag` (the tenant), acting on its own behalf.
-///
-/// Every system-originated path — hooks, fanout, stat emission, the DSL's `create_action`
-/// operation — is the tenant acting for itself, so the actor and the issuer coincide. Only a
-/// client POST separates them; that path calls [`create_action_as`].
-pub async fn create_action(
-	app: &App,
-	tn_id: TnId,
-	id_tag: &str,
-	action: CreateAction,
-) -> ClResult<Box<str>> {
-	create_action_as(app, tn_id, id_tag, id_tag, action).await
+/// Field constraints + content schema of `action`, the shape that will be signed and federated.
+/// Mirrors the inbound check in `process.rs`, so an action every receiving peer would reject is
+/// refused here with a 4xx. Resolves the combined `"TYPE:SUBTYPE"` key first, so a subType with
+/// its own definition is validated against it; a type with no definition at all falls through
+/// to `validate_content`'s own `Unknown action type`. Also run on draft publish (`gate_create`).
+pub(crate) fn validate_shape(dsl: &DslEngine, action: &CreateAction) -> ClResult<()> {
+	let action_key = dsl
+		.resolve_action_type(action.typ.as_ref(), action.sub_typ.as_deref())
+		.unwrap_or_else(|| action.typ.to_string());
+	dsl.validate_field_constraints(
+		&action_key,
+		action.content.as_ref().is_some_and(|c| !c.is_null()),
+		action.audience_tag.is_some(),
+		action.subject.is_some(),
+		action.parent_id.is_some(),
+		action.attachments.as_ref().is_some_and(|a| !a.is_empty()),
+	)?;
+	dsl.validate_content(&action_key, action.content.as_ref())
 }
 
-/// Create an action issued as `id_tag` but *posted by* `actor_id_tag`.
-///
-/// On a community tenant those differ: the token is signed by the community, while publication
-/// authority over an attached file belongs to the member who pinned it. See
-/// [`ActionCreatorTask::actor`].
-pub async fn create_action_as(
+/// The outbound checks every action signed as the tenant passes on top of `gate_create`: hat,
+/// relationship (`allow_unknown`), subscription, capability flags, REPOST rules. Run by
+/// [`create_action_as`], and when a draft is re-gated before it is signed.
+pub(crate) async fn check_outbound(
 	app: &App,
 	tn_id: TnId,
 	id_tag: &str,
 	actor_id_tag: &str,
-	action: CreateAction,
-) -> ClResult<Box<str>> {
+	action: &CreateAction,
+) -> ClResult<()> {
 	let dsl = app.ext::<Arc<DslEngine>>()?;
-
-	// The action format constrains its identities (see `helpers::check_identity_field`).
-	// Checked before the ephemeral branch so both creation paths are covered. The
-	// issuer is this tenant's own id_tag and is not re-checked here.
-	if let Some(audience_tag) = action.audience_tag.as_deref() {
-		helpers::check_identity_field("audience", audience_tag)?;
-		// A CONN (any subtype) addressed to its own issuer is no relationship.
-		if audience_tag == id_tag && helpers::extract_type_and_subtype(&action.typ).0 == "CONN" {
-			return Err(Error::ValidationError("CONN audience must differ from the issuer".into()));
-		}
-	}
-	if let Some(subject) = action.subject.as_deref() {
-		helpers::check_subject_field(subject)?;
-	}
-	// Covers the non-HTTP creation paths too (native hooks, the DSL `create_action`
-	// operation, `DraftPublishTask`'s re-entry).
-	helpers::check_attachment_count(action.attachments.as_deref())?;
-
-	// An explicit channel is honoured only on a root; a reply takes its thread's room.
-	let mut action = action;
-	if !is_root_action(action.parent_id.as_deref(), action.subject.as_deref()) {
-		action.channel = None;
-	} else if let Some(channel) = action.channel.as_deref() {
-		check_root_channel(
-			app,
-			tn_id,
-			id_tag,
-			actor_id_tag,
-			action.audience_tag.as_deref(),
-			channel,
-		)
-		.await?;
-	}
-
 	// Check if this is an ephemeral action type
 	let definition = dsl.definition_for(action.typ.as_ref(), action.sub_typ.as_deref());
 	let is_ephemeral = definition.is_some_and(|d| d.behavior.ephemeral.unwrap_or(false));
@@ -222,7 +192,7 @@ pub async fn create_action_as(
 	}
 
 	if is_ephemeral {
-		return create_ephemeral_action(app, tn_id, id_tag, action).await;
+		return Ok(());
 	}
 
 	// Get behavior flags for validation
@@ -363,6 +333,124 @@ pub async fn create_action_as(
 		}
 	}
 
+	// REPOST rules: public-only, no self-repost, explicit audience required. A repost of a
+	// repost is judged by its true original, which `create_action_as` retargets it to.
+	{
+		let (base_type, sub_typ_x) = helpers::extract_type_and_subtype(&action.typ);
+		if base_type.as_str() == "REPOST" {
+			// Explicit audience is mandatory for EVERY repost, including the
+			// un-repost (REPOST:DEL). The supersede key is
+			// {type}:{subject}:{issuer}:{audience}; a DEL that omitted the
+			// audience would compute a non-matching key and never cancel the
+			// original repost. (Boost: own idTag; wall-repost: target.)
+			if action.audience_tag.is_none() {
+				return Err(Error::ValidationError("REPOST requires an explicit audience".into()));
+			}
+
+			// Non-DEL creates additionally validate the subject (the true original). A DEL
+			// only needs to carry the same subject+audience as the repost it
+			// cancels to produce a matching supersede key — it does not need
+			// (and must not require) the original to still be repostable.
+			if sub_typ_x.as_deref() != Some("DEL") {
+				let subject_id = action
+					.subject
+					.as_deref()
+					.ok_or_else(|| Error::ValidationError("REPOST requires a subject".into()))?;
+				let subject =
+					app.meta_adapter.get_action(tn_id, subject_id).await?.ok_or(Error::NotFound)?;
+
+				let original = if subject.typ.as_ref() == "REPOST" {
+					let inner_id = subject.subject.as_deref().ok_or_else(|| {
+						Error::ValidationError("Reposted repost has no subject".into())
+					})?;
+					app.meta_adapter.get_action(tn_id, inner_id).await?.ok_or(Error::NotFound)?
+				} else {
+					subject
+				};
+
+				// Single visibility gate: only public posts are repostable.
+				if original.visibility != Some('P') {
+					return Err(Error::ValidationError("Only public posts can be reposted".into()));
+				}
+				// No self-repost.
+				if original.issuer.id_tag.as_ref() == id_tag {
+					return Err(Error::ValidationError("Cannot repost your own post".into()));
+				}
+			}
+		}
+	}
+	Ok(())
+}
+
+/// Create an action issued as `id_tag` (the tenant), acting on its own behalf.
+///
+/// Every system-originated path — hooks, fanout, stat emission, the DSL's `create_action`
+/// operation — is the tenant acting for itself, so the actor and the issuer coincide. Only a
+/// client POST separates them; that path calls [`create_action_as`].
+pub async fn create_action(
+	app: &App,
+	tn_id: TnId,
+	id_tag: &str,
+	action: CreateAction,
+) -> ClResult<Box<str>> {
+	create_action_as(app, tn_id, id_tag, id_tag, action).await
+}
+
+/// Create an action issued as `id_tag` but *posted by* `actor_id_tag`.
+///
+/// On a community tenant those differ: the token is signed by the community, while publication
+/// authority over an attached file belongs to the member who pinned it. See
+/// [`ActionCreatorTask::actor`].
+pub async fn create_action_as(
+	app: &App,
+	tn_id: TnId,
+	id_tag: &str,
+	actor_id_tag: &str,
+	action: CreateAction,
+) -> ClResult<Box<str>> {
+	let dsl = app.ext::<Arc<DslEngine>>()?;
+
+	// The action format constrains its identities (see `helpers::check_identity_field`).
+	// Checked before the ephemeral branch so both creation paths are covered. The
+	// issuer is this tenant's own id_tag and is not re-checked here.
+	if let Some(audience_tag) = action.audience_tag.as_deref() {
+		helpers::check_identity_field("audience", audience_tag)?;
+		// A CONN (any subtype) addressed to its own issuer is no relationship.
+		if audience_tag == id_tag && helpers::extract_type_and_subtype(&action.typ).0 == "CONN" {
+			return Err(Error::ValidationError("CONN audience must differ from the issuer".into()));
+		}
+	}
+	if let Some(subject) = action.subject.as_deref() {
+		helpers::check_subject_field(subject)?;
+	}
+	// Covers the non-HTTP creation paths too (native hooks, the DSL `create_action`
+	// operation, `DraftPublishTask`'s re-entry).
+	helpers::check_attachment_count(action.attachments.as_deref())?;
+
+	// An explicit channel is honoured only on a root; a reply takes its thread's room.
+	let mut action = action;
+	if !is_root_action(action.parent_id.as_deref(), action.subject.as_deref()) {
+		action.channel = None;
+	} else if let Some(channel) = action.channel.as_deref() {
+		check_root_channel(
+			app,
+			tn_id,
+			id_tag,
+			actor_id_tag,
+			action.audience_tag.as_deref(),
+			channel,
+		)
+		.await?;
+	}
+
+	let behavior = dsl
+		.definition_for(action.typ.as_ref(), action.sub_typ.as_deref())
+		.map(|d| &d.behavior);
+	check_outbound(app, tn_id, id_tag, actor_id_tag, &action).await?;
+	if behavior.is_some_and(|b| b.ephemeral.unwrap_or(false)) {
+		return create_ephemeral_action(app, tn_id, id_tag, action).await;
+	}
+
 	// Serialize content Value to string for storage (always JSON-encode)
 	let content_str = helpers::serialize_content(action.content.as_ref());
 
@@ -392,87 +480,22 @@ pub async fn create_action_as(
 	action.visibility = visibility;
 	action.channel = channel;
 
-	// REPOST validation + canonicalization. Public-only, no self-repost, explicit
-	// audience required, and reposts never nest (subject is flattened to the true
-	// original before signing/storing — so federation bundling never recurses).
+	// Reposts never nest: a repost of a repost is retargeted to its subject, the true original
+	// (`check_outbound` judged that one), so federation bundling never recurses.
+	let (base_type, sub_typ_x) = helpers::extract_type_and_subtype(&action.typ);
+	if base_type == "REPOST"
+		&& sub_typ_x.as_deref() != Some("DEL")
+		&& let Some(subject_id) = action.subject.as_deref()
+		&& let Some(subject) = app.meta_adapter.get_action(tn_id, subject_id).await?
+		&& subject.typ.as_ref() == "REPOST"
 	{
-		let (base_type, sub_typ_x) = helpers::extract_type_and_subtype(&action.typ);
-		if base_type.as_str() == "REPOST" {
-			// Explicit audience is mandatory for EVERY repost, including the
-			// un-repost (REPOST:DEL). The supersede key is
-			// {type}:{subject}:{issuer}:{audience}; a DEL that omitted the
-			// audience would compute a non-matching key and never cancel the
-			// original repost. (Boost: own idTag; wall-repost: target.)
-			if action.audience_tag.is_none() {
-				return Err(Error::ValidationError("REPOST requires an explicit audience".into()));
-			}
-
-			// Non-DEL creates additionally validate the subject and canonicalize a
-			// repost-of-a-repost down to the true original before signing. A DEL
-			// only needs to carry the same subject+audience as the repost it
-			// cancels to produce a matching supersede key — it does not need
-			// (and must not require) the original to still be repostable.
-			if sub_typ_x.as_deref() != Some("DEL") {
-				let subject_id = action
-					.subject
-					.as_deref()
-					.ok_or_else(|| Error::ValidationError("REPOST requires a subject".into()))?;
-				let subject =
-					app.meta_adapter.get_action(tn_id, subject_id).await?.ok_or(Error::NotFound)?;
-
-				// Canonicalize: if the subject is itself a REPOST, retarget to its
-				// subject (the true original) before signing, then validate that.
-				let original = if subject.typ.as_ref() == "REPOST" {
-					let inner_id = subject.subject.as_deref().ok_or_else(|| {
-						Error::ValidationError("Reposted repost has no subject".into())
-					})?;
-					let inner = app
-						.meta_adapter
-						.get_action(tn_id, inner_id)
-						.await?
-						.ok_or(Error::NotFound)?;
-					action.subject = Some(inner_id.into());
-					inner
-				} else {
-					subject
-				};
-
-				// Single visibility gate: only public posts are repostable.
-				if original.visibility != Some('P') {
-					return Err(Error::ValidationError("Only public posts can be reposted".into()));
-				}
-				// No self-repost.
-				if original.issuer.id_tag.as_ref() == id_tag {
-					return Err(Error::ValidationError("Cannot repost your own post".into()));
-				}
-			}
-		}
+		action.subject = subject.subject;
 	}
 
-	// Enforce declared field constraints + content schema on the create path, using
-	// the final canonicalized field set (post REPOST subject-flattening / visibility
-	// resolution) — the exact shape that will be signed and federated. Mirrors the
-	// inbound check in `process.rs` so a locally-created action that violates its own
-	// DSL schema is rejected here (4xx to the client) instead of silently by every
-	// receiving peer. Drafts are validated too: they publish later with these fields.
-	// `validate_*` returns `Error::ValidationError`; `?` maps it to a 4xx response.
-	// Resolve the combined `"TYPE:SUBTYPE"` key first, the way the inbound path already
-	// does, so a subType with its own definition is validated against it rather than
-	// against its base type. `unwrap_or_else` keeps today's behaviour for a type with no
-	// definition at all: the bare type goes through and `validate_content` raises its
-	// own `Unknown action type`.
-	let action_key = dsl
-		.resolve_action_type(action.typ.as_ref(), action.sub_typ.as_deref())
-		.unwrap_or_else(|| action.typ.to_string());
-	dsl.validate_field_constraints(
-		&action_key,
-		action.content.as_ref().is_some_and(|c| !c.is_null()),
-		action.audience_tag.is_some(),
-		action.subject.is_some(),
-		action.parent_id.is_some(),
-		action.attachments.as_ref().is_some_and(|a| !a.is_empty()),
-	)?;
-	dsl.validate_content(&action_key, action.content.as_ref())?;
+	// Enforce declared field constraints + content schema on the final canonicalized field set
+	// (post REPOST subject-flattening / visibility resolution): the exact shape that will be
+	// signed and federated. Drafts are validated too: they publish later with these fields.
+	validate_shape(dsl, &action)?;
 
 	// Resolve root_id from parent chain (auto-populated, not client-specified)
 	let root_id =
@@ -544,12 +567,16 @@ pub async fn create_action_as(
 		let a_id_ref = format!("@{}", a_id);
 
 		if let Some(publish_at) = action.publish_at {
-			// Scheduled draft: status 'S', schedule DraftPublishTask
+			// Scheduled draft: status 'S', schedule DraftPublishTask. Under the lock, so a PATCH
+			// landing on the fresh 'S' row queues its task after this one, not before.
+			let _draft = DRAFT_LOCK.lock().await;
 			let update_opts = meta_adapter::UpdateActionDataOptions {
 				status: Patch::Value(status::SCHEDULED),
 				..Default::default()
 			};
 			app.meta_adapter.update_action_data(tn_id, &a_id_ref, &update_opts).await?;
+			let row =
+				app.meta_adapter.get_action(tn_id, &a_id_ref).await?.ok_or(Error::NotFound)?;
 
 			let publish_task = DraftPublishTask::new(
 				tn_id,
@@ -557,6 +584,7 @@ pub async fn create_action_as(
 				Box::from(actor_id_tag),
 				a_id,
 				action.clone(),
+				draft_to_create(&row),
 				publish_at,
 			);
 			app.scheduler
@@ -977,6 +1005,7 @@ impl Task<App> for ActionCreatorTask {
 			&action_for_processing,
 			attachment_views.as_deref(),
 			ProcessingContext::Outbound { temp_id: Some(temp_id.into()) },
+			post_store::Approval::Active,
 		)
 		.await?;
 
@@ -1167,7 +1196,15 @@ pub struct DraftPublishTask {
 	/// Scheduled publish time — included in serialized params so rescheduling
 	/// produces different params, forcing the scheduler to replace the old task.
 	scheduled_at: Timestamp,
+	/// The draft row `action` was gated from (`draft_to_create`). A row that differs was edited
+	/// after this task was queued, and that edit queued its own task.
+	row: CreateAction,
 }
+
+/// Serializes every draft state change (PATCH, publish, cancel, scheduled publish), so a check
+/// of the row's status and the write that follows see the same row.
+// One global lock across all tenants; per-draft keyed locks if contention shows.
+pub(crate) static DRAFT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 impl DraftPublishTask {
 	pub fn new(
@@ -1176,6 +1213,7 @@ impl DraftPublishTask {
 		actor_id_tag: Box<str>,
 		a_id: u64,
 		action: CreateAction,
+		row: CreateAction,
 		scheduled_at: Timestamp,
 	) -> Arc<Self> {
 		Arc::new(Self {
@@ -1185,7 +1223,33 @@ impl DraftPublishTask {
 			a_id,
 			action,
 			scheduled_at,
+			row,
 		})
+	}
+}
+
+/// The `CreateAction` a stored draft (`R`/`S`) row publishes as.
+pub(crate) fn draft_to_create(view: &meta_adapter::ActionView) -> CreateAction {
+	CreateAction {
+		typ: view.typ.clone(),
+		sub_typ: view.sub_typ.clone(),
+		parent_id: view.parent_id.clone(),
+		audience_tag: view.audience.as_ref().map(|a| a.id_tag.clone()),
+		content: view.content.clone(),
+		attachments: view
+			.attachments
+			.as_ref()
+			.map(|a| a.iter().map(|av| av.file_id.clone()).collect()),
+		subject: view.subject.clone(),
+		expires_at: view.expires_at.map(Into::into),
+		visibility: view.visibility,
+		flags: view.flags.clone(),
+		x: view.x.clone(),
+		draft: None,
+		publish_at: None,
+		hat: view.hat.as_ref().map(|h| h.id_tag.clone()),
+		via: view.via.clone(),
+		channel: view.channel.clone(),
 	}
 }
 
@@ -1211,6 +1275,7 @@ impl Task<App> for DraftPublishTask {
 		info!("→ DRAFT.PUBLISH: a_id={} type={}", self.a_id, self.action.typ);
 
 		let a_id_ref = format!("@{}", self.a_id);
+		let _draft = DRAFT_LOCK.lock().await;
 
 		// Verify the action is still scheduled
 		let action_view = app.meta_adapter.get_action(self.tn_id, &a_id_ref).await?;
@@ -1226,29 +1291,17 @@ impl Task<App> for DraftPublishTask {
 			);
 			return Ok(());
 		}
+		if serde_json::to_value(draft_to_create(&action_view))? != serde_json::to_value(&self.row)?
+		{
+			info!(
+				"Draft {} edited since this task was queued — its own task publishes it",
+				a_id_ref
+			);
+			return Ok(());
+		}
 
-		// Re-read current content from DB to pick up any PATCH edits made after scheduling
-		let current_action = CreateAction {
-			typ: action_view.typ.clone(),
-			sub_typ: action_view.sub_typ.clone(),
-			parent_id: action_view.parent_id.clone(),
-			audience_tag: action_view.audience.as_ref().map(|a| a.id_tag.clone()),
-			content: action_view.content.clone(),
-			attachments: action_view
-				.attachments
-				.as_ref()
-				.map(|a| a.iter().map(|av| av.file_id.clone()).collect()),
-			subject: action_view.subject.clone(),
-			expires_at: action_view.expires_at.map(Into::into),
-			visibility: action_view.visibility,
-			flags: action_view.flags.clone(),
-			x: action_view.x.clone(),
-			draft: None,
-			publish_at: None,
-			hat: action_view.hat.as_ref().map(|h| h.id_tag.clone()),
-			via: action_view.via.clone(),
-			channel: action_view.channel.clone(),
-		};
+		// Sign the shape `gate_create` passed when this task was (re)scheduled.
+		let current_action = self.action.clone();
 
 		// Transition status from 'S' (scheduled) to 'P' (pending)
 		let update_opts = meta_adapter::UpdateActionDataOptions {
@@ -1469,6 +1522,7 @@ mod tests {
 			"alice.example.com".into(),
 			7,
 			action.clone(),
+			action.clone(),
 			Timestamp::now(),
 		);
 		let from_draft = ActionCreatorTask::new(
@@ -1524,25 +1578,6 @@ mod tests {
 		assert_eq!(action.flags.as_deref(), Some("RC"));
 	}
 
-	/// Run the exact field-constraint + content validation the create path applies
-	/// (see the block above `resolve_root_id` in `create_action`) against a
-	/// `CreateAction`, so the `CreateAction`-field → validator-arg mapping is under
-	/// test without needing a full `App`. Mirrors the inbound check in `process.rs`.
-	fn run_create_validation(dsl: &crate::dsl::DslEngine, action: &CreateAction) -> ClResult<()> {
-		let action_key = dsl
-			.resolve_action_type(action.typ.as_ref(), action.sub_typ.as_deref())
-			.unwrap_or_else(|| action.typ.to_string());
-		dsl.validate_field_constraints(
-			&action_key,
-			action.content.as_ref().is_some_and(|c| !c.is_null()),
-			action.audience_tag.is_some(),
-			action.subject.is_some(),
-			action.parent_id.is_some(),
-			action.attachments.as_ref().is_some_and(|a| !a.is_empty()),
-		)?;
-		dsl.validate_content(&action_key, action.content.as_ref())
-	}
-
 	#[test]
 	fn test_create_path_rejects_field_constraint_violation() {
 		let mut dsl = crate::dsl::DslEngine::new();
@@ -1571,7 +1606,7 @@ mod tests {
 			content: Some(serde_json::Value::String("nope".to_string())),
 			..Default::default()
 		};
-		assert!(matches!(run_create_validation(&dsl, &bad), Err(Error::ValidationError(_))));
+		assert!(matches!(super::validate_shape(&dsl, &bad), Err(Error::ValidationError(_))));
 
 		// Well-formed APRV: subject present, no content → accepted.
 		let good = CreateAction {
@@ -1579,11 +1614,31 @@ mod tests {
 			subject: Some("a1~subject".into()),
 			..Default::default()
 		};
-		assert!(run_create_validation(&dsl, &good).is_ok());
+		assert!(super::validate_shape(&dsl, &good).is_ok());
 
 		// Missing the required subject → rejected too.
 		let no_subject = CreateAction { typ: "APRV".into(), ..Default::default() };
-		assert!(matches!(run_create_validation(&dsl, &no_subject), Err(Error::ValidationError(_))));
+		assert!(matches!(super::validate_shape(&dsl, &no_subject), Err(Error::ValidationError(_))));
+	}
+
+	/// A media post needs no caption but needs its attachment; a text post still needs text.
+	#[test]
+	fn test_media_post_without_caption() {
+		let mut dsl = crate::dsl::DslEngine::new();
+		for def in crate::dsl::definitions::get_definitions() {
+			dsl.load_definition(def);
+		}
+		let post = |sub: &str, attachments: Option<Vec<Box<str>>>| CreateAction {
+			typ: "POST".into(),
+			sub_typ: Some(sub.into()),
+			content: Some(serde_json::Value::String(String::new())),
+			attachments,
+			..Default::default()
+		};
+
+		assert!(super::validate_shape(&dsl, &post("IMG", Some(vec!["f1~img".into()]))).is_ok());
+		assert!(super::validate_shape(&dsl, &post("IMG", None)).is_err());
+		assert!(super::validate_shape(&dsl, &post("TEXT", None)).is_err());
 	}
 }
 

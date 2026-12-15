@@ -3227,6 +3227,29 @@ pub(crate) async fn delete_managed_entries(
 	tx.commit().await.db()
 }
 
+/// See `MetaAdapter::set_managed_entries_visibility`.
+pub(crate) async fn set_managed_entries_visibility(
+	db: &SqlitePool,
+	tn_id: TnId,
+	action_id: &str,
+	visibility: Option<char>,
+) -> ClResult<()> {
+	sqlx::query(
+		"UPDATE entries SET visibility = ?
+		WHERE tn_id = ? AND action_id = ? AND parent_id = ? AND visibility IS NOT ?",
+	)
+	.bind(visibility.map(|v| v.to_string()))
+	.bind(tn_id.0)
+	.bind(action_id)
+	.bind(MANAGED_PARENT_ID)
+	// An unchanged row is not rewritten: a retry does not bump `updated_at` or the change feed.
+	.bind(visibility.map(|v| v.to_string()))
+	.execute(db)
+	.await
+	.db()?;
+	Ok(())
+}
+
 /// Hard-delete the managed attachment entries owned by `action_id`, inside the caller's
 /// transaction (action delete and key supersession). Content left with no entry stays until
 /// [`reap_orphan_files`] — a superseding action re-attaches it in the meantime. Managed entries

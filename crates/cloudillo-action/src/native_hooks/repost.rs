@@ -56,21 +56,31 @@ async fn emit_if_owned(app: &App, context: &HookContext, phase: &str) -> ClResul
 		subject_id
 	);
 
-	// Recompute and persist the denormalized repost count on the owner side,
-	// mirroring REACT/CMNT (see react.rs:54-82). The mirror side instead learns
-	// the count from the STAT `rp` field (see stat.rs).
+	refresh_repost_stat(app, tn_id, &context.tenant_tag, subject_id, context.effects).await?;
+	Ok(HookResult::default())
+}
+
+/// Recompute and persist the denormalized repost count of our `subject_id`, mirroring REACT/CMNT
+/// (see react.rs), then emit its STAT. The mirror side instead learns the count from the STAT
+/// `rp` field (see stat.rs). Also run when a held REPOST is accepted (`post_action_accept`).
+pub(crate) async fn refresh_repost_stat(
+	app: &App,
+	tn_id: TnId,
+	tenant_tag: &str,
+	subject_id: &str,
+	effects: crate::post_store::Effects,
+) -> ClResult<()> {
 	let count = count_reposts(app, tn_id, subject_id).await?;
 	let update_opts = UpdateActionDataOptions {
 		reposts: Patch::Value(u32::try_from(count).unwrap_or(0)),
 		..Default::default()
 	};
 	if let Err(e) = app.meta_adapter.update_action_data(tn_id, subject_id, &update_opts).await {
-		tracing::warn!("REPOST {}: failed to update subject {} reposts: {}", phase, subject_id, e);
-		return Ok(HookResult::default());
+		tracing::warn!("REPOST: failed to update subject {} reposts: {}", subject_id, e);
+		return Ok(());
 	}
-
-	emit_stat_for_subject(app, tn_id, &context.tenant_tag, subject_id, context.effects).await;
-	Ok(HookResult::default())
+	emit_stat_for_subject(app, tn_id, tenant_tag, subject_id, effects).await;
+	Ok(())
 }
 
 /// REPOST on_create — local repost of a post we own (e.g. self-hosted feeds).

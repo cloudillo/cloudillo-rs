@@ -124,7 +124,8 @@ pub struct PostStoreResult {
 	/// Hook result value (for sync processing)
 	pub hook_result: Option<serde_json::Value>,
 
-	/// Resting status declared by the hook (`None` = default `'A'`).
+	/// Resting status declared by the hook, or `'C'` for an unapproved inbound action of an
+	/// approvable type that is not `never_held`, held for moderation (`None` = default `'A'`).
 	///
 	/// Propagated to the caller so the inbound pipeline can write the
 	/// action's final status once, after the full post-store pipeline
@@ -140,6 +141,11 @@ pub struct PostStoreResult {
 	/// Notification declared by the hook; the inbound pipeline delivers it after the
 	/// resting-status write.
 	pub notify: Option<cloudillo_core::notify::NewNotification>,
+
+	/// The approval as applied: `Held` only if the row rests at `'C'` by the hold, `Approved` only
+	/// if the approval took effect (the caller mints the APRV once the row rests at `'A'`), else
+	/// `Active`, also when a hook declared its own status.
+	pub approval: Approval,
 }
 
 struct HookExecutionResult {
@@ -161,30 +167,72 @@ struct HookExecutionResult {
 /// 2. Forward to WebSocket clients
 /// 3. Fan-out to subscribers of subscribable parent chain
 /// 4. Schedule delivery (with broadcast check for self-posting)
-/// 5. Direction-specific: auto-approve (inbound), push notifications (inbound)
+/// 5. Inbound: profile sync, push notifications
+///
+/// `approval` is the caller's `approve_or_hold` decision (`Active` for outbound). A held action
+/// is held before step 3, so a held row is never vouched or fanned out.
 pub async fn process_after_store(
 	app: &App,
 	tn_id: TnId,
 	action: &meta_adapter::Action<Box<str>>,
 	attachment_views: Option<&[AttachmentView]>,
 	ctx: ProcessingContext,
+	approval: Approval,
 ) -> ClResult<PostStoreResult> {
 	let mut result = PostStoreResult {
 		hook_result: None,
 		status: None,
 		ws_forward_deferred: false,
 		notify: None,
+		approval: Approval::Active,
 	};
 	let effects = ctx.effects();
 
-	// 1. Execute hook (on_create for outbound, on_receive for inbound)
-	let hook_exec = execute_hook(app, tn_id, action, &ctx).await?;
+	// 1. Execute hook (on_create for outbound, on_receive for inbound). A held action runs none:
+	// its effects (counts, stats) wait for accept, which applies them (`post_action_accept`).
+	let hook_exec = if approval == Approval::Held {
+		HookExecutionResult {
+			return_value: None,
+			continue_processing: true,
+			status: None,
+			notify: None,
+		}
+	} else {
+		execute_hook(app, tn_id, action, &ctx).await?
+	};
 	result.hook_result = hook_exec.return_value;
 	// Capture the hook's resting status BEFORE the early-return check, so the
 	// caller still sees it when a hook aborts further processing
 	// (continue_processing == false, e.g. the CONN ignore arm).
 	result.status = hook_exec.status;
 	result.notify = hook_exec.notify;
+	// Hold before fan-out: a held row ('C') is never vouched or fanned out. A hook resting status
+	// ('D', 'C', ...) is never overridden by an approval. The decision was made before the store
+	// (`approval`). Outbound always passes `Active`, so step 2's outbound forward is unaffected.
+	result.approval = effective_approval(approval, result.status);
+	match result.approval {
+		Approval::Held => {
+			// Pending moderation. Hidden from the feed (`hide_pending`) until accepted.
+			result.status = Some(crate::status::CONFIRMATION);
+			// The owner's (and moderators') inbox entry carrying Accept / Reject.
+			if result.notify.is_none() {
+				let content = action.content.as_deref().and_then(|c| serde_json::from_str(c).ok());
+				result.notify = Some(cloudillo_core::notify::NewNotification {
+					kind: "action.held".into(),
+					ref_: Some(action.action_id.clone()),
+					actor: Some(action.issuer_tag.clone()),
+					for_role: Some("moderator".into()),
+					data: serde_json::json!({
+						"type": action.typ,
+						"snippet": crate::helpers::content_snippet(content.as_ref()),
+					}),
+					group_key: None,
+				});
+			}
+		}
+		Approval::Approved(_) | Approval::Active => {}
+	}
+
 	if !hook_exec.continue_processing {
 		return Ok(result);
 	}
@@ -219,7 +267,7 @@ pub async fn process_after_store(
 	// must never be vouched.
 	let accepted = result.status.is_none_or(|s| s == crate::status::ACTIVE);
 	let vouched = accepted && maybe_relay_child_to_subscribers(app, tn_id, action, effects).await?;
-	let fanout_recipients = if vouched {
+	let fanout_recipients = if vouched || matches!(result.approval, Approval::Held) {
 		Vec::new()
 	} else {
 		schedule_subscriber_fanout(
@@ -237,15 +285,7 @@ pub async fn process_after_store(
 	// 4. Schedule delivery (with broadcast check)
 	schedule_delivery(app, tn_id, action, &fanout_recipients, &ctx).await?;
 
-	// 5. Direction-specific processing
-	if let ProcessingContext::Inbound { is_sync, .. } = &ctx
-		&& !is_sync
-	{
-		// Auto-approve approvable actions from trusted sources
-		try_auto_approve(app, tn_id, action, effects).await;
-	}
-
-	// 6. Sync involved profiles for inbound actions. Only accepted actions get here: refused or
+	// 5. Sync involved profiles for inbound actions. Only accepted actions get here: refused or
 	// blocked senders never trigger a fetch. A fresh primary token (`fresh_contact`) refreshes
 	// the issuer through `refresh_on_contact` (throttled to 24h; it ensures unknown peers too).
 	// Everyone else goes through `ensure_profile`, a no-op for known peers that never lifts a
@@ -877,135 +917,96 @@ async fn schedule_broadcast_delivery(
 	Ok(())
 }
 
-/// Try to auto-approve an approvable action from a trusted source
-async fn try_auto_approve(
+/// How an inbound approvable action rests, decided before it is stored or synced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approval {
+	/// Rests active, mints no APRV: not approvable, not addressed to us, issued by us, a
+	/// `never_held` type, or an outbound action.
+	Active,
+	/// Approved by `profile.auto_approve_actions` (connected issuer): activate and mint an APRV.
+	/// Carries our tenant id_tag, the APRV issuer.
+	Approved(Box<str>),
+	/// Held for moderation at `'C'`.
+	Held,
+}
+
+/// The approval that takes effect: a hook resting status (`'D'`, `'C'`, ...) is never overridden,
+/// so an approval applies only when the hook declared none. A held action runs no hook.
+fn effective_approval(approval: Approval, hook_status: Option<char>) -> Approval {
+	if hook_status.is_some() { Approval::Active } else { approval }
+}
+
+/// Decide whether an inbound approvable action is approved or held for moderation. No side
+/// effects: the caller writes the status and mints the APRV (`mint_aprv`) once the row rests.
+///
+/// `Held`: the type is approvable and not `never_held`, it is addressed to us by someone else,
+/// and `profile.auto_approve_actions` did not approve it. `pre_approved` (vouched by an APRV)
+/// skips the setting path and is never `Approved`: only we approve what lands on our wall.
+/// Errors propagate: the row stays at `'V'` and the verifier retries.
+pub(crate) async fn approve_or_hold(
 	app: &App,
 	tn_id: TnId,
 	action: &meta_adapter::Action<Box<str>>,
-	effects: Effects,
-) {
-	use crate::status;
-
-	// An approval is a new outbound action: a propagation.
-	if !effects.propagate {
-		return;
-	}
-
-	debug!(
-		action_id = %action.action_id,
-		action_type = %action.typ,
-		issuer = %action.issuer_tag,
-		audience = ?action.audience_tag,
-		"try_auto_approve: checking action"
-	);
-
-	// Get definition for approvable check
-	let Ok(dsl) = app.ext::<Arc<DslEngine>>() else {
-		debug!("try_auto_approve: DSL engine not available");
-		return;
-	};
+	pre_approved: bool,
+) -> ClResult<Approval> {
+	let dsl = app.ext::<Arc<DslEngine>>()?;
 	let Some(definition) = dsl.definition_for(&action.typ, action.sub_typ.as_deref()) else {
-		debug!(
-			action_type = %action.typ,
-			"try_auto_approve: no definition found for type"
-		);
-		return;
+		return Ok(Approval::Active);
 	};
-
-	// Check if action type is approvable
 	if !definition.behavior.approvable.unwrap_or(false) {
-		debug!(
-			action_type = %action.typ,
-			"try_auto_approve: action type is not approvable"
-		);
-		return;
+		return Ok(Approval::Active);
 	}
 
-	// Get our tenant's id_tag
-	let tenant = match app.meta_adapter.read_tenant(tn_id).await {
-		Ok(tenant) => tenant,
-		Err(e) => {
-			debug!("try_auto_approve: read_tenant failed: {}", e);
-			return;
-		}
+	let our_id_tag = app.meta_adapter.read_tenant(tn_id).await?.id_tag;
+	if action.audience_tag.as_deref() != Some(our_id_tag.as_ref())
+		|| action.issuer_tag == our_id_tag
+	{
+		return Ok(Approval::Active);
+	}
+
+	let fallback = if definition.behavior.never_held == Some(true) {
+		Approval::Active
+	} else {
+		Approval::Held
 	};
-	let our_id_tag = tenant.id_tag.as_ref();
-
-	// Check if action is addressed to us (audience = our id_tag)
-	if action.audience_tag.as_deref() != Some(our_id_tag) {
-		debug!(
-			audience = ?action.audience_tag,
-			our_id_tag = %our_id_tag,
-			"try_auto_approve: audience mismatch"
-		);
-		return;
-	}
-
-	// Check issuer is not us
-	if action.issuer_tag.as_ref() == our_id_tag {
-		debug!("try_auto_approve: issuer is us, skipping");
-		return;
-	}
-
-	// Check if auto-approve setting is enabled
-	let auto_approve_enabled = app
-		.settings
-		.get_bool(tn_id, "profile.auto_approve_actions")
-		.await
-		.unwrap_or(false);
-	if !auto_approve_enabled {
-		debug!("try_auto_approve: profile.auto_approve_actions is not enabled");
-		return;
+	if pre_approved
+		|| !app
+			.settings
+			.get_bool(tn_id, "profile.auto_approve_actions")
+			.await
+			.unwrap_or(false)
+	{
+		return Ok(fallback);
 	}
 
 	// Check if issuer is trusted (connected = bidirectional connection established).
 	// A hatted action is vouched for by its hat community, not its member-issuer:
 	// admission already required that community's endorsement to pass its role-map check.
 	let trusted_tag = action.hat_tag.as_deref().unwrap_or(&action.issuer_tag);
-	let issuer_profile = match app.meta_adapter.read_profile(tn_id, trusted_tag).await {
-		Ok((_etag, profile)) => profile,
-		Err(e) => {
-			debug!(
-				issuer = %trusted_tag,
-				error = %e,
-				"try_auto_approve: read_profile failed"
-			);
-			return;
-		}
+	let connected = match app.meta_adapter.read_profile(tn_id, trusted_tag).await {
+		Ok((_etag, profile)) => profile.connected.is_connected(),
+		// An unknown issuer is not connected.
+		Err(Error::NotFound) => false,
+		Err(e) => return Err(e),
 	};
-
-	if !issuer_profile.connected.is_connected() {
-		debug!(
-			issuer = %trusted_tag,
-			connected = ?issuer_profile.connected,
-			"try_auto_approve: issuer not connected"
-		);
-		return;
+	if !connected {
+		debug!(issuer = %trusted_tag, "approve_or_hold: issuer not connected");
+		return Ok(fallback);
 	}
 
-	// All conditions met - auto-approve
 	info!("AUTO-APPROVE: {} from={} (trusted)", action.action_id, action.issuer_tag);
+	Ok(Approval::Approved(our_id_tag))
+}
 
-	// Update action status to 'A' (Active/Approved)
-	let update_opts = meta_adapter::UpdateActionDataOptions {
-		status: cloudillo_types::types::Patch::Value(status::ACTIVE),
-		..Default::default()
-	};
-	if let Err(e) = app
-		.meta_adapter
-		.update_action_data(tn_id, &action.action_id, &update_opts)
-		.await
-	{
-		warn!(
-			action_id = %action.action_id,
-			error = %e,
-			"Auto-approve: Failed to update action status"
-		);
-		return;
-	}
-	cloudillo_core::search_index_action(app, tn_id, &action.action_id);
-
-	// Create APRV action to signal approval to the issuer
+/// Mint the APRV that signals our approval of `action` to its issuer. Called after the approved
+/// row rests at `'A'`: APRV has no key pattern, so minting before a failure point would repeat
+/// it on retry. Logged, never fails the caller.
+pub(crate) async fn mint_aprv(
+	app: &App,
+	tn_id: TnId,
+	our_id_tag: &str,
+	action: &meta_adapter::Action<Box<str>>,
+) {
 	// APRV gets Follower visibility so it broadcasts to our followers
 	let aprv_action = crate::task::CreateAction {
 		typ: "APRV".into(),
@@ -1014,18 +1015,13 @@ async fn try_auto_approve(
 		visibility: Some('F'),
 		..Default::default()
 	};
-
 	match crate::task::create_action(app, tn_id, our_id_tag, aprv_action).await {
-		Ok(_) => {
-			debug!("Auto-approve: APRV action created for {}", action.action_id);
-		}
-		Err(e) => {
-			warn!(
-				action_id = %action.action_id,
-				error = %e,
-				"Auto-approve: Failed to create APRV action"
-			);
-		}
+		Ok(_) => debug!("Auto-approve: APRV action created for {}", action.action_id),
+		Err(e) => warn!(
+			action_id = %action.action_id,
+			error = %e,
+			"Auto-approve: Failed to create APRV action"
+		),
 	}
 }
 
@@ -1037,6 +1033,21 @@ mod tests {
 	const A: &str = "a.example";
 	const B: &str = "b.example";
 	const OWNER: &str = "owner.example";
+
+	#[test]
+	fn effective_approval_cases() {
+		// No hook status: the decision applies.
+		assert_eq!(effective_approval(Approval::Held, None), Approval::Held);
+		assert_eq!(
+			effective_approval(Approval::Approved(ALICE.into()), None),
+			Approval::Approved(ALICE.into())
+		);
+		// A hook status wins over an approval: no APRV is minted.
+		assert_eq!(
+			effective_approval(Approval::Approved(ALICE.into()), Some('D')),
+			Approval::Active
+		);
+	}
 
 	fn tags(v: &[&str]) -> Vec<Box<str>> {
 		v.iter().map(|t| (*t).into()).collect()

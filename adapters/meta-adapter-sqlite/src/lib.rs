@@ -705,6 +705,15 @@ impl MetaAdapter for MetaAdapterSqlite {
 		file::delete_managed_entries(&self.db, tn_id, action_id).await
 	}
 
+	async fn set_managed_entries_visibility(
+		&self,
+		tn_id: TnId,
+		action_id: &str,
+		visibility: Option<char>,
+	) -> ClResult<()> {
+		file::set_managed_entries_visibility(&self.db, tn_id, action_id, visibility).await
+	}
+
 	// Task scheduler
 	//****************
 	async fn list_tasks(&self, opts: ListTaskOptions) -> ClResult<Vec<Task>> {

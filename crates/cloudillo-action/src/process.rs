@@ -659,23 +659,6 @@ async fn process_inbound_action_token_inner(
 		app.profile_me.invalidate(tn_id);
 	}
 
-	// 7. Process attachments (async only)
-	if !is_sync && let Some(ref attachments) = action.a {
-		process_inbound_action_attachments(
-			app,
-			tn_id,
-			action_id,
-			&action.iss,
-			// The relaying hat syncs from the issuer: the audience has nothing until we relay.
-			if relay.is_some() { None } else { action.aud.as_deref() },
-			resolved_visibility,
-			channel.as_deref(),
-			attachments.clone(),
-		)
-		.await?;
-	}
-
-	// 8. Unified post-store processing (hooks, WebSocket, fanout, auto-approve)
 	let (action_type, sub_type) = helpers::extract_type_and_subtype(&action.t);
 	let content_str = helpers::serialize_content(action.c.as_ref()).map(String::into_boxed_str);
 	let root_id =
@@ -703,6 +686,27 @@ async fn process_inbound_action_token_inner(
 		channel: channel.clone(),
 	};
 
+	// 7. Approve or hold (feeds the post-store pipeline).
+	let approval =
+		post_store::approve_or_hold(app, tn_id, &action_for_processing, via.pre_approved).await?;
+
+	// 7b. Process attachments (async only). Managed entries are created owner-only (`None`); the
+	// visibility write after the pipeline sets the final one, so none is readable early.
+	if !is_sync && let Some(ref attachments) = action.a {
+		process_inbound_action_attachments(
+			app,
+			tn_id,
+			action_id,
+			&action.iss,
+			// The relaying hat syncs from the issuer: the audience has nothing until we relay.
+			if relay.is_some() { None } else { action.aud.as_deref() },
+			channel.as_deref(),
+			attachments.clone(),
+		)
+		.await?;
+	}
+
+	// 8. Unified post-store processing (hooks, WebSocket, fanout, hold)
 	// Convert attachments to AttachmentView (no dimensions for federated actions)
 	let attachment_views: Option<Vec<AttachmentView>> = action.a.as_ref().map(|v| {
 		v.iter()
@@ -727,8 +731,18 @@ async fn process_inbound_action_token_inner(
 		&action_for_processing,
 		attachment_views.as_deref(),
 		ctx.clone(),
+		approval,
 	)
 	.await?;
+
+	// The managed attachment entries' final visibility: owner-only while held, the action's
+	// audience otherwise. Also covers a verifier retry whose decision differs from the attempt
+	// that created the entries.
+	if !is_sync && action.a.is_some() {
+		let vis =
+			if result.approval == post_store::Approval::Held { None } else { resolved_visibility };
+		app.meta_adapter.set_managed_entries_visibility(tn_id, action_id, vis).await?;
+	}
 
 	// Write the action's final resting status once, after the full pipeline
 	// (attachment sync + post-store) succeeded. Any failure earlier returned
@@ -772,6 +786,12 @@ async fn process_inbound_action_token_inner(
 	// elsewhere and readable here by the tenant only.
 	if relay.is_none() {
 		cloudillo_core::search_index_action(app, tn_id, action_id);
+	}
+	// Approved by `profile.auto_approve_actions`: tell the issuer, now that the row is 'A'.
+	if let post_store::Approval::Approved(us) = &result.approval
+		&& ctx.effects().propagate
+	{
+		post_store::mint_aprv(app, tn_id, us, &action_for_processing).await;
 	}
 
 	// Forward to WS clients now that the row holds its final status. Deferred
@@ -1363,6 +1383,24 @@ async fn check_inbound_flags(
 		return Ok(());
 	}
 
+	// A target held for moderation ('C') takes no children or reactions before it is accepted,
+	// except from its own issuer (its bundled REPOST): its counts stay as they were.
+	let targets = [action.p.as_deref(), action.sub.as_deref()].into_iter().flatten();
+	for target_id in targets.filter(|t| {
+		matches!(
+			crate::subject_ref::parse_subject_ref(t),
+			Some(crate::subject_ref::SubjectRef::Action(_))
+		)
+	}) {
+		if let Some(target) = app.meta_adapter.get_action(tn_id, target_id).await?
+			&& target.status.as_deref() == Some("C")
+			&& target.issuer.id_tag != action.iss
+		{
+			warn!(issuer = %action.iss, target_id, "Rejecting inbound {}: target is held", action.t);
+			return Err(Error::PermissionDenied);
+		}
+	}
+
 	// Check parent flag gating
 	if let Some(flag) = definition.behavior.gated_by_parent_flag
 		&& let Some(ref parent_id) = action.p
@@ -1669,11 +1707,13 @@ async fn process_inbound_action_attachments(
 	action_id: &str,
 	issuer_tag: &str,
 	audience_tag: Option<&str>,
-	visibility: Option<char>,
 	channel: Option<&str>,
 	attachments: Vec<Box<str>>,
 ) -> ClResult<()> {
 	use cloudillo_file::sync::{get_sync_source, is_audience, sync_file_variants};
+
+	// Entries start owner-only; the caller sets their final visibility once the action rests.
+	let visibility = None;
 
 	let tenant = app.meta_adapter.read_tenant(tn_id).await?;
 	let tenant_tag: &str = tenant.id_tag.as_ref();

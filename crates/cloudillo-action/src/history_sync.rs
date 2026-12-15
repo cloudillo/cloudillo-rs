@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use cloudillo_core::scheduler::{Task, TaskId};
+use cloudillo_core::scheduler::{RetryPolicy, Task, TaskId};
 use cloudillo_types::hasher::hash;
 
 use crate::dsl::DslEngine;
@@ -24,6 +24,13 @@ use crate::process::{process_inbound_action_token, token_supported};
 const DEFAULT_SINCE_DAYS: i64 = 30;
 /// Default item limit when the setting is unset
 const DEFAULT_LIMIT: i64 = 10;
+
+// Short retry window: a 403 or network error right after FLLW/CONN is usually transient. Backoffs
+// of ~10s, 20s, 40s, 80s, 160s land the attempts at ~10/30/70/150/310s, so the final attempt falls
+// past `HISTORY_GIVE_UP_SECS` and a peer still answering 403 then is dropped quietly.
+const HISTORY_RETRY_BACKOFF: (u64, u64) = (10, 300);
+const HISTORY_RETRIES: u16 = 5;
+const HISTORY_GIVE_UP_SECS: i64 = 300;
 
 #[derive(Debug, Deserialize)]
 struct OutboxResponse {
@@ -59,11 +66,21 @@ struct OutboxApiResponse {
 pub struct HistoryFetchTask {
 	pub tn_id: TnId,
 	pub peer_id_tag: Box<str>,
+	/// A 403 before this time is retried (the peer may not have recorded the link yet); after
+	/// it, the peer refuses us for good and the task drops. `None` (older tasks) drops at once.
+	#[serde(default)]
+	pub give_up_at: Option<Timestamp>,
 }
 
 impl HistoryFetchTask {
 	pub fn new(tn_id: TnId, peer_id_tag: Box<str>) -> Arc<Self> {
-		Arc::new(Self { tn_id, peer_id_tag })
+		let give_up_at = Some(Timestamp::from_now(HISTORY_GIVE_UP_SECS));
+		Arc::new(Self { tn_id, peer_id_tag, give_up_at })
+	}
+
+	/// Whether a 403 at `now` is retried: only before `give_up_at`.
+	fn retry_on_403(&self, now: Timestamp) -> bool {
+		self.give_up_at.is_some_and(|t| t > now)
 	}
 }
 
@@ -76,7 +93,14 @@ pub(crate) async fn schedule_history_sync(app: &App, tn_id: TnId, peer_id_tag: &
 	debug!("Scheduling history sync from {}", peer_id_tag);
 	let key = format!("history_sync:{}:{}", tn_id.0, peer_id_tag);
 	let task = HistoryFetchTask::new(tn_id, peer_id_tag.into());
-	if let Err(e) = app.scheduler.task(task).key(key).now().await {
+	if let Err(e) = app
+		.scheduler
+		.task(task)
+		.key(key)
+		.with_retry(RetryPolicy::new(HISTORY_RETRY_BACKOFF, HISTORY_RETRIES))
+		.now()
+		.await
+	{
 		warn!("Failed to enqueue history sync from {}: {}", peer_id_tag, e);
 	}
 }
@@ -130,14 +154,19 @@ impl Task<App> for HistoryFetchTask {
 			match app.request.get(self.tn_id, &self.peer_id_tag, &path).await {
 				Ok(r) => r,
 				Err(Error::PermissionDenied) => {
-					// Peer has not federated us back yet (or has revoked us). Drop the
-					// task quietly — it will be re-scheduled on the next federation
-					// event. Distinct from network errors, which the scheduler retries.
+					// Right after FLLW/CONN a 403 usually means the peer's inbox has not processed
+					// our action yet (it answers 201 first): retry until `give_up_at`, then drop.
+					if !self.retry_on_403(Timestamp::now()) {
+						debug!(peer = %self.peer_id_tag, "history_sync: peer denied outbox");
+						return Ok(());
+					}
 					debug!(
 						peer = %self.peer_id_tag,
-						"history_sync: peer denied outbox (not yet federated), dropping task"
+						"history_sync: peer denied outbox (not yet federated), will retry"
 					);
-					return Ok(());
+					return Err(Error::ServiceUnavailable(
+						"peer has not recorded the federation link yet".into(),
+					));
 				}
 				Err(e) => return Err(e),
 			};
@@ -242,6 +271,21 @@ impl Task<App> for HistoryFetchTask {
 		}
 
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn retry_on_403_only_before_give_up() {
+		let task =
+			|give_up_at| HistoryFetchTask { tn_id: TnId(1), peer_id_tag: "p".into(), give_up_at };
+		let now = Timestamp::now();
+		assert!(!task(None).retry_on_403(now));
+		assert!(task(Some(Timestamp(now.0 + 60))).retry_on_403(now));
+		assert!(!task(Some(Timestamp(now.0 - 60))).retry_on_403(now));
 	}
 }
 

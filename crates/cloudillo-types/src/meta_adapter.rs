@@ -3263,6 +3263,16 @@ pub trait MetaAdapter: Debug + Send + Sync {
 	/// [`Self::create_managed_entry`] when the action never got finalized.
 	async fn delete_managed_entries(&self, tn_id: TnId, action_id: &str) -> ClResult<()>;
 
+	/// Set the visibility of every managed attachment entry of `action_id` to `visibility`
+	/// (`None` = owner-only). Entries follow their action: owner-only while it is held for
+	/// moderation, its audience once accepted. Only that action's managed entries are touched.
+	async fn set_managed_entries_visibility(
+		&self,
+		tn_id: TnId,
+		action_id: &str,
+		visibility: Option<char>,
+	) -> ClResult<()>;
+
 	// Task scheduler
 	//****************
 	async fn list_tasks(&self, opts: ListTaskOptions) -> ClResult<Vec<Task>>;

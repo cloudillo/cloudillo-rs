@@ -3316,4 +3316,477 @@ async fn inbound_iat_after_key_expiry_refused() {
 	assert_eq!(deliver(fx, ALICE, &sign(&r, &t)).await, Actual::Deny, "iat after key expiry");
 }
 
+/// An unapproved wall post (an approvable type that is not `never_held`, addressed to alice,
+/// auto-approve off or issuer not connected) rests at `C` on every inbound path, pre-approved
+/// copies included: hidden from her feed and by id until she accepts it.
+///
+/// Not reachable here: the history-sync backfill (`Origin::Backfill`) needs a remote outbox, so
+/// its local-only approval (no APRV) has no row; the live paths above cover the hold itself.
+#[tokio::test]
+async fn inbound_wall_post_held() {
+	use Actual::{Allow, Deny};
+	use cloudillo::action::task::ActionVerifierTask;
+	use cloudillo_core::scheduler::Task;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let mut rep = Report::new("inbound-wall-held");
+	let is = |s: Option<String>, want: &str| if s.as_deref() == Some(want) { Allow } else { Deny };
+	let send = |token: String| async move {
+		let body = Body::from(json!({ "token": token }).to_string());
+		let (st, _) = call(&fx.api, req(ALICE, Method::POST, "/api/inbox", None, body)).await;
+		assert!(st.is_success(), "inbox delivery: {st}");
+		ActionVerifierTask::new(alice, token.as_str().into(), None)
+			.run(&fx.app)
+			.await
+			.unwrap();
+		status_of(fx, alice, &action_hash(&token)).await
+	};
+	let post = |r: &RemoteId, aud: Option<&str>| {
+		let mut t = claims(r, "POST");
+		t.aud = aud.map(Into::into);
+		t.c = Some(json!(format!("{MARK} wall post")));
+		sign(r, &t)
+	};
+
+	// Someone alice follows (not connected) posts on her wall, auto-approve off: held.
+	let fol = issuer(fx, ALICE, Relation::WeFollow, "", "iw-wefollow").await;
+	let held = post(&fol, Some(ALICE));
+	check(&mut rep, "IB-193", &fol, Allow, is(send(held.clone()).await, "C"));
+	// The hold lands in alice's inbox, referencing the held post (Accept / Reject).
+	let opts = cloudillo::meta_adapter::ListNotificationOptions {
+		kind_prefix: Some("action.held".into()),
+		limit: Some(1000),
+		..Default::default()
+	};
+	let rows = fx.app.meta_adapter.list_notifications(alice, &opts).await.unwrap();
+	let held_id = action_hash(&held);
+	let n = rows
+		.iter()
+		.find(|n| n.ref_.as_deref() == Some(held_id.as_str()))
+		.expect("IB-193: no action.held notification for the held post");
+	assert_eq!(n.actor.as_deref(), Some(fol.id_tag.as_ref()), "IB-193: action.held actor");
+	assert!(
+		n.data["snippet"].as_str().is_some_and(|s| s.contains("wall post")),
+		"IB-193: action.held snippet {}",
+		n.data
+	);
+
+	// Not addressed to alice: nothing to approve, active.
+	let fol2 = issuer(fx, ALICE, Relation::WeFollow, "", "iw-wefollow-noaud").await;
+	let tok = post(&fol2, None);
+	check(&mut rep, "IB-194", &fol2, Allow, is(send(tok).await, "A"));
+
+	// A direct message is approvable and `never_held`.
+	let conn = issuer(fx, ALICE, Relation::Connected, "", "iw-msg").await;
+	let mut t = claims(&conn, "MSG");
+	t.aud = Some(ALICE.into());
+	t.c = Some(json!(format!("{MARK} wall dm")));
+	let tok = sign(&conn, &t);
+	check(&mut rep, "IB-195", &conn, Allow, is(send(tok).await, "A"));
+
+	// Connected issuer with auto-approve on: approved.
+	let key = "profile.auto_approve_actions";
+	let settings = &fx.app.settings;
+	settings.set(alice, key, SettingValue::Bool(true), &["SADM"]).await.unwrap();
+	let ok = issuer(fx, ALICE, Relation::Connected, "", "iw-connected").await;
+	let tok = post(&ok, Some(ALICE));
+	let st = send(tok).await;
+	settings.clear(alice, key, &["SADM"]).await.unwrap();
+	check(&mut rep, "IB-196", &ok, Allow, is(st, "A"));
+
+	// The sync path holds too.
+	let fol3 = issuer(fx, ALICE, Relation::WeFollow, "", "iw-wefollow-sync").await;
+	let tok = post(&fol3, Some(ALICE));
+	let (st, b) = crate::inbox_post(fx, ALICE, &tok).await;
+	assert!(st.is_success(), "IB-202 sync delivery: {st} {b}");
+	check(
+		&mut rep,
+		"IB-202",
+		&fol3,
+		Allow,
+		is(status_of(fx, alice, &action_hash(&tok)).await, "C"),
+	);
+
+	// A wall post bundled as the subject of its issuer's own REPOST is processed pre-approved:
+	// it is held all the same (only alice approves her wall).
+	let fol4 = issuer(fx, ALICE, Relation::WeFollow, "", "iw-wefollow-repost").await;
+	let subject = post(&fol4, Some(ALICE));
+	let mut t = claims(&fol4, "REPOST");
+	t.sub = Some(action_hash(&subject).into());
+	let repost = sign(&fol4, &t);
+	let body = Body::from(json!({ "token": repost, "related": [subject] }).to_string());
+	let (st, _) = call(&fx.api, req(ALICE, Method::POST, "/api/inbox", None, body)).await;
+	assert!(st.is_success(), "IB-203 inbox delivery: {st}");
+	ActionVerifierTask::new(alice, repost.as_str().into(), None)
+		.run(&fx.app)
+		.await
+		.unwrap();
+	let got = is(status_of(fx, alice, &action_hash(&subject)).await, "C");
+	check(&mut rep, "IB-203", &fol4, Allow, got);
+
+	// The held post reads by id for alice only.
+	let id = action_hash(&held);
+	let uri = format!("/api/actions/{id}");
+	for (rule, name, want) in [
+		("IB-204", "owner@alice", Allow),
+		("IB-205", "follower@alice.test", Deny),
+		("IB-206", "anon@alice.test", Deny),
+		("IB-207", "stranger@alice.test", Deny),
+		("IB-208", "sharelink-r@alice", Deny),
+		("IB-209", "idp-mgmt@alice", Deny),
+		("IB-234", "via-embed@alice", Deny),
+	] {
+		let s = fx.subject(name);
+		let (st, _) = call(&fx.api, req(ALICE, Method::GET, &uri, bearer(s), Body::empty())).await;
+		check(&mut rep, rule, &fol, want, if st.is_success() { Allow } else { Deny });
+	}
+
+	// The held post lists for alice only.
+	for (rule, name, want) in [
+		("IB-197", "owner@alice", Allow),
+		("IB-198", "follower@alice.test", Deny),
+		("IB-199", "anon@alice.test", Deny),
+		("IB-210", "sharelink-r@alice", Deny),
+		("IB-211", "idp-mgmt@alice", Deny),
+		("IB-235", "via-embed@alice", Deny),
+	] {
+		let s = fx.subject(name);
+		let list =
+			req(ALICE, Method::GET, "/api/actions?type=POST&limit=200", bearer(s), Body::empty());
+		let (st, body) = call(&fx.api, list).await;
+		// A refused credential (the `idp_` key is no session here) sees nothing either.
+		let seen = st.is_success() && body.to_string().contains(id.as_str());
+		check(&mut rep, rule, &fol, want, if seen { Allow } else { Deny });
+	}
+
+	// Indexing skips a held row: it is no search hit (indexed inline, the fixture runs no task).
+	cloudillo_search::objects::index_action(&fx.app, alice, &id).await.unwrap();
+	let search = format!("/api/search?q={MARK}&limit=100");
+	for (rule, name) in [("IB-236", "follower@alice.test"), ("IB-237", "anon@alice.test")] {
+		let s = fx.subject(name);
+		let (st, body) =
+			call(&fx.api, req(ALICE, Method::GET, &search, bearer(s), Body::empty())).await;
+		let seen = st.is_success() && body.to_string().contains(id.as_str());
+		check(&mut rep, rule, &fol, Deny, if seen { Allow } else { Deny });
+	}
+
+	// A post held on a community reads by id for its owner only, not for lower roles.
+	let club = fx.tenants.club.tn_id;
+	let cfol = issuer(fx, CLUB, Relation::WeFollow, "", "iw-held-club").await;
+	let club_held = "a1~zqm-ib-held-club";
+	let club_row = cloudillo::meta_adapter::Action {
+		audience_tag: Some(CLUB),
+		visibility: Some('F'),
+		content: Some(r#""zqm held club post""#),
+		..row(club_held, "POST", &cfol.id_tag)
+	};
+	seed_row(fx, club, &club_row, None).await;
+	let uri = format!("/api/actions/{club_held}");
+	let reads_club = |name: &'static str| {
+		let uri = uri.clone();
+		async move {
+			let s = fx.subject(name);
+			let (st, _) =
+				call(&fx.api, req(CLUB, Method::GET, &uri, bearer(s), Body::empty())).await;
+			if st.is_success() { Allow } else { Deny }
+		}
+	};
+	let hold = cloudillo::meta_adapter::UpdateActionDataOptions {
+		status: Patch::Value('C'),
+		..Default::default()
+	};
+	fx.app.meta_adapter.update_action_data(club, club_held, &hold).await.unwrap();
+	// Held, it reads for an unscoped moderator, not for a moderator's scoped credential. The
+	// fixture has no scoped club-moderator credential that reads actions at all (its member keys
+	// are file- or post-scoped), so IB-253 is the reachable negative, not a narrowing control.
+	check(&mut rep, "IB-252", &cfol, Allow, reads_club("m-moderator@club.test").await);
+	check(&mut rep, "IB-253", &cfol, Deny, reads_club("mkey-leader@club").await);
+	// Nothing acts on a held post: a member's comment (parent) or reaction (subject) is refused.
+	let act = |name: &'static str, host: &'static str, body: serde_json::Value| async move {
+		let who = fx.subject(name);
+		let request =
+			req(host, Method::POST, "/api/actions", bearer(who), Body::from(body.to_string()));
+		let (st, _) = call(&fx.api, request).await;
+		if st.is_success() { Allow } else { Deny }
+	};
+	let cmnt = |p: &str| json!({ "type": "CMNT", "content": "zqm held cmnt", "parentId": p });
+	let react = |s: &str| json!({ "type": "REACT:LIKE", "subject": s });
+	let member = "m-contributor@club.test";
+	check(&mut rep, "IB-254", &cfol, Deny, act(member, CLUB, cmnt(club_held)).await);
+	check(&mut rep, "IB-255", &cfol, Deny, act(member, CLUB, react(club_held)).await);
+	for (rule, name, want) in [
+		("IB-238", "owner@club", Allow),
+		("IB-239", "m-contributor@club.test", Deny),
+		("IB-240", "m-follower@club.test", Deny),
+	] {
+		let s = fx.subject(name);
+		let (st, _) = call(&fx.api, req(CLUB, Method::GET, &uri, bearer(s), Body::empty())).await;
+		check(&mut rep, rule, &cfol, want, if st.is_success() { Allow } else { Deny });
+	}
+	fx.app.meta_adapter.delete_action(club, club_held).await.ok();
+
+	// alice may comment on the post held on her wall; her follower may not.
+	check(&mut rep, "IB-256", &fol, Allow, act("owner@alice", ALICE, cmnt(&id)).await);
+	check(&mut rep, "IB-257", &fol, Deny, act("follower@alice.test", ALICE, cmnt(&id)).await);
+	// An inbound comment on it from a follower is refused and moves no count.
+	let cmnter = issuer(fx, ALICE, Relation::Follower, "", "iw-held-cmnter").await;
+	let mut t = claims(&cmnter, "CMNT");
+	t.p = Some(id.as_str().into());
+	t.aud = Some(ALICE.into());
+	t.c = Some(json!(format!("{MARK} inbound cmnt on held")));
+	check(&mut rep, "IB-258", &cmnter, Deny, deliver(fx, ALICE, &sign(&cmnter, &t)).await);
+	let data = fx.app.meta_adapter.get_action_data(alice, &id).await.unwrap();
+	let comments = data.and_then(|d| d.comments).unwrap_or(0);
+	// The owner's own comment (IB-256) is not finalized in the fixture: no task runs.
+	assert_eq!(comments, 0, "IB-258: a held post's comment count moved");
+
+	// A held REPOST of alice's post moves its repost count only once accepted.
+	let own = "a1~zqm-ib-rp-own";
+	let own_row = cloudillo::meta_adapter::Action {
+		visibility: Some('P'),
+		content: Some(r#""zqm own public post""#),
+		..row(own, "POST", ALICE)
+	};
+	seed_row(fx, alice, &own_row, None).await;
+	let reposts = || async {
+		let view = fx.app.meta_adapter.get_action(alice, own).await.unwrap().expect("own post");
+		view.stat.and_then(|stat| stat["reposts"].as_i64()).unwrap_or(0)
+	};
+	let rper = issuer(fx, ALICE, Relation::WeFollow, "", "iw-held-reposter-own").await;
+	let mut t = claims(&rper, "REPOST");
+	t.sub = Some(own.into());
+	t.aud = Some(ALICE.into());
+	let rp_tok = sign(&rper, &t);
+	check(&mut rep, "IB-259", &rper, Allow, is(send(rp_tok.clone()).await, "C"));
+	let held_count = reposts().await;
+	check(&mut rep, "IB-260", &rper, Deny, if held_count > 0 { Allow } else { Deny });
+	let owner = fx.subject("owner@alice");
+	let uri = format!("/api/actions/{}/accept", action_hash(&rp_tok));
+	let (st, body) =
+		call(&fx.api, req(ALICE, Method::POST, &uri, bearer(owner), Body::empty())).await;
+	assert!(st.is_success(), "IB-261: accept the held repost: {st} {body}");
+	check(&mut rep, "IB-261", &rper, Allow, if reposts().await == 1 { Allow } else { Deny });
+	fx.app.meta_adapter.delete_action(alice, &action_hash(&rp_tok)).await.ok();
+	fx.app.meta_adapter.delete_action(alice, own).await.ok();
+
+	// Accepting it: a follower cannot, alice can (the row goes active).
+	let uri = format!("/api/actions/{id}/accept");
+	for (rule, name, want) in [
+		("IB-200", "follower@alice.test", Deny),
+		("IB-212", "sharelink-r@alice", Deny),
+		("IB-213", "idp-mgmt@alice", Deny),
+		("IB-201", "owner@alice", Allow),
+	] {
+		let s = fx.subject(name);
+		let (st, _) = call(&fx.api, req(ALICE, Method::POST, &uri, bearer(s), Body::empty())).await;
+		let got = if st.is_success() { is(status_of(fx, alice, &id).await, "A") } else { Deny };
+		check(&mut rep, rule, &fol, want, got);
+	}
+
+	held_media_post(fx, &mut rep).await;
+	rep.finish();
+}
+
+/// A held media post's attachments, its repost, its tags, forged or unknown POST:IMG deliveries,
+/// and accept / reject of held posts (IB-214..233, IB-241..251, IB-262..267).
+///
+/// The fixture has no remote peer, so an inbound attachment sync never completes here: the held
+/// row and its managed entry are seeded as the hold leaves them (`process.rs` creates the entries
+/// owner-only while held), and the accept that widens them runs through the API.
+#[allow(clippy::too_many_lines)]
+async fn held_media_post(fx: &Fixture, rep: &mut Report) {
+	use Actual::{Allow, Deny};
+	use cloudillo::meta_adapter::{Action, UpdateActionDataOptions};
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let get = |name: &'static str, uri: String| async move {
+		let s = fx.subject(name);
+		call(&fx.api, req(ALICE, Method::GET, &uri, bearer(s), Body::empty())).await
+	};
+	let reads = |name: &'static str, content: &'static str| async move {
+		let (st, _) = get(name, format!("/api/files/{content}/descriptor")).await;
+		if st.is_success() { Allow } else { Deny }
+	};
+	// An approvable media post from `issuer` on alice's wall, with its managed entry at `vis`.
+	let seed = |id: &'static str, issuer: String, content: &'static str, held: bool| async move {
+		let text = r#""zqm held img #zqmheldtag""#;
+		let a = Action {
+			sub_typ: Some("IMG"),
+			audience_tag: Some(ALICE),
+			attachments: Some(vec![content]),
+			visibility: Some('F'),
+			content: Some(if held { text } else { r#""zqm approved img""# }),
+			..row(id, "POST", &issuer)
+		};
+		seed_row(fx, alice, &a, None).await;
+		if held {
+			let hold = UpdateActionDataOptions { status: Patch::Value('C'), ..Default::default() };
+			meta.update_action_data(alice, id, &hold).await.unwrap();
+		}
+		let vis = if held { None } else { Some('F') };
+		meta.create_managed_entry(alice, content, content, Some(id), vis, None)
+			.await
+			.unwrap();
+	};
+
+	let fol = issuer(fx, ALICE, Relation::WeFollow, "", "iw-held-img").await;
+	let content = "f1~zqm-ib-held-img";
+	crate::seed_blob(fx, alice, "ib-held-img", "zqm-ib-held-img", None, None, None).await;
+	let blob = "b1~zqm-ib-held-img";
+	let opts = cloudillo::blob_adapter::CreateBlobOptions {};
+	fx.app.blob_adapter.create_blob_buf(alice, blob, b"z", &opts).await.unwrap();
+	let img = "a1~zqm-ib-held-img";
+	seed(img, fol.id_tag.clone(), content, true).await;
+
+	// The held post's attachment reads for alice only.
+	for (rule, name, want) in [
+		("IB-214", "owner@alice", Allow),
+		("IB-215", "follower@alice.test", Deny),
+		("IB-216", "anon@alice.test", Deny),
+		("IB-217", "stranger@alice.test", Deny),
+		("IB-218", "sharelink-r@alice", Deny),
+		("IB-219", "idp-mgmt@alice", Deny),
+	] {
+		check(rep, rule, &fol, want, reads(name, content).await);
+	}
+	// Its blob reads for alice only too, by content id and by variant.
+	for (rule, name, want) in [
+		("IB-262", "owner@alice", Allow),
+		("IB-263", "follower@alice.test", Deny),
+		("IB-264", "anon@alice.test", Deny),
+		("IB-265", "sharelink-r@alice", Deny),
+	] {
+		for uri in [format!("/api/files/{content}"), format!("/api/variants/{blob}")] {
+			let (st, _) = get(name, uri).await;
+			check(rep, rule, &fol, want.clone(), if st.is_success() { Allow } else { Deny });
+		}
+	}
+	// ... and lists for alice only.
+	for (rule, name, want) in
+		[("IB-220", "owner@alice", Allow), ("IB-221", "follower@alice.test", Deny)]
+	{
+		let listed = crate::listed_level(fx, fx.subject(name), content).await.is_some();
+		check(rep, rule, &fol, want, if listed { Allow } else { Deny });
+	}
+	// Its hashtag is not listed.
+	for (rule, name) in [("IB-222", "follower@alice.test"), ("IB-223", "anon@alice.test")] {
+		let (st, b) = get(name, "/api/tags?source=posts&include=counts".into()).await;
+		let seen = st.is_success() && b.to_string().contains("zqmheldtag");
+		check(rep, rule, &fol, Deny, if seen { Allow } else { Deny });
+	}
+
+	// A public repost of it does not embed the held post, by id or listed.
+	let rp = issuer(fx, ALICE, Relation::Connected, "", "iw-held-reposter").await;
+	let repost = "a1~zqm-ib-held-repost";
+	let a = Action { subject: Some(img), ..row(repost, "REPOST", &rp.id_tag) };
+	seed_row(fx, alice, &a, None).await;
+	let list = "/api/actions?type=REPOST&include=subject&limit=200".to_string();
+	for (rule, name, uri, want) in [
+		("IB-224", "owner@alice", format!("/api/actions/{repost}"), Allow),
+		("IB-225", "follower@alice.test", format!("/api/actions/{repost}"), Deny),
+		("IB-226", "follower@alice.test", list.clone(), Deny),
+		("IB-227", "anon@alice.test", list, Deny),
+	] {
+		let (st, b) = get(name, uri).await;
+		assert!(st.is_success(), "{rule}: {name} reads the repost: {st} {b}");
+		let seen = b.to_string().contains("zqm held img");
+		check(rep, rule, &fol, want, if seen { Allow } else { Deny });
+	}
+
+	// A POST:IMG signed by a key that is not the issuer's, or from a stranger, is refused.
+	let other = issuer(fx, ALICE, Relation::Connected, "", "iw-held-forger").await;
+	let mut t = claims(&fol, "POST:IMG");
+	t.aud = Some(ALICE.into());
+	t.a = Some(vec![content.into()]);
+	t.c = Some(json!(format!("{MARK} forged img")));
+	check(rep, "IB-228", &fol, Deny, deliver(fx, ALICE, &sign(&other, &t)).await);
+	let stranger = issuer(fx, ALICE, Relation::None, "", "iw-held-stranger").await;
+	let mut t = claims(&stranger, "POST:IMG");
+	t.aud = Some(ALICE.into());
+	t.a = Some(vec![content.into()]);
+	t.c = Some(json!(format!("{MARK} stranger img")));
+	check(rep, "IB-229", &stranger, Deny, deliver(fx, ALICE, &sign(&stranger, &t)).await);
+
+	// Only the tenant decides a held post: everyone else's reject / accept is refused, and the
+	// row stays held.
+	for (rule, name, verb) in [
+		("IB-244", "follower@alice.test", "reject"),
+		("IB-245", "stranger@alice.test", "reject"),
+		("IB-246", "anon@alice.test", "reject"),
+		("IB-247", "sharelink-w@alice", "reject"),
+		("IB-248", "idp-mgmt@alice", "reject"),
+		("IB-249", "stranger@alice.test", "accept"),
+		("IB-250", "anon@alice.test", "accept"),
+	] {
+		let uri = format!("/api/actions/{img}/{verb}");
+		let r = req(ALICE, Method::POST, &uri, bearer(fx.subject(name)), Body::empty());
+		let (st, _) = call(&fx.api, r).await;
+		let held = status_of(fx, alice, img).await.as_deref() == Some("C");
+		check(rep, rule, &fol, Deny, if st.is_success() || !held { Allow } else { Deny });
+	}
+
+	// Accepting widens the attachment to the post's audience (followers).
+	let owner = fx.subject("owner@alice");
+	let uri = format!("/api/actions/{img}/accept");
+	let (st, b) = call(&fx.api, req(ALICE, Method::POST, &uri, bearer(owner), Body::empty())).await;
+	assert!(st.is_success(), "accept the held image: {st} {b}");
+	check(rep, "IB-230", &fol, Allow, reads("follower@alice.test", content).await);
+	check(rep, "IB-231", &fol, Deny, reads("anon@alice.test", content).await);
+
+	// One picture, two posts: rejecting a held repeat never narrows the approved one's entry.
+	let content = "f1~zqm-ib-shared-img";
+	crate::seed_blob(fx, alice, "ib-shared-img", "zqm-ib-shared-img", None, None, None).await;
+	let first = issuer(fx, ALICE, Relation::WeFollow, "", "iw-shared-first").await;
+	let second = issuer(fx, ALICE, Relation::WeFollow, "", "iw-shared-second").await;
+	seed("a1~zqm-ib-shared-a", first.id_tag.clone(), content, false).await;
+	seed("a1~zqm-ib-shared-b", second.id_tag.clone(), content, true).await;
+	check(rep, "IB-232", &second, Allow, reads("follower@alice.test", content).await);
+	let uri = "/api/actions/a1~zqm-ib-shared-b/reject";
+	let (st, b) = call(&fx.api, req(ALICE, Method::POST, uri, bearer(owner), Body::empty())).await;
+	assert!(st.is_success(), "reject the held repeat: {st} {b}");
+	check(rep, "IB-233", &second, Allow, reads("follower@alice.test", content).await);
+
+	// A lone held post rejected: it rests rejected and its attachment stays owner-only.
+	let content = "f1~zqm-ib-rejected-img";
+	crate::seed_blob(fx, alice, "ib-rejected-img", "zqm-ib-rejected-img", None, None, None).await;
+	let lone = "a1~zqm-ib-rejected-img";
+	seed(lone, fol.id_tag.clone(), content, true).await;
+	let uri = format!("/api/actions/{lone}/reject");
+	let (st, b) = call(&fx.api, req(ALICE, Method::POST, &uri, bearer(owner), Body::empty())).await;
+	assert!(st.is_success(), "reject the lone held image: {st} {b}");
+	let rejected = status_of(fx, alice, lone).await.as_deref() == Some("X");
+	check(rep, "IB-241", &fol, Allow, if rejected { Allow } else { Deny });
+	check(rep, "IB-242", &fol, Deny, reads("follower@alice.test", content).await);
+	check(rep, "IB-243", &fol, Deny, reads("anon@alice.test", content).await);
+
+	// An active wall post rejected: its attachment goes back to owner-only.
+	let content = "f1~zqm-ib-active-rej-img";
+	crate::seed_blob(fx, alice, "ib-active-rej-img", "zqm-ib-active-rej-img", None, None, None)
+		.await;
+	let active = "a1~zqm-ib-active-rej-img";
+	seed(active, fol.id_tag.clone(), content, false).await;
+	check(rep, "IB-266", &fol, Allow, reads("follower@alice.test", content).await);
+	let uri = format!("/api/actions/{active}/reject");
+	let (st, b) = call(&fx.api, req(ALICE, Method::POST, &uri, bearer(owner), Body::empty())).await;
+	assert!(st.is_success(), "reject the active image post: {st} {b}");
+	check(rep, "IB-267", &fol, Deny, reads("follower@alice.test", content).await);
+
+	// The attachment sync stores a held post's fresh entry at 'D' (Direct, like NULL): accept
+	// widens it all the same.
+	let content = "f1~zqm-ib-held-d-img";
+	crate::seed_blob(fx, alice, "ib-held-d-img", "zqm-ib-held-d-img", None, None, None).await;
+	let held_d = "a1~zqm-ib-held-d-img";
+	seed(held_d, fol.id_tag.clone(), content, true).await;
+	meta.set_managed_entries_visibility(alice, held_d, Some('D')).await.unwrap();
+	let uri = format!("/api/actions/{held_d}/accept");
+	let (st, b) = call(&fx.api, req(ALICE, Method::POST, &uri, bearer(owner), Body::empty())).await;
+	assert!(st.is_success(), "accept the held 'D' image: {st} {b}");
+	check(rep, "IB-251", &fol, Allow, reads("follower@alice.test", content).await);
+
+	for id in [img, repost, "a1~zqm-ib-shared-a", "a1~zqm-ib-shared-b", lone, held_d, active] {
+		meta.delete_action(alice, id).await.ok();
+	}
+}
+
 // vim: ts=4

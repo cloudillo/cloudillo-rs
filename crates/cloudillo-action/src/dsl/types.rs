@@ -168,7 +168,9 @@ pub enum FieldType {
 /// - `broadcast` - Checked in `schedule_delivery()` for self-posting
 /// - `allow_unknown` - Validated on both inbound (permission check) and outbound (create_action)
 /// - `ephemeral` - Skips persistence, forwards to WebSocket only
-/// - `approvable` - Enables APRV flow, auto-approve for trusted sources
+/// - `approvable` - An inbound action addressed to us is held at `'C'` until accepted (unless
+///   `never_held`); trusted sources are auto-approved per `profile.auto_approve_actions`
+/// - `never_held` - Approvable, but never held for moderation inbound
 /// - `requires_subscription` - Validated on both inbound and outbound
 /// - `deliver_subject` - Delivers subject action along with main action
 /// - `fanout_via_subject` - The owner's own parentless one fans out through its subject's group
@@ -179,7 +181,6 @@ pub enum FieldType {
 /// - `server_emitted` - Emitted only by the server; `POST /api/actions` refuses it
 ///
 /// ## Reserved (Not Implemented)
-/// - `requires_acceptance` - RESERVED: Would set initial status to CONFIRMATION
 /// - `ttl` - RESERVED: Time-to-live for action expiration
 /// - `sync` - RESERVED: Synchronous processing mode
 /// - `federated` - RESERVED: Cross-instance federation control
@@ -190,6 +191,9 @@ pub struct BehaviorFlags {
 	/// Send to all followers when posting to own wall (no audience).
 	/// Checked in `schedule_delivery()` for self-posting.
 	pub broadcast: Option<bool>,
+
+	/// Approvable, but never held for moderation inbound: rests active on arrival. (MSG)
+	pub never_held: Option<bool>,
 
 	/// Accept actions from non-connected/non-following users.
 	/// Validated on both inbound (permission check) and outbound (create_action).
@@ -258,10 +262,6 @@ pub struct BehaviorFlags {
 	pub server_emitted: Option<bool>,
 
 	// === Reserved (Not Implemented) ===
-	/// RESERVED: Requires user confirmation before activation.
-	/// When implemented, would set initial status to CONFIRMATION.
-	pub requires_acceptance: Option<bool>,
-
 	/// Never federate this action type: `schedule_delivery` skips it, and the inbound path
 	/// refuses it (`process.rs`).
 	pub local_only: Option<bool>,

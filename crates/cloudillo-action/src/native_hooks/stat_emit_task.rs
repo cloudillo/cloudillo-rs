@@ -155,7 +155,9 @@ pub(crate) async fn count_reposts(app: &App, tn_id: TnId, subject_id: &str) -> C
 	let opts = ListActionOptions {
 		typ: Some(vec!["REPOST".into()]),
 		subject: Some(vec![subject_id.to_string()]),
-		..Default::default() // status unset → default "active" filter
+		// Active only: a REPOST held for moderation ('C') counts once accepted.
+		status: Some(vec!["A".into()]),
+		..Default::default()
 	};
 	// Exclude REPOST:DEL marker rows, mirroring react::count_reactions. Normal
 	// reposts carry an empty/NULL sub_type and are summed; the "DEL" group is the

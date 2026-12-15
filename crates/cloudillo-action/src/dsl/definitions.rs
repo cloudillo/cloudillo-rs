@@ -21,6 +21,9 @@ pub fn get_definitions() -> Vec<ActionDefinition> {
 		follow_definition(),
 		post_definition(),
 		post_ldoc_definition(),
+		post_media_definition("IMG", "Image post"),
+		post_media_definition("VIDEO", "Video post"),
+		post_media_definition("DOC", "Document post"),
 		react_definition(),
 		pin_definition(),
 		rcpt_definition(),
@@ -98,7 +101,6 @@ fn connection_definition() -> ActionDefinition {
 		behavior: BehaviorFlags {
 			broadcast: Some(false),
 			allow_unknown: Some(true),
-			requires_acceptance: Some(false),
 
 			..Default::default()
 		},
@@ -171,7 +173,6 @@ fn follow_definition() -> ActionDefinition {
 		behavior: BehaviorFlags {
 			broadcast: Some(false),
 			allow_unknown: Some(true),
-			requires_acceptance: Some(false),
 
 			..Default::default()
 		},
@@ -207,11 +208,6 @@ fn post_definition() -> ActionDefinition {
 		subtypes: Some({
 			let mut map = HashMap::new();
 			map.insert("TEXT".to_string(), "Text post".to_string());
-			map.insert("IMG".to_string(), "Image post".to_string());
-			map.insert("VID".to_string(), "Video post".to_string());
-			// The web client sends VIDEO/DOC (feed/ComposePanel.tsx)
-			map.insert("VIDEO".to_string(), "Video post".to_string());
-			map.insert("DOC".to_string(), "Document post".to_string());
 			map.insert("DEL".to_string(), "Delete post".to_string());
 			map.insert("LDOC".to_string(), "Live document post".to_string());
 			map
@@ -234,7 +230,6 @@ fn post_definition() -> ActionDefinition {
 			allow_hat: Some(true),
 			broadcast: Some(true),
 			allow_unknown: Some(false),
-			requires_acceptance: Some(false),
 			approvable: Some(true),
 			..Default::default()
 		},
@@ -293,7 +288,6 @@ fn ptnr_definition() -> ActionDefinition {
 			broadcast: Some(true),
 			server_emitted: Some(true),
 			allow_unknown: Some(false),
-			requires_acceptance: Some(false),
 			..Default::default()
 		},
 		hooks: ActionHooks {
@@ -373,6 +367,36 @@ fn post_ldoc_definition() -> ActionDefinition {
 	}
 }
 
+/// POST:IMG / VIDEO / DOC - a post whose attachment is the post: the caption is
+/// optional (`min_length: None`), the attachment is required. Built on `..post_definition()`
+/// like `POST:LDOC`, so plain TEXT posts keep their `min_length: 1` guard and the
+/// behaviour, permissions and search rule stay POST's.
+fn post_media_definition(sub: &str, description: &str) -> ActionDefinition {
+	ActionDefinition {
+		r#type: format!("POST:{sub}"),
+		description: description.to_string(),
+		subtypes: None,
+		fields: FieldConstraints {
+			attachments: Some(FieldConstraint::Required),
+			..Default::default()
+		},
+		schema: Some(ContentSchemaWrapper {
+			content: Some(ContentSchema {
+				content_type: ContentType::String,
+				min_length: None,
+				max_length: Some(50000),
+				pattern: None,
+				r#enum: None,
+				properties: None,
+				required: None,
+				wrap_scalar: None,
+				description: Some("Post caption".to_string()),
+			}),
+		}),
+		..post_definition()
+	}
+}
+
 /// REACT - Reaction to content
 fn react_definition() -> ActionDefinition {
 	ActionDefinition {
@@ -409,7 +433,6 @@ fn react_definition() -> ActionDefinition {
 			allow_hat: Some(true),
 			broadcast: Some(false),
 			allow_unknown: Some(true),
-			requires_acceptance: Some(false),
 			gated_by_subject_flag: Some('R'),
 
 			..Default::default()
@@ -460,7 +483,6 @@ fn pin_definition() -> ActionDefinition {
 			fanout_via_subject: Some(true),
 			broadcast: Some(false),
 			allow_unknown: Some(true),
-			requires_acceptance: Some(false),
 			..Default::default()
 		},
 		hooks: ActionHooks {
@@ -522,7 +544,6 @@ fn rcpt_definition() -> ActionDefinition {
 			fanout_via_subject: Some(true),
 			broadcast: Some(false),
 			allow_unknown: Some(false),
-			requires_acceptance: Some(false),
 			requires_subscription: Some(true), // a group receipt needs a SUBS on the CONV
 			server_emitted: Some(true),
 			// Direct: a DM receipt has no subject to inherit from; a group one inherits the
@@ -589,7 +610,6 @@ fn comment_definition() -> ActionDefinition {
 			allow_hat: Some(true),
 			broadcast: Some(false),
 			allow_unknown: Some(true),
-			requires_acceptance: Some(false),
 			gated_by_parent_flag: Some('C'),
 
 			..Default::default()
@@ -667,8 +687,8 @@ fn message_definition() -> ActionDefinition {
 			allow_hat: Some(true),
 			broadcast: Some(false),
 			allow_unknown: Some(false),
-			requires_acceptance: Some(false),
 			approvable: Some(true),
+			never_held: Some(true),
 			requires_subscription: Some(true), // When subject is present, requires subscription
 			ttl: None,
 			..Default::default()
@@ -758,7 +778,6 @@ fn repost_definition() -> ActionDefinition {
 			allow_hat: Some(true),
 			broadcast: Some(true),
 			allow_unknown: Some(false),
-			requires_acceptance: Some(false),
 			approvable: Some(true),
 			// Dual delivery: in addition to the repost's own audience (reposter's
 			// followers / target wall), deliver to the subject's owner (the
@@ -848,7 +867,6 @@ fn aprv_definition() -> ActionDefinition {
 		behavior: BehaviorFlags {
 			broadcast: Some(true),
 			allow_unknown: Some(false),
-			requires_acceptance: Some(false),
 			// On subscriber fan-out (parent=container) bundle the approved child
 			// as the `related` token so members accept it pre-approved.
 			deliver_subject: Some(true),
@@ -909,7 +927,6 @@ fn stat_definition() -> ActionDefinition {
 			broadcast: Some(true),
 			server_emitted: Some(true),
 			allow_unknown: Some(false),
-			requires_acceptance: Some(false),
 			ttl: None,
 			..Default::default()
 		},
@@ -1020,7 +1037,6 @@ fn idp_reg_definition() -> ActionDefinition {
 			broadcast: Some(false),
 			server_emitted: Some(true),
 			allow_unknown: Some(true),
-			requires_acceptance: Some(false),
 			ttl: None,
 			..Default::default()
 		},
@@ -1085,7 +1101,6 @@ fn pres_definition() -> ActionDefinition {
 		behavior: BehaviorFlags {
 			broadcast: Some(false),
 			allow_unknown: Some(true),
-			requires_acceptance: Some(false),
 			ephemeral: Some(true), // NOT persisted
 			ttl: Some(30),         // Short TTL for presence info
 			..Default::default()
@@ -1189,7 +1204,6 @@ fn subs_definition() -> ActionDefinition {
 		behavior: BehaviorFlags {
 			broadcast: Some(false),
 			allow_unknown: Some(true),          // Anyone can attempt to subscribe
-			requires_acceptance: Some(false),   // Auto-accept for open; moderated via hooks
 			requires_subscription: Some(false), // SUBS itself doesn't require subscription
 			..Default::default()
 		},
@@ -1315,7 +1329,6 @@ fn fileshare_definition() -> ActionDefinition {
 			broadcast: Some(false),
 			server_emitted: Some(true),
 			allow_unknown: Some(false),
-			requires_acceptance: Some(true),
 			..Default::default()
 		},
 		hooks: ActionHooks {
@@ -1443,7 +1456,6 @@ fn conv_definition() -> ActionDefinition {
 		behavior: BehaviorFlags {
 			broadcast: Some(false),
 			allow_unknown: Some(false),
-			requires_acceptance: Some(false),
 			requires_subscription: Some(false), // Creating CONV doesn't require subscription
 			default_flags: Some("rco".to_string()), // Default: closed, no reactions/comments on CONV itself
 			subscribable: Some(true),           // CONV can have SUBS pointing to it
@@ -1639,8 +1651,7 @@ fn invt_definition() -> ActionDefinition {
 		}),
 		behavior: BehaviorFlags {
 			broadcast: Some(false),
-			allow_unknown: Some(false),       // Only send to known profiles
-			requires_acceptance: Some(false), // Doesn't require user to accept INVT itself
+			allow_unknown: Some(false), // Only send to known profiles
 			// Note: Subscription check is done by on_create hook on sender side, not on receiver
 			requires_subscription: Some(false),
 			deliver_subject: Some(true), // Deliver the target action (CONV) with the invitation
@@ -1737,7 +1748,6 @@ fn prinvt_definition() -> ActionDefinition {
 			broadcast: Some(false),
 			server_emitted: Some(true),
 			allow_unknown: Some(false), // Only send to known connected users
-			requires_acceptance: Some(false),
 			..Default::default()
 		},
 		hooks: ActionHooks {
@@ -1792,7 +1802,6 @@ fn bdg_definition() -> ActionDefinition {
 			broadcast: Some(false),
 			server_emitted: Some(true),
 			allow_unknown: Some(true),
-			requires_acceptance: Some(false),
 			// Connected, never the tenant default: hidden badges must not list to followers
 			default_visibility: Some('C'),
 			..Default::default()
@@ -1973,7 +1982,6 @@ fn apkg_definition() -> ActionDefinition {
 		}),
 		behavior: BehaviorFlags {
 			broadcast: Some(false),
-			requires_acceptance: Some(false),
 			local_only: Some(true),
 			..Default::default()
 		},
@@ -2014,7 +2022,10 @@ mod tests {
 		// FSHR is the tempting omission: its content is `{contentType, fileName,
 		// fileTp}` — metadata, no prose — and the shared file's own `'F'` row
 		// already makes it findable by name.
-		assert_eq!(indexed, ["CMNT", "CONV", "MSG", "POST", "POST:LDOC"]);
+		assert_eq!(
+			indexed,
+			["CMNT", "CONV", "MSG", "POST", "POST:DOC", "POST:IMG", "POST:LDOC", "POST:VIDEO"]
+		);
 	}
 
 	/// FSHR:DEL carries no content (older senders' empty display fields still pass), while a

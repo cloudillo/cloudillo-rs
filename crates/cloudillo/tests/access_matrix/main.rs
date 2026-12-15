@@ -4391,6 +4391,51 @@ async fn deduped_variant_fetch_ok() {
 	assert!(!st.is_success(), "stranger variant fetch: {st}");
 }
 
+/// AC-303/306/307: a media post (POST:VIDEO/IMG/DOC) with an attachment the owner holds is
+/// created; without one it is refused (AC-257/304/305). A follower posting alice's attachment is
+/// refused (AC-308). The fixture runs no scheduler: this asserts on the handler's answer.
+#[tokio::test]
+async fn media_post_with_attachment() {
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let post = |s: &'static subjects::Subject, sub: &str, file_id: &str| {
+		let body = serde_json::json!({ "type": "POST", "subType": sub, "attachments": [file_id] });
+		call(
+			&fx.api,
+			req(ALICE, Method::POST, "/api/actions", bearer(s), Body::from(body.to_string())),
+		)
+	};
+	let owner = fx.subject("owner@alice");
+	for (row, sub) in [("AC-303", "VIDEO"), ("AC-306", "IMG"), ("AC-307", "DOC")] {
+		let key = format!("{}-{}", row.to_lowercase().replace('-', ""), sub.to_lowercase());
+		seed_blob(fx, alice, &key, &format!("zqm-{key}"), None, None, None).await;
+		let (st, b) = post(owner, sub, &format!("f1~zqm-{key}")).await;
+		assert!(st.is_success(), "{row}: POST:{sub} with an attachment → {st} {b}");
+	}
+	let (st, b) = post(fx.subject("follower@alice.test"), "IMG", "f1~zqm-ac306-img").await;
+	assert!(!st.is_success(), "AC-308: follower POST:IMG with alice's attachment → {st} {b}");
+	// Denied subjects, and a credential carrying alice's id_tag without being the tenant.
+	let rows = [
+		("AC-309", "stranger@alice.test", "IMG", "ac306-img"),
+		("AC-310", "anon@alice.test", "IMG", "ac306-img"),
+		("AC-311", "idp-key@alice", "IMG", "ac306-img"),
+		("AC-312", "stranger@alice.test", "VIDEO", "ac303-video"),
+		("AC-313", "anon@alice.test", "VIDEO", "ac303-video"),
+		("AC-314", "idp-key@alice", "VIDEO", "ac303-video"),
+		("AC-315", "stranger@alice.test", "DOC", "ac307-doc"),
+		("AC-316", "anon@alice.test", "DOC", "ac307-doc"),
+		("AC-317", "idp-key@alice", "DOC", "ac307-doc"),
+	];
+	for (row, name, sub, key) in rows {
+		let (st, b) = post(fx.subject(name), sub, &format!("f1~zqm-{key}")).await;
+		assert!(
+			matches!(st, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+			"{row}: {name} POST:{sub} with alice's attachment → {st} {b}"
+		);
+	}
+}
+
 /// Attachments: only a BLOB attaches, and the stored action names its content id even when the
 /// client sent an entry id. The fixture runs no scheduler, so `ActionCreatorTask` never signs:
 /// this asserts on what the handler stores (a draft, so nothing is queued at all).
@@ -6813,12 +6858,14 @@ async fn invt_del_by_original_inviter() {
 	assert!(st.is_success(), "AC-109: the original inviter revokes: {st} {b}");
 }
 
-/// AC-121: a draft's subtype is fixed at creation. `post_action` gates on it and neither publish
-/// path re-checks, so a PATCH must not swap it. Only the draft's issuer edits it, and a draft is
-/// issued as the tenant, so the tenant account is the one caller that reaches the check; a
-/// member's PATCH of a draft it posted on the community is refused before it.
+/// AC-121: a draft's final shape passes every create gate again on publish, and on PATCH once
+/// scheduled (its `DraftPublishTask` runs with no acting user), so its subtype stays editable.
+/// Only the draft's issuer edits it, and a draft is issued as the tenant, so the tenant account
+/// is the one caller that reaches those checks; a member's PATCH of a community draft is refused.
+/// The outbound checks `create_action_as` runs on top (REPOST rules, subscription, flags, hat)
+/// re-run on a draft too (AC-318, `gate_draft`).
 #[tokio::test]
-async fn draft_subtype_is_frozen() {
+async fn draft_is_regated_on_publish() {
 	let _g = FIXTURE_LOCK.write().await;
 	let fx = setup().await;
 	let club = fx.tenants.club.tn_id;
@@ -6837,7 +6884,18 @@ async fn draft_subtype_is_frozen() {
 	let send = |n: &str, m: Method, uri: String, v: serde_json::Value| {
 		call(&fx.api, req(CLUB, m, &uri, bearer(fx.subject(n)), Body::from(v.to_string())))
 	};
+	// (status, subtype) of a row; the subtype may be stored embedded in `type`.
+	let row_of = |id: String| async move {
+		let a = fx.app.meta_adapter.get_action(club, &id).await.unwrap().expect("draft");
+		let typ = a.typ.split_once(':').map(|(_, sub)| sub.to_owned());
+		(a.status.map(String::from), a.sub_typ.map(String::from).or(typ))
+	};
 	let conn_del = serde_json::json!({ "type": "CONN:DEL", "audienceTag": target });
+	let post = serde_json::json!({ "type": "POST", "subType": "TEXT", "content": "zqm regate" });
+	let later = || {
+		let at = cloudillo::types::Timestamp::from_now(86400).to_iso_string();
+		serde_json::json!({ "publishAt": at })
+	};
 
 	let n = "m-moderator@club.test";
 	let id = draft(n, conn_del.clone()).await;
@@ -6845,37 +6903,182 @@ async fn draft_subtype_is_frozen() {
 	let (st, b) = send(n, Method::PATCH, format!("/api/actions/{id}"), patch).await;
 	assert!(st.is_client_error(), "{n} PATCHes the draft it posted: {st} {b}");
 
-	let subject = format!("@{CLUB}");
-	let invt_del =
-		serde_json::json!({ "type": "INVT:DEL", "subject": subject, "audienceTag": target });
 	let n = "owner@club";
+	// Auto-save drafted TEXT, then an image was attached: the subtype follows, publish re-gates.
+	seed_blob(fx, club, "regate-img", "zqm-regate-img", None, None, None).await;
+	let img = "f1~zqm-regate-img";
+	let id = draft(n, post.clone()).await;
+	let uri = format!("/api/actions/{id}");
+	let patch = serde_json::json!({ "subType": "IMG", "attachments": [img] });
+	let (st, b) = send(n, Method::PATCH, uri, patch).await;
+	assert!(st.is_success(), "{n} re-subtypes its TEXT draft to IMG: {st} {b}");
+	let (st, b) =
+		send(n, Method::POST, format!("/api/actions/{id}/publish"), serde_json::json!({})).await;
+	assert!(st.is_success(), "{n} publishes its IMG draft: {st} {b}");
+	assert_eq!(row_of(id).await.1.as_deref(), Some("IMG"), "published subtype");
+
+	// Publish re-runs the shape check: an IMG draft whose attachment was PATCHed away would
+	// sign a token every peer refuses.
+	let body = serde_json::json!({ "type": "POST", "subType": "IMG", "attachments": [img] });
+	let id = draft(n, body).await;
+	let uri = format!("/api/actions/{id}");
+	let (st, b) = send(n, Method::PATCH, uri, serde_json::json!({ "attachments": [] })).await;
+	assert!(st.is_success(), "{n} drops the attachment of its IMG draft: {st} {b}");
+	let (st, b) =
+		send(n, Method::POST, format!("/api/actions/{id}/publish"), serde_json::json!({})).await;
+	assert_eq!(st, StatusCode::BAD_REQUEST, "{n} publishes an IMG draft with no attachment: {b}");
+
+	// A subtype embedded in `type` cannot be contradicted.
+	let invt_del = serde_json::json!({ "type": "INVT:DEL", "subject": format!("@{CLUB}"),
+		"audienceTag": target });
 	for (body, to) in [(conn_del, "UPD"), (invt_del, "")] {
 		let id = draft(n, body).await;
-		let sub_typ = || async {
-			let a = fx.app.meta_adapter.get_action(club, &id).await.unwrap().expect("draft");
-			// The subtype may be stored embedded in `type`.
-			let typ = a.typ.split_once(':').map(|(_, sub)| sub.to_owned());
-			a.sub_typ.map(String::from).or(typ)
-		};
 		let uri = format!("/api/actions/{id}");
 		let (st, b) =
 			send(n, Method::PATCH, uri.clone(), serde_json::json!({ "subType": to })).await;
-		assert_eq!(st, StatusCode::BAD_REQUEST, "{n} re-subtypes its draft to {to:?}: {b}");
-		assert_eq!(sub_typ().await.as_deref(), Some("DEL"), "the subtype changed to {to:?}");
-		// The same value stays a no-op.
-		let (st, b) = send(n, Method::PATCH, uri, serde_json::json!({ "subType": "DEL" })).await;
+		assert_eq!(st, StatusCode::BAD_REQUEST, "{n} re-subtypes its DEL draft to {to:?}: {b}");
+		assert_eq!(row_of(id.clone()).await.1.as_deref(), Some("DEL"), "the subtype changed");
+		let (st, b) =
+			send(n, Method::PATCH, uri.clone(), serde_json::json!({ "subType": "DEL" })).await;
 		assert!(st.is_success(), "{n} re-sends its own subtype: {st} {b}");
 		// A null publishAt would store a NULL created_at and break every read of the draft.
-		let null_at = serde_json::json!({ "publishAt": null });
-		let (st, b) = send(n, Method::PATCH, format!("/api/actions/{id}"), null_at).await;
+		let (st, b) = send(n, Method::PATCH, uri, serde_json::json!({ "publishAt": null })).await;
 		assert_eq!(st, StatusCode::BAD_REQUEST, "{n} clears publishAt: {b}");
-		assert!(sub_typ().await.is_some(), "the draft no longer reads");
-		let at = cloudillo::types::Timestamp::from_now(86400).to_iso_string();
-		let v = serde_json::json!({ "publishAt": at });
-		let (st, b) = send(n, Method::POST, format!("/api/actions/{id}/publish"), v).await;
-		assert!(st.is_success(), "{n} publishes its draft: {st} {b}");
-		assert_eq!(sub_typ().await.as_deref(), Some("DEL"), "published a new subtype");
+		assert!(row_of(id).await.1.is_some(), "the draft no longer reads");
 	}
+
+	// A draft re-subtyped to something `post_action` refuses is refused at publish too.
+	let id = draft(n, post.clone()).await;
+	let uri = format!("/api/actions/{id}");
+	let (st, b) = send(n, Method::PATCH, uri, serde_json::json!({ "subType": "ZQM" })).await;
+	assert!(st.is_success(), "{n} re-subtypes its draft while unscheduled: {st} {b}");
+	for body in [serde_json::json!({}), later()] {
+		let (st, b) = send(n, Method::POST, format!("/api/actions/{id}/publish"), body).await;
+		assert!(st.is_client_error(), "{n} publishes an unknown subtype: {st} {b}");
+		assert_eq!(row_of(id.clone()).await.0.as_deref(), Some("R"), "no longer a draft");
+	}
+
+	// Once scheduled, the PATCH itself is the last gate before the task signs it.
+	let id = draft(n, post.clone()).await;
+	let (st, b) = send(n, Method::POST, format!("/api/actions/{id}/publish"), later()).await;
+	assert!(st.is_success(), "{n} schedules its draft: {st} {b}");
+	let uri = format!("/api/actions/{id}");
+	let (st, b) =
+		send(n, Method::PATCH, uri.clone(), serde_json::json!({ "subType": "ZQM" })).await;
+	assert!(st.is_client_error(), "{n} re-subtypes its scheduled draft: {st} {b}");
+	let (status, sub) = row_of(id.clone()).await;
+	assert_eq!((status.as_deref(), sub.as_deref()), (Some("S"), Some("TEXT")), "the row changed");
+
+	// A member below the issuer cannot PATCH the tenant's scheduled draft.
+	let member = "m-contributor@club.test";
+	let (st, b) =
+		send(member, Method::PATCH, uri.clone(), serde_json::json!({ "content": "zqm hijack" }))
+			.await;
+	assert!(st.is_client_error(), "{member} PATCHes the tenant's scheduled draft: {st} {b}");
+
+	// An accepted PATCH re-enqueues the task with the gated shape: the task signs what it
+	// carries, never a re-read of the row.
+	let edited = "zqm regate edited";
+	let (st, b) =
+		send(n, Method::PATCH, uri.clone(), serde_json::json!({ "content": edited })).await;
+	assert!(st.is_success(), "{n} edits its scheduled draft: {st} {b}");
+	let a_id = id.trim_start_matches('@');
+	let key = format!("draft:{club},{a_id}");
+	let task = fx.app.meta_adapter.find_task_by_key(&key).await.unwrap().expect("draft task");
+	assert!(task.input.contains(edited), "the queued task lost the edit: {}", task.input);
+
+	// Two concurrent autosaves of different fields run one after the other (the draft lock):
+	// both land, and the queued task carries both.
+	let (first, second) = tokio::join!(
+		send(n, Method::PATCH, uri.clone(), serde_json::json!({ "content": "zqm join content" })),
+		send(
+			n,
+			Method::PATCH,
+			uri.clone(),
+			serde_json::json!({ "extra": { "zqm": "zqm join x" } })
+		),
+	);
+	assert!(
+		first.0.is_success() && second.0.is_success(),
+		"concurrent PATCHes: {first:?} {second:?}"
+	);
+	let task = fx.app.meta_adapter.find_task_by_key(&key).await.unwrap().expect("draft task");
+	for edit in ["zqm join content", "zqm join x"] {
+		assert!(task.input.contains(edit), "the queued task lost {edit}: {}", task.input);
+	}
+
+	// AC-318: the outbound checks of `create_action_as` re-run on a draft too. A REPOST draft of a
+	// post made non-public since: a scheduled one is refused at PATCH, an unscheduled one at
+	// publish (and stays a draft).
+	let original = "a1~zqm-regate-rp-orig";
+	let orig = cloudillo::meta_adapter::Action {
+		visibility: Some('P'),
+		content: Some(r#""zqm public original""#),
+		..row(original, "POST", "zqm-rp-author.test")
+	};
+	seed_row(fx, club, &orig, None).await;
+	let rp = serde_json::json!({ "type": "REPOST", "subject": original, "audienceTag": CLUB });
+	let scheduled = draft(n, rp.clone()).await;
+	let (st, b) = send(n, Method::POST, format!("/api/actions/{scheduled}/publish"), later()).await;
+	assert!(st.is_success(), "AC-318: {n} schedules its REPOST draft: {st} {b}");
+	let unscheduled = draft(n, rp).await;
+	let private = cloudillo_types::meta_adapter::UpdateActionDataOptions {
+		visibility: Patch::Value('F'),
+		..Default::default()
+	};
+	fx.app.meta_adapter.update_action_data(club, original, &private).await.unwrap();
+	let x = serde_json::json!({ "extra": { "zqm": 1 } });
+	let (st, b) = send(n, Method::PATCH, format!("/api/actions/{scheduled}"), x.clone()).await;
+	assert_eq!(st, StatusCode::BAD_REQUEST, "AC-318: PATCH of a scheduled non-public REPOST: {b}");
+	let (st, b) = send(n, Method::PATCH, format!("/api/actions/{unscheduled}"), x).await;
+	assert!(st.is_success(), "AC-318: PATCH of an unscheduled draft is not gated: {st} {b}");
+	let uri_p = format!("/api/actions/{unscheduled}/publish");
+	let (st, b) = send(n, Method::POST, uri_p, serde_json::json!({})).await;
+	assert_eq!(st, StatusCode::BAD_REQUEST, "AC-318: publish of a non-public REPOST: {b}");
+	assert_eq!(row_of(unscheduled).await.0.as_deref(), Some("R"), "no longer a draft");
+	fx.app.meta_adapter.delete_action(club, original).await.ok();
+
+	// A scheduled row whose shape no longer passes (an edit that raced the publish) goes back
+	// to 'R' when re-publish refuses it, so its queued task no-ops.
+	let id = draft(n, post).await;
+	let (st, b) = send(n, Method::POST, format!("/api/actions/{id}/publish"), later()).await;
+	assert!(st.is_success(), "{n} schedules its draft: {st} {b}");
+	let raced = cloudillo_types::meta_adapter::UpdateActionDataOptions {
+		sub_typ: Patch::Value("ZQM".into()),
+		..Default::default()
+	};
+	fx.app.meta_adapter.update_action_data(club, &id, &raced).await.unwrap();
+	let (st, b) = send(n, Method::POST, format!("/api/actions/{id}/publish"), later()).await;
+	assert!(st.is_client_error(), "{n} re-publishes a scheduled unknown subtype: {st} {b}");
+	assert_eq!(row_of(id).await.0.as_deref(), Some("R"), "still scheduled");
+
+	// A scoped `apkg:publish` key carries alice's id_tag, so it passes the issuer check: the
+	// gate on the scheduled PATCH is what refuses it.
+	let send_a = |who: &str, method: Method, uri: String, v: serde_json::Value| {
+		call(&fx.api, req(ALICE, method, &uri, bearer(fx.subject(who)), Body::from(v.to_string())))
+	};
+	let owner = "owner@alice";
+	let body = serde_json::json!({ "type": "POST", "subType": "TEXT", "content": "zqm apkg",
+		"draft": true });
+	let (st, b) = send_a(owner, Method::POST, "/api/actions".into(), body).await;
+	assert!(st.is_success(), "{owner} drafts: {st} {b}");
+	let id = find_str(&b, "id").expect("draft id");
+	let (st, b) = send_a(owner, Method::POST, format!("/api/actions/{id}/publish"), later()).await;
+	assert!(st.is_success(), "{owner} schedules its draft: {st} {b}");
+	let apkg = "apkg-publish@alice";
+	let patch = serde_json::json!({ "content": "zqm apkg hijack" });
+	let (st, b) = send_a(apkg, Method::PATCH, format!("/api/actions/{id}"), patch).await;
+	assert!(st.is_client_error(), "{apkg} PATCHes a scheduled POST draft: {st} {b}");
+	// Credentials that carry alice's id_tag without being alice are refused too, and the queued
+	// task keeps the shape the owner scheduled.
+	for who in ["sharelink-w@alice", "idp-mgmt@alice"] {
+		let patch = serde_json::json!({ "content": "zqm apkg hijack" });
+		let (st, b) = send_a(who, Method::PATCH, format!("/api/actions/{id}"), patch).await;
+		assert!(st.is_client_error(), "{who} PATCHes a scheduled POST draft: {st} {b}");
+	}
+	let key = format!("draft:{},{}", fx.tenants.alice.tn_id, id.trim_start_matches('@'));
+	let task = fx.app.meta_adapter.find_task_by_key(&key).await.unwrap().expect("draft task");
+	assert!(!task.input.contains("hijack"), "the queued task took a hijack: {}", task.input);
 }
 
 /// The listed level of `file_id` on alice for `s` (`GET /api/files?contentId=`): `None` = unlisted.
@@ -7749,6 +7952,15 @@ async fn community_group_gates() {
 			call_as(who, Method::GET, "/api/actions?type=SUBS&status=confirmation".into()).await;
 		assert!(st.is_success(), "{id}: {who} knock list → {st} {b}");
 		assert_eq!(b.to_string().contains(knock), present, "{id}: {who} knock list {b}");
+	}
+	// The knock reads by id for whoever may resolve it (the group moderator), not for another
+	// member below moderator (`may_see_pending`).
+	for (id, who, ok) in [
+		("AC-301", "m-contributor@club.test", true),
+		("AC-302", "m-follower@club.test", false),
+	] {
+		let (st, b) = call_as(who, Method::GET, format!("/api/actions/{knock}")).await;
+		assert_eq!(st.is_success(), ok, "{id}: {who} GET knock → {st} {b}");
 	}
 	// A share link or an `idp_` key neither accepts nor rejects the knock.
 	for (id, who) in [

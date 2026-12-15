@@ -1069,9 +1069,12 @@ pub const AC: &[Row] = &[
 	("AC-254", "owner@alice", "", POST_XYZ, "422"),
 	// Refused earlier: share-link scope does not permit `/api/actions`.
 	("AC-255", "sharelink-w@alice", "", POST_XYZ, "Deny"),
-	// The subtypes the client sends are listed (MSG:TEXT, POST:VIDEO).
+	// The subtypes the client sends are listed (MSG:TEXT, POST:IMG/VIDEO/DOC). A media post
+	// without an attachment is refused; with one it is created (`media_post_with_attachment`).
 	("AC-256", "owner@alice", "container-p-tenant-active@alice", MSG_TEXT, "Allow"),
-	("AC-257", "owner@alice", "", POST_VIDEO, "Allow"),
+	("AC-257", "owner@alice", "", POST_VIDEO, "400"),
+	("AC-304", "owner@alice", "", POST_IMG, "400"),
+	("AC-305", "owner@alice", "", POST_DOC, "400"),
 	// Stars live on the reader's home node: the owner only, even on actions it does not
 	// store (a community post starred from the community feed); every other caller is 403.
 	("AC-262", "owner@alice", "post-d-tenant-active@alice", ACT_STAR, "Allow"),
@@ -1224,6 +1227,10 @@ const MSG_TEXT: Route = Call(
 );
 const POST_VIDEO: Route =
 	Call("POST", "/api/actions", r#"{"type":"POST","subType":"VIDEO","content":"zqm"}"#);
+const POST_IMG: Route =
+	Call("POST", "/api/actions", r#"{"type":"POST","subType":"IMG","content":"zqm"}"#);
+const POST_DOC: Route =
+	Call("POST", "/api/actions", r#"{"type":"POST","subType":"DOC","content":"zqm"}"#);
 const IDP_REG_POST: Route = Call(
 	"POST",
 	"/api/actions",

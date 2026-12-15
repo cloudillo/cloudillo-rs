@@ -30,6 +30,7 @@ use crate::{
 	dsl::DslEngine,
 	filter::filter_actions_by_visibility,
 	helpers,
+	perm::may_see_pending,
 	prelude::*,
 	process::{check_supported, token_supported},
 	task::{self, ActionVerifierTask, CreateAction},
@@ -238,19 +239,24 @@ pub(crate) async fn list_actions_for(
 	if opts.include_subject == Some(true) {
 		let enterable = opts.enterable_channels.as_deref();
 		let hidden_hat = opts.exclude_hat_tag.as_deref();
-		let subjects: Vec<_> = filtered
+		let candidates: Vec<_> = filtered
 			.iter_mut()
 			.filter_map(|a| a.subject_action.take().map(|s| *s))
 			.filter(|s| {
 				let status = s.status.as_deref().unwrap_or("A");
 				meta_adapter::VISIBLE_ACTION_STATUSES.contains(&status)
-					&& (status != "C"
-						|| is_tenant || is_moderator
-						|| (is_authenticated && *s.issuer.id_tag == *subject_id_tag))
 					&& s.channel.as_ref().is_none_or(|c| enterable.is_none_or(|e| e.contains(c)))
 					&& s.hat.as_ref().is_none_or(|h| hidden_hat != Some(&*h.id_tag))
 			})
 			.collect();
+		// A held subject: the same rule as `GET /api/actions/{id}`.
+		let mut subjects = Vec::with_capacity(candidates.len());
+		let knocks = &mut std::collections::HashMap::new();
+		for s in candidates {
+			if may_see_pending(app, tn_id, &viewer, &s, knocks).await? {
+				subjects.push(s);
+			}
+		}
 		let subjects = if is_leader {
 			subjects
 		} else {
@@ -660,7 +666,7 @@ pub async fn post_action(
 	Auth(auth): Auth,
 	JsonBody(req): JsonBody<CreateActionRequest>,
 ) -> ClResult<axum::response::Response> {
-	let mut action = CreateAction {
+	let action = CreateAction {
 		visibility: req.visibility,
 		flags: req.flags,
 		x: req.extra,
@@ -672,6 +678,41 @@ pub async fn post_action(
 		via: auth.api_key.as_ref().map(|_| "api".into()),
 		..req.action
 	};
+	let (action, ephemeral) = gate_create(&app, tn_id, &auth, &id_tag, action).await?;
+
+	// Issued as the tenant, posted by `auth.id_tag` — on a community tenant those differ, and the
+	// attachment visibility upgrade needs the member, not the community.
+	let action_id = task::create_action_as(&app, tn_id, &id_tag, &auth.id_tag, action).await?;
+	debug!("actionId {:?}", &action_id);
+	if ephemeral {
+		let response = ApiResponse::new(serde_json::json!({ "id": action_id }));
+		return Ok((StatusCode::ACCEPTED, Json(response)).into_response());
+	}
+
+	// `get_action`, not a viewer-less `list_actions`: the list's draft guard hides the caller's
+	// own fresh draft ('R') when no viewer is named.
+	let mut created =
+		app.meta_adapter.get_action(tn_id, &action_id).await?.ok_or(Error::NotFound)?;
+	if !cloudillo_core::abac::is_tenant_self(&auth, &id_tag) {
+		strip_private(&mut created);
+	}
+
+	let response = ApiResponse::new(created);
+
+	Ok((StatusCode::CREATED, Json(response)).into_response())
+}
+
+/// Every gate an action passes before it is signed as the tenant: run on create, and through
+/// [`gate_draft`] on draft publish and on a PATCH to a scheduled draft — a draft's final shape is
+/// what gets signed. The outbound checks of `create_action_as` follow on either path.
+/// Returns the action as `before_create` hooks left it, and whether its type is ephemeral.
+async fn gate_create(
+	app: &App,
+	tn_id: TnId,
+	auth: &cloudillo_types::auth_adapter::AuthCtx,
+	id_tag: &str,
+	mut action: CreateAction,
+) -> ClResult<(CreateAction, bool)> {
 	// Defense-in-depth: apkg:publish scoped keys can only create APKG actions
 	if let Some(ref scope) = auth.scope
 		&& scope.as_ref() == "apkg:publish"
@@ -707,7 +748,7 @@ pub async fn post_action(
 		let listed = channel.as_deref().is_some_and(|ch| {
 			set.post_channels
 				.iter()
-				.any(|room| *cloudillo_core::channels::absolute_channel(&id_tag, room) == *ch)
+				.any(|room| *cloudillo_core::channels::absolute_channel(id_tag, room) == *ch)
 		});
 		if typ != "MSG" || !listed {
 			return Err(Error::PermissionDenied);
@@ -767,7 +808,25 @@ pub async fn post_action(
 		&& (parent_id.starts_with('@')
 			|| app.meta_adapter.get_action_type(tn_id, parent_id).await?.is_some())
 	{
-		crate::perm::check_action_read(&app, tn_id, parent_id, &auth, &id_tag).await?;
+		crate::perm::check_action_read(app, tn_id, parent_id, auth, id_tag).await?;
+	}
+	// A held ('C') action subject (a REACT's, a REPOST's) is as hidden as a held parent. Only the
+	// hold is checked: a subject the actor cannot read yet (a CONV a SUBS joins) stays allowed.
+	if let Some(subject_id) = action.subject.as_deref()
+		&& matches!(
+			crate::subject_ref::parse_subject_ref(subject_id),
+			Some(crate::subject_ref::SubjectRef::Action(_))
+		) && let Some(subject) = app.meta_adapter.get_action(tn_id, subject_id).await?
+		&& !may_see_pending(
+			app,
+			tn_id,
+			&cloudillo_core::channels::viewer_flags(Some(auth), id_tag),
+			&subject,
+			&mut std::collections::HashMap::new(),
+		)
+		.await?
+	{
+		return Err(Error::NotFound);
 	}
 
 	// Role-hierarchy guard on community member removal (CONN:DEL). The authoritative
@@ -777,7 +836,7 @@ pub async fn post_action(
 	if typ == "CONN"
 		&& sub_typ.as_deref() == Some("DEL")
 		&& let Some(ref audience_tag) = action.audience_tag
-		&& audience_tag.as_ref() != id_tag.as_ref()
+		&& &**audience_tag != id_tag
 	{
 		let tenant = app.meta_adapter.read_tenant(tn_id).await?;
 		if tenant.typ == meta_adapter::ProfileType::Community {
@@ -814,16 +873,16 @@ pub async fn post_action(
 		helpers::check_subject_field(subject)?;
 	}
 	if let Some(file_ids) = action.attachments.as_mut() {
-		check_attachments(&app, tn_id, &auth, &id_tag, file_ids).await?;
+		check_attachments(app, tn_id, auth, id_tag, file_ids).await?;
 	}
 
 	// Type-specific pre-store gates (`before_create`): `on_create` runs after the row is stored
 	// at 'A' and has no acting user, so a denial there could not prevent the row.
 	let action = crate::hooks::run_before_create(
-		&app,
+		app,
 		crate::hooks::BeforeCreate {
 			tn_id,
-			tenant_tag: id_tag.clone(),
+			tenant_tag: id_tag.into(),
 			actor: auth.id_tag.clone(),
 			actor_roles: auth.roles.clone(),
 			typ,
@@ -832,27 +891,24 @@ pub async fn post_action(
 		},
 	)
 	.await?;
+	// Shape check last, on what the hooks returned: a PATCHed draft re-gated on publish must not
+	// sign a token every peer would refuse (e.g. a POST:IMG left without an attachment).
+	crate::task::validate_shape(dsl, &action)?;
+	Ok((action, ephemeral))
+}
 
-	// Issued as the tenant, posted by `auth.id_tag` — on a community tenant those differ, and the
-	// attachment visibility upgrade needs the member, not the community.
-	let action_id = task::create_action_as(&app, tn_id, &id_tag, &auth.id_tag, action).await?;
-	debug!("actionId {:?}", &action_id);
-	if ephemeral {
-		let response = ApiResponse::new(serde_json::json!({ "id": action_id }));
-		return Ok((StatusCode::ACCEPTED, Json(response)).into_response());
-	}
-
-	// `get_action`, not a viewer-less `list_actions`: the list's draft guard hides the caller's
-	// own fresh draft ('R') when no viewer is named.
-	let mut created =
-		app.meta_adapter.get_action(tn_id, &action_id).await?.ok_or(Error::NotFound)?;
-	if !cloudillo_core::abac::is_tenant_self(&auth, &id_tag) {
-		strip_private(&mut created);
-	}
-
-	let response = ApiResponse::new(created);
-
-	Ok((StatusCode::CREATED, Json(response)).into_response())
+/// [`gate_create`] plus the outbound checks `create_action_as` runs: a draft is signed by
+/// `ActionCreatorTask` directly, so a re-gated draft would skip them otherwise.
+async fn gate_draft(
+	app: &App,
+	tn_id: TnId,
+	auth: &cloudillo_types::auth_adapter::AuthCtx,
+	id_tag: &str,
+	action: CreateAction,
+) -> ClResult<(CreateAction, bool)> {
+	let (action, ephemeral) = gate_create(app, tn_id, auth, id_tag, action).await?;
+	task::check_outbound(app, tn_id, id_tag, &auth.id_tag, &action).await?;
+	Ok((action, ephemeral))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1042,9 +1098,25 @@ pub async fn get_action_by_id(
 ) -> ClResult<(StatusCode, Json<ApiResponse<meta_adapter::ActionView>>)> {
 	let viewer = maybe_auth.as_ref().and_then(|a| own_viewer(a, &tenant_id_tag));
 	let action = app.meta_adapter.get_action_for_viewer(tn_id, &action_id, viewer).await?;
-	let is_account = maybe_auth
-		.as_ref()
-		.is_some_and(|a| cloudillo_core::abac::is_tenant_self(a, &tenant_id_tag));
+	let flags = cloudillo_core::channels::viewer_flags(maybe_auth.as_ref(), &tenant_id_tag);
+	let is_account = flags.is_tenant;
+
+	let action = match action {
+		Some(mut a) => {
+			// Held for moderation ('C'): `may_see_pending`. An embedded held subject too.
+			let knocks = &mut std::collections::HashMap::new();
+			if !may_see_pending(&app, tn_id, &flags, &a, knocks).await? {
+				return Err(Error::NotFound);
+			}
+			if let Some(sub) = a.subject_action.as_deref()
+				&& !may_see_pending(&app, tn_id, &flags, sub, knocks).await?
+			{
+				a.subject_action = None;
+			}
+			Some(a)
+		}
+		None => None,
+	};
 
 	match action {
 		Some(a)
@@ -1209,6 +1281,18 @@ pub async fn post_action_accept(
 		return Ok(StatusCode::NO_CONTENT);
 	}
 
+	let is_approvable = dsl
+		.definition_for(&action.typ, action.sub_typ.as_deref())
+		.is_some_and(|d| d.behavior.approvable.unwrap_or(false));
+
+	// A held approvable action's attachments were kept owner-only: widen them to its audience
+	// (`pending`, so the row is at 'C'). Before the status write, so a failure leaves it at 'C'.
+	if is_approvable && action.visibility.is_some() {
+		app.meta_adapter
+			.set_managed_entries_visibility(tn_id, &action_id, action.visibility)
+			.await?;
+	}
+
 	// Update action status to 'A' (Accepted)
 	let update_opts = cloudillo_types::meta_adapter::UpdateActionDataOptions {
 		status: cloudillo_types::types::Patch::Value(crate::status::ACTIVE),
@@ -1220,12 +1304,23 @@ pub async fn post_action_accept(
 		warn!(action_id = %action_id, error = %e, "failed to mark notifications read on accept");
 	}
 	cloudillo_core::search_index_action(&app, tn_id, &action_id);
+	// A held REPOST ran no `on_receive` hook: its repost count of our post moves now.
+	if &*action.typ == "REPOST"
+		&& let Some(subject_id) = action.subject.as_deref()
+		&& let Some(subject) = app.meta_adapter.get_action(tn_id, subject_id).await?
+		&& crate::native_hooks::ownership::owns_subject(&subject, &id_tag)
+	{
+		crate::native_hooks::repost::refresh_repost_stat(
+			&app,
+			tn_id,
+			&id_tag,
+			subject_id,
+			crate::post_store::Effects::ALL,
+		)
+		.await?;
+	}
 
 	// If action type is approvable, create APRV action to signal approval to the issuer
-	let is_approvable = dsl
-		.definition_for(&action.typ, action.sub_typ.as_deref())
-		.is_some_and(|d| d.behavior.approvable.unwrap_or(false));
-
 	if is_approvable {
 		// Create APRV action with:
 		// - audience = action.issuer_tag (original sender receives the approval)
@@ -1367,6 +1462,15 @@ pub async fn post_action_reject(
 		}
 	}
 
+	// A rejected approvable action's attachments go back to owner-only (an active one had them
+	// at its audience). Only this action's managed entries: another sharing the content keeps its.
+	if dsl
+		.definition_for(&action.typ, action.sub_typ.as_deref())
+		.is_some_and(|d| d.behavior.approvable.unwrap_or(false))
+	{
+		app.meta_adapter.set_managed_entries_visibility(tn_id, &action_id, None).await?;
+	}
+
 	let update_opts = cloudillo_types::meta_adapter::UpdateActionDataOptions {
 		status: cloudillo_types::types::Patch::Value(crate::status::REJECTED),
 		..Default::default()
@@ -1402,7 +1506,8 @@ pub async fn post_action_reject(
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchActionRequest {
-	/// Must equal the stored subtype (`null` = none); it cannot change on a draft.
+	/// Editable (`null` = none): a draft is re-gated as a whole on publish, and on PATCH once
+	/// scheduled. Must match a subtype embedded in the stored `type` (`CONN:DEL`).
 	#[serde(default, rename = "subType")]
 	pub sub_typ: cloudillo_types::types::Patch<Box<str>>,
 	/// Not clearable through PATCH (`null` = no change).
@@ -1444,7 +1549,9 @@ pub async fn patch_action(
 		return Err(Error::ValidationError("Only draft actions can be updated".into()));
 	}
 
-	// Verify the action exists and is a draft/scheduled owned by this user
+	// Verify the action exists and is a draft/scheduled owned by this user. Read, gate, write and
+	// re-enqueue under the draft lock: the status checked is the status written over.
+	let _draft = task::DRAFT_LOCK.lock().await;
 	let action = app.meta_adapter.get_action(tn_id, &action_id).await?.ok_or(Error::NotFound)?;
 	if !matches!(action.status.as_deref(), Some("R" | "S")) {
 		return Err(Error::ValidationError("Only draft actions can be updated".into()));
@@ -1452,14 +1559,12 @@ pub async fn patch_action(
 	if action.issuer.id_tag.as_ref() != auth.id_tag.as_ref() {
 		return Err(Error::PermissionDenied);
 	}
-	// post_action gated on the subtype; changing it here would bypass those gates on publish.
-	// The stored subtype may ride embedded in `type` (`CONN:DEL`), as `post_action` accepts.
-	let stored_sub = action
-		.sub_typ
-		.clone()
-		.or(helpers::extract_type_and_subtype(&action.typ).1.map(Into::into));
-	if !req.sub_typ.is_undefined() && req.sub_typ.value() != stored_sub.as_ref() {
-		return Err(Error::ValidationError("subType cannot change on a draft".into()));
+	// A subtype embedded in `type` (`CONN:DEL`) is fixed: `post_action` refuses that conflict too.
+	if let Some(embedded) = helpers::extract_type_and_subtype(&action.typ).1
+		&& !req.sub_typ.is_undefined()
+		&& req.sub_typ.value().map(AsRef::as_ref) != Some(embedded.as_str())
+	{
+		return Err(Error::ValidationError("conflicting subtype in type and subType".into()));
 	}
 	// Same rule as create: only a root takes an explicit room, and it must be enterable.
 	// A null would clear the channel a reply inherited from its thread, so it is refused too.
@@ -1487,28 +1592,16 @@ pub async fn patch_action(
 	if let cloudillo_types::types::Patch::Value(file_ids) = &mut req.attachments {
 		check_attachments(&app, tn_id, &auth, &id_tag, file_ids).await?;
 	}
-
-	// Build update options
-	let content_str = req.content.as_ref().and_then(|v| serde_json::to_string(v).ok());
-	let attachments = std::mem::take(&mut req.attachments)
-		.map(|a| a.iter().map(AsRef::as_ref).collect::<Vec<&str>>().join(","));
-
-	let opts = meta_adapter::UpdateActionDataOptions {
-		content: match content_str {
-			Some(s) => cloudillo_types::types::Patch::Value(s),
-			None => cloudillo_types::types::Patch::Undefined,
-		},
-		attachments,
-		visibility: req.visibility,
-		flags: req.flags.clone(),
-		x: std::mem::take(&mut req.x),
-		// Scheduled-publish time is stored as `created_at` for actions in
-		// state R/S; this lets ComposePanel auto-save persist schedule edits
-		// without going through the publish endpoint.
-		// see actions.created_at: dual-purpose for status R/S — holds publish_at
-		created_at: req.publish_at.map(Into::into),
-		channel: req.channel,
-		..Default::default()
+	// A scheduled draft's `DraftPublishTask` runs with no acting user, so the edited shape is
+	// gated here (a failed gate leaves the row untouched), then written, then the task re-enqueued
+	// with it. The draft lock covers the window against the task's own publish.
+	let at = req.publish_at.value().copied().unwrap_or(action.created_at);
+	let mut merged = task::draft_to_create(&action);
+	let opts = apply_patch(req, &mut merged);
+	let gated = if action.status.as_deref() == Some("S") {
+		Some(gate_draft(&app, tn_id, &auth, &id_tag, merged).await?.0)
+	} else {
+		None
 	};
 
 	app.meta_adapter.update_action_data(tn_id, &action_id, &opts).await?;
@@ -1522,9 +1615,119 @@ pub async fn patch_action(
 		.get_action_for_viewer(tn_id, &action_id, own_viewer(&auth, &id_tag))
 		.await?
 		.ok_or(Error::NotFound)?;
+	if let Some(gated) = gated {
+		let row = task::draft_to_create(&updated);
+		let at = cloudillo_types::types::Timestamp::from(at);
+		let a_id = draft_a_id(&action_id)?;
+		// The queued task no longer matches the row: without a new one the draft never publishes.
+		if let Err(e) =
+			schedule_draft_publish(&app, tn_id, &id_tag, &auth.id_tag, a_id, gated, row, at).await
+		{
+			revert_to_draft(&app, tn_id, &action_id).await?;
+			return Err(e);
+		}
+	}
 
 	let response = ApiResponse::new(updated);
 	Ok((StatusCode::OK, Json(response)))
+}
+
+/// Apply `req` to the draft `base` (the shape the PATCH leaves) and return the matching row
+/// update. Destructured exhaustively: a field added to [`PatchActionRequest`] fails to compile
+/// until it is handled here.
+fn apply_patch(
+	req: PatchActionRequest,
+	base: &mut CreateAction,
+) -> meta_adapter::UpdateActionDataOptions {
+	let PatchActionRequest {
+		sub_typ,
+		content,
+		attachments,
+		visibility,
+		flags,
+		x,
+		publish_at,
+		channel,
+	} = req;
+	if let Some(v) = sub_typ.as_option() {
+		base.sub_typ = v.cloned();
+	}
+	let content_str = content.as_ref().and_then(|v| serde_json::to_string(v).ok());
+	if content.is_some() {
+		base.content = content;
+	}
+	if let Some(v) = attachments.as_option() {
+		base.attachments = v.cloned();
+	}
+	if let Some(v) = visibility.as_option() {
+		base.visibility = v.copied();
+	}
+	if let Some(v) = flags.as_option() {
+		base.flags = v.map(|f| f.as_str().into());
+	}
+	if let Some(v) = x.as_option() {
+		base.x = v.cloned();
+	}
+	if let Some(v) = channel.as_option() {
+		base.channel = v.map(|c| c.as_str().into());
+	}
+	meta_adapter::UpdateActionDataOptions {
+		content: content_str.map_or(Patch::Undefined, Patch::Value),
+		attachments: attachments
+			.map(|a| a.iter().map(AsRef::as_ref).collect::<Vec<&str>>().join(",")),
+		visibility,
+		flags,
+		x,
+		// Scheduled-publish time is stored as `created_at` for actions in state R/S; this lets
+		// ComposePanel auto-save persist schedule edits without going through publish.
+		created_at: publish_at.map(Into::into),
+		channel,
+		sub_typ: sub_typ.map(String::from),
+		..Default::default()
+	}
+}
+
+/// Back to draft ('R'): a queued `DraftPublishTask` then no-ops. The status decides search
+/// visibility, so the row is re-indexed.
+async fn revert_to_draft(app: &App, tn_id: TnId, action_id: &str) -> ClResult<()> {
+	let opts =
+		meta_adapter::UpdateActionDataOptions { status: Patch::Value('R'), ..Default::default() };
+	app.meta_adapter.update_action_data(tn_id, action_id, &opts).await?;
+	cloudillo_core::search_index_action(app, tn_id, action_id);
+	Ok(())
+}
+
+/// The `a_id` of a draft id `@{a_id}`.
+fn draft_a_id(action_id: &str) -> ClResult<u64> {
+	action_id
+		.strip_prefix('@')
+		.ok_or(Error::NotFound)?
+		.parse()
+		.map_err(|_| Error::NotFound)
+}
+
+/// (Re-)enqueue the keyed `DraftPublishTask` that signs `action` (gated from the draft `row`) at
+/// `at`. Tenant as issuer, `actor` as the acting user: the same split `post_action` makes, so a
+/// draft publishes with exactly the authority a direct post would have had.
+#[allow(clippy::too_many_arguments)]
+async fn schedule_draft_publish(
+	app: &App,
+	tn_id: TnId,
+	id_tag: &str,
+	actor: &str,
+	a_id: u64,
+	action: CreateAction,
+	row: CreateAction,
+	at: cloudillo_types::types::Timestamp,
+) -> ClResult<()> {
+	let publish_task =
+		task::DraftPublishTask::new(tn_id, id_tag.into(), actor.into(), a_id, action, row, at);
+	app.scheduler
+		.task(publish_task)
+		.key(format!("draft:{},{}", tn_id, a_id))
+		.at(at)
+		.await?;
+	Ok(())
 }
 
 /// Request body for POST /api/actions/{id}/publish
@@ -1550,6 +1753,7 @@ pub async fn publish_draft(
 	}
 
 	// Verify the action exists and is a draft/scheduled owned by this user
+	let _draft = task::DRAFT_LOCK.lock().await;
 	let action = app.meta_adapter.get_action(tn_id, &action_id).await?.ok_or(Error::NotFound)?;
 	if !matches!(action.status.as_deref(), Some("R" | "S")) {
 		return Err(Error::ValidationError("Only draft actions can be published".into()));
@@ -1558,40 +1762,28 @@ pub async fn publish_draft(
 		return Err(Error::PermissionDenied);
 	}
 
-	// Parse a_id from @{a_id}
-	let a_id: u64 = action_id
-		.strip_prefix('@')
-		.ok_or(Error::NotFound)?
-		.parse()
-		.map_err(|_| Error::NotFound)?;
+	let a_id = draft_a_id(&action_id)?;
 
-	let mut attachments: Option<Vec<Box<str>>> = action
-		.attachments
-		.as_ref()
-		.map(|a| a.iter().map(|av| av.file_id.clone()).collect());
-	if let Some(file_ids) = attachments.as_mut() {
-		check_attachments(&app, tn_id, &auth, &id_tag, file_ids).await?;
-	}
-
-	// Reconstruct CreateAction from the stored draft data
-	let draft_action = task::CreateAction {
-		typ: action.typ.clone(),
-		sub_typ: action.sub_typ.clone(),
-		parent_id: action.parent_id.clone(),
-		audience_tag: action.audience.as_ref().map(|a| a.id_tag.clone()),
-		content: action.content.clone(),
-		attachments,
-		subject: action.subject.clone(),
-		expires_at: action.expires_at.map(Into::into),
-		visibility: action.visibility,
-		flags: action.flags.clone(),
-		x: action.x.clone(),
-		draft: None,
-		publish_at: None,
-		hat: action.hat.as_ref().map(|h| h.id_tag.clone()),
-		via: action.via.clone(),
-		channel: action.channel.clone(),
+	// The draft's final shape passes every create gate again: it may have been edited since
+	// `post_action` gated it, and access (attachments, parent, roles) may have been revoked.
+	// A scheduled draft refused for good goes back to 'R', so its queued task no-ops; a
+	// transient error leaves it scheduled.
+	let row = task::draft_to_create(&action);
+	let (draft_action, ephemeral) = match gate_draft(&app, tn_id, &auth, &id_tag, row.clone()).await
+	{
+		Ok(gated) => gated,
+		Err(e) => {
+			if action.status.as_deref() == Some("S")
+				&& (!e.is_retryable() || matches!(e, Error::NotFound))
+			{
+				revert_to_draft(&app, tn_id, &action_id).await?;
+			}
+			return Err(e);
+		}
 	};
+	if ephemeral {
+		return Err(Error::ValidationError("an ephemeral action cannot be a draft".into()));
+	}
 
 	if let Some(publish_at) = req.publish_at.map(cloudillo_types::types::Timestamp::from) {
 		// Scheduled publish: set status to 'S', update created_at, schedule DraftPublishTask
@@ -1604,21 +1796,17 @@ pub async fn publish_draft(
 		app.meta_adapter.update_action_data(tn_id, &action_id, &opts).await?;
 		cloudillo_core::search_index_action(&app, tn_id, &action_id);
 
-		// Tenant as issuer, `auth.id_tag` as actor — the same split `post_action` makes, so a
-		// draft publishes with exactly the authority a direct post would have had.
-		let publish_task = task::DraftPublishTask::new(
+		schedule_draft_publish(
+			&app,
 			tn_id,
-			id_tag.as_ref().into(),
-			auth.id_tag.clone(),
+			&id_tag,
+			&auth.id_tag,
 			a_id,
 			draft_action,
+			row,
 			publish_at,
-		);
-		app.scheduler
-			.task(publish_task)
-			.key(format!("draft:{},{}", tn_id, a_id))
-			.at(publish_at)
-			.await?;
+		)
+		.await?;
 	} else {
 		// Immediate publish: set status to 'P', update created_at to now, schedule ActionCreatorTask
 		// Old DraftPublishTask (if any) will no-op since status is no longer 'S'
@@ -1673,6 +1861,7 @@ pub async fn cancel_scheduled(
 	}
 
 	// Verify the action exists and is scheduled, owned by this user
+	let _draft = task::DRAFT_LOCK.lock().await;
 	let action = app.meta_adapter.get_action(tn_id, &action_id).await?.ok_or(Error::NotFound)?;
 	if action.status.as_deref() != Some("S") {
 		return Err(Error::ValidationError("Only scheduled drafts can be cancelled".into()));
@@ -1681,16 +1870,8 @@ pub async fn cancel_scheduled(
 		return Err(Error::PermissionDenied);
 	}
 
-	// Transition status from 'S' (scheduled) back to 'R' (draft)
 	// The DraftPublishTask will no-op when it fires since status is no longer 'S'
-	let opts = meta_adapter::UpdateActionDataOptions {
-		status: cloudillo_types::types::Patch::Value('R'),
-		..Default::default()
-	};
-	app.meta_adapter.update_action_data(tn_id, &action_id, &opts).await?;
-	if opts.affects_search_index() {
-		cloudillo_core::search_index_action(&app, tn_id, &action_id);
-	}
+	revert_to_draft(&app, tn_id, &action_id).await?;
 
 	// Re-fetch the updated action, with the caller's (the issuer's) own `userData`
 	let updated = app
@@ -2076,8 +2257,8 @@ pub async fn get_outbox(
 	// Federation outbox is for known peers only. Skip the relationship check
 	// for self-pulls (tenant's own UI fetching its outbox); for everyone else,
 	// require either `following` or `connected` to be true. Non-peers get 403
-	// rather than an empty list — HistoryFetchTask treats 403 as "drop the
-	// task" and we avoid leaking peer-relation existence as a probe surface.
+	// rather than an empty list — HistoryFetchTask retries a 403 briefly, then
+	// drops the task, and we avoid leaking peer-relation existence as a probe surface.
 	if requester.as_ref() != tenant_id_tag.as_ref() {
 		// `following` on profiles[requester] would mean "tenant follows requester",
 		// which is the wrong direction for gating the outbox. Use the same
