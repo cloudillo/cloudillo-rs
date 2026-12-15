@@ -152,7 +152,11 @@ and `gh auth login`; the release key from the one-time setup below. The frontend
    The frontend section is drafted from the release post,
    keeping only what the web client implements. `release.sh` publishes a GitHub release in both
    repositories from these sections.
-2. Push the same annotated tag to both repositories, the frontend first (the image build clones
+2. Run `./release.sh --check vX.Y.Z`. It runs the same gates as step 4 at HEAD of both checkouts
+   (HEAD must already be pushed to its branch), lists every failing version, changelog, branch
+   and dependency-policy gate at once and stops there; once those pass it runs
+   `cargo publish --dry-run` and the tests, and prints the tag commands. Tag only when it passes.
+3. Push the same annotated tag to both repositories, the frontend first (the image build clones
    both from GitHub at the tag). Both local checkouts must be clean and checked out at the tag:
    ```bash
    git -C ../cloudillo tag -a vX.Y.Z -m "Cloudillo X.Y.Z" && git -C ../cloudillo push origin vX.Y.Z
@@ -160,11 +164,11 @@ and `gh auth login`; the release key from the one-time setup below. The frontend
    ```
    `vX.Y.0` is tagged on `main`. Later `vX.Y.Z` are tagged on `release/X.Y` or `lts/X.Y` once the
    line has such a branch (on `main` before that).
-3. `./release.sh vX.Y.Z` checks that both tags are pushed unchanged, the versions and the
-   changelog, runs `cargo deny check`, the frontend `pnpm audit` and the full test suite with
-   coverage (including the access matrix), then asks you to type `X.Y.Z` to go on. Nothing is
-   pushed before that.
-4. It builds the image from the tag, generates the CycloneDX SBOMs, cross-checks them with
+4. `./release.sh vX.Y.Z` checks that both tags are pushed unchanged, the versions and the
+   changelog, runs `cargo deny check`, the frontend `pnpm audit`, `cargo publish --dry-run` and
+   the full test suite with coverage (including the access matrix), then asks you to type `X.Y.Z`
+   to go on. Nothing is pushed before that.
+5. It builds the image from the tag, generates the CycloneDX SBOMs, cross-checks them with
    `syft`, signs the image and the SBOM attestation with the project's `cosign` key, tags the
    image `X.Y.Z`, `X.Y` and (for the newest release) `latest`, publishes the crates, and creates
    the GitHub release `vX.Y.Z` with these assets:

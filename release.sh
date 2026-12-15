@@ -3,7 +3,9 @@
 # Spec: 2-03-sbom-signed-releases-spec.md §3-§6; 3-01-lts-release-line-spec.md §4, §11 step 4.
 # Release steps are in README.md "Releasing"; operator verification in DOCKER.md.
 #
-# Usage: ./release.sh vX.Y.Z
+# Usage: ./release.sh [--check] vX.Y.Z
+# --check runs every gate against HEAD of both checkouts before the tags exist, and stops before
+# anything is built or pushed.
 # Env: FRONTEND_DIR (default ../cloudillo), COSIGN_KEY (default ~/.cosign/cloudillo.key),
 #      IMAGE (default docker.io/cloudillo/cloudillo)
 #
@@ -13,11 +15,22 @@
 set -euo pipefail
 
 fail() { echo "error: $*" >&2; exit 1; }
+# A failed gate stops a release; --check collects them all and reports them together.
+errors=()
+gate() {
+	[ -n "$CHECK" ] || fail "$*"
+	echo "FAILED: $*" >&2
+	errors+=("$*")
+}
 
-[ $# -eq 1 ] || fail "usage: $0 vX.Y.Z"
+CHECK=
+[ "${1-}" != --check ] || { CHECK=1; shift; }
+[ $# -eq 1 ] || fail "usage: $0 [--check] vX.Y.Z"
 TAG=$1
 VERSION="${TAG#v}"
 [[ "$TAG" == v* && "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || fail "tag $TAG is not vX.Y.Z"
+REF=$TAG
+[ -z "$CHECK" ] || REF=HEAD
 LINE="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
 PATCH="${BASH_REMATCH[3]}"
 # Print the body of the "## [$VERSION]" section of changelog $1
@@ -52,9 +65,12 @@ docker buildx inspect > /dev/null 2>&1 \
 # repositories from GitHub at the tag, so the pushed tag is what gets built.
 for repo in . "$FRONTEND_DIR"; do
 	git -C "$repo" fetch origin --tags
-	[ -z "$(git -C "$repo" status --porcelain)" ] || fail "$repo has uncommitted changes"
+	[ -z "$(git -C "$repo" status --porcelain)" ] || gate "$repo has uncommitted changes"
+	[ -z "$CHECK" ] || continue
 	local_tag=$(git -C "$repo" rev-parse -q --verify "refs/tags/$TAG") \
-		|| fail "$TAG does not exist in $repo"
+		|| fail "$TAG does not exist in $repo; create and push it at the release commit:
+  git -C $(cd "$repo" && pwd) tag -s $TAG -m 'Cloudillo $VERSION'
+  git -C $(cd "$repo" && pwd) push origin $TAG"
 	[ "$(git -C "$repo" rev-parse HEAD)" = "$(git -C "$repo" rev-parse "$TAG^{commit}")" ] \
 		|| fail "$repo is not checked out at $TAG"
 	remote_tag=$(git -C "$repo" ls-remote origin "refs/tags/$TAG" | cut -f1)
@@ -62,23 +78,25 @@ for repo in . "$FRONTEND_DIR"; do
 done
 
 # Tag, version, branch and changelog gates
-[ "$(git cat-file -t "$TAG")" = tag ] || fail "$TAG must be an annotated tag"
-[ "$(git -C "$FRONTEND_DIR" cat-file -t "$TAG")" = tag ] \
-	|| fail "$TAG in cloudillo/cloudillo must be an annotated tag"
+if [ -z "$CHECK" ]; then
+	[ "$(git cat-file -t "$TAG")" = tag ] || fail "$TAG must be an annotated tag"
+	[ "$(git -C "$FRONTEND_DIR" cat-file -t "$TAG")" = tag ] \
+		|| fail "$TAG in cloudillo/cloudillo must be an annotated tag"
+fi
 
 cargo_version=$(cargo metadata --no-deps --format-version 1 --locked \
 	| jq -r '.packages[] | select(.name == "cloudillo-server") | .version')
-[ "$cargo_version" = "$VERSION" ] || fail "Cargo.toml version $cargo_version != $VERSION"
+[ "$cargo_version" = "$VERSION" ] || gate "Cargo.toml version $cargo_version != $VERSION"
 frontend_version=$(jq -r .version "$FRONTEND_DIR/package.json")
 [ "$frontend_version" = "$VERSION" ] \
-	|| fail "frontend package.json version $frontend_version != $VERSION"
-grep -qF "## [$VERSION]" CHANGELOG.md || fail "CHANGELOG.md has no '## [$VERSION]' section"
+	|| gate "frontend package.json version $frontend_version != $VERSION"
+grep -qF "## [$VERSION]" CHANGELOG.md || gate "CHANGELOG.md has no '## [$VERSION]' section"
 grep -qF "## [$VERSION]" "$FRONTEND_DIR/CHANGELOG.md" \
-	|| fail "frontend CHANGELOG.md has no '## [$VERSION]' section"
+	|| gate "frontend CHANGELOG.md has no '## [$VERSION]' section"
 
 # Branch model (3-01 §4): vX.Y.0 from main; later patches from release/X.Y or
 # lts/X.Y once the line has such a branch, from main before it.
-commit=$(git rev-parse "$TAG^{commit}")
+commit=$(git rev-parse "$REF^{commit}")
 if [ "$PATCH" = 0 ] \
 	|| [ -z "$(git branch -r --list "origin/release/$LINE" "origin/lts/$LINE")" ]; then
 	want="origin/main"
@@ -88,14 +106,31 @@ fi
 on=$(git branch -r --contains "$commit" | tr -d ' ')
 ok=
 for b in $want; do grep -qxF "$b" <<< "$on" && ok=1; done
-[ -n "$ok" ] || fail "$TAG ($commit) is not on $want"
+[ -n "$ok" ] || gate "$REF ($commit) is not on $want (push it first)"
 
 # ponytail: no migration gate for patch releases (3-01 §11 step 4) while in alpha; restore it
 # from git history when the LTS line starts.
 
 # Dependency policy and audit
-cargo deny check
-(cd "$FRONTEND_DIR" && pnpm audit --prod --audit-level high)
+# Full report to a log, one gate line per problem.
+mkdir -p target/release-check
+deny_log=target/release-check/cargo-deny.log
+if ! cargo deny --log-level error --color never check > "$deny_log" 2>&1; then
+	mapfile -t deny_errors < <(cargo deny --log-level error --format json check 2>&1 \
+		| jq -r 'select(.type == "diagnostic" and .fields.severity == "error") | .fields
+			| "cargo deny: \([.graphs[]?.Krate | "\(.name)@\(.version)"] | join(", ")):"
+				+ " \(.message)\(if .advisory then " (\(.advisory.id))" else "" end)"')
+	[ "${#deny_errors[@]}" -gt 0 ] || deny_errors=("cargo deny check")
+	for e in "${deny_errors[@]}"; do gate "$e (details: $deny_log)"; done
+fi
+(cd "$FRONTEND_DIR" && pnpm audit --prod --audit-level high) || gate "frontend pnpm audit"
+if [ "${#errors[@]}" -gt 0 ]; then
+	printf '  - %s\n' "${errors[@]}" >&2
+	fail "${#errors[@]} gate(s) failed"
+fi
+
+# Packaging (compiles every crate, so only once the cheap gates pass)
+cargo publish --workspace --locked --dry-run
 
 # Full test suite with coverage (includes the access matrix), and its evidence
 rm -rf "$DIST"
@@ -142,6 +177,13 @@ jq --arg v "$VERSION" --arg rel "$deb_release (trixie)" --slurpfile d "$WORK/deb
 					comment: "SHA-256 is of this .deb; licence per /usr/share/doc/\(.name)/copyright"}],
 				properties}
 		else . end)' sbom/native-components.cdx.json > "$DIST/cloudillo-$VERSION-native.cdx.json"
+
+if [ -n "$CHECK" ]; then
+	echo "All gates pass at HEAD. Tag and push, frontend first, then run: $0 $TAG"
+	echo "  git -C $FRONTEND_DIR tag -a $TAG -m 'Cloudillo $VERSION' && git -C $FRONTEND_DIR push origin $TAG"
+	echo "  git tag -a $TAG -m 'Cloudillo $VERSION' && git push origin $TAG"
+	exit 0
+fi
 
 # Approval: everything below pushes.
 echo
