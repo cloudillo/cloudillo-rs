@@ -15,6 +15,7 @@ no section here.
 ## [0.8.23] - 2026-12-15
 
 ### Security
+- Bundled SQLite updated (`libsqlite3-sys` 0.40) for CVE-2026-119375 (RUSTSEC-2026-0459).
 - Federation and push refuse private and loopback IP addresses (SSRF).
 - Inbound federated actions are checked for audience and signing-key expiry.
 - Federation keys are algorithm-prefixed; the peer policy fails closed.
