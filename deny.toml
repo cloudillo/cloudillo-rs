@@ -14,6 +14,9 @@ ignore = [
 	{ id = "RUSTSEC-2026-0215", reason = "smallstr (unmaintained) via yrs: no replacement upstream" },
 	{ id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml (unmaintained) via serde_yaml in cloudillo-email: parses bundled templates only" },
 	{ id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via jsonwebtoken's p256/p384 0.13: no fixed 0.5.x; drop when jsonwebtoken moves to elliptic-curve 0.14" },
+	{ id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via jsonwebtoken: the AVX-512 backend is only selected in nightly builds; releases build on stable. Drop when jsonwebtoken moves to curve25519-dalek >= 5.1" },
+	{ id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no fixed release: replace with jiff or time" },
+	{ id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no fixed release: replace with jiff together with chrono" },
 ]
 
 [licenses]
@@ -32,6 +35,10 @@ allow = [
 	"NCSA",
 	"Unicode-3.0",
 	"Zlib",
+]
+# ar_archive_writer (build dependency via psm/pest): Apache-2.0 WITH LLVM-exception
+exceptions = [
+	{ crate = "ar_archive_writer", allow = ["Apache-2.0 WITH LLVM-exception"] },
 ]
 
 [bans]
