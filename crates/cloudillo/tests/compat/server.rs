@@ -34,6 +34,8 @@ pub const PASSWORD: &str = "compat-pass-0";
 pub struct Server {
 	pub app: App,
 	pub api: Router,
+	/// The app-domain service.
+	pub app_router: Router,
 	pub alice: TnId,
 	_tmp: TempDir,
 }
@@ -78,7 +80,7 @@ pub async fn server() -> Server {
 		.crdt_adapter(crdt)
 		.rtdb_adapter(rtdb)
 		.worker(worker);
-	let (app, api, _app_router, _http_router) = builder.build().await.unwrap();
+	let (app, api, app_router, _http_router) = builder.build().await.unwrap();
 
 	let alice = create_complete_tenant(
 		&app,
@@ -96,7 +98,7 @@ pub async fn server() -> Server {
 	)
 	.await
 	.unwrap();
-	Server { app, api, alice, _tmp: tmp }
+	Server { app, api, app_router, alice, _tmp: tmp }
 }
 
 static NEXT_NET: AtomicU32 = AtomicU32::new(1);

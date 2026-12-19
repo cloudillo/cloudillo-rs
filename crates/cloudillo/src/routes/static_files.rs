@@ -20,14 +20,18 @@
 //! the cache policy. Their order inside the handler is load-bearing, see
 //! [`static_fallback_handler`].
 
+use std::path::Path;
+
 use axum::{
 	body::Body,
 	extract::State,
-	http::{HeaderValue, Request, StatusCode, header},
+	http::{HeaderValue, Method, Request, StatusCode, Uri, header},
 	response::{IntoResponse, Response},
 };
-use tower::Service;
-use tower_http::services::ServeDir;
+use futures::StreamExt;
+use tokio::sync::Semaphore;
+use tower::ServiceExt;
+use tower_http::{decompression::Decompression, services::ServeDir};
 
 use crate::prelude::*;
 use cloudillo_core::IdTag;
@@ -72,7 +76,7 @@ fn asset_cache_control<B>(
 		return Some(HeaderValue::from_static("private, no-store, no-cache"));
 	}
 	// A trailing slash is the directory index `ServeDir` appends.
-	let ext = std::path::Path::new(path).extension().and_then(|ext| ext.to_str());
+	let ext = Path::new(path).extension().and_then(|ext| ext.to_str());
 	let is_html = matches!(ext, Some("html" | "htm")) || path.ends_with('/');
 	Some(if is_html {
 		HeaderValue::from_static("no-cache, must-revalidate")
@@ -217,7 +221,7 @@ const SHELL_CSP: &str = "default-src 'self'; script-src 'self'; \
 /// Only used for shell routes (e.g., /~/app/feed, /@comm.tld/settings) - apps use iframes with
 /// hash fragments.
 async fn serve_shell_index_html(
-	dist_dir: &std::path::Path,
+	dist_dir: &Path,
 	disable_cache: bool,
 	if_none_match: Option<&str>,
 ) -> ClResult<axum::response::Response> {
@@ -392,7 +396,7 @@ pub(super) async fn static_fallback_handler(
 	// Fonts need CORS: published-site pages and the shell both load them cross-origin.
 	let needs_cors = is_font_file(path);
 
-	// Store path for potential SPA fallback (request is moved by serve_dir.call)
+	// Store path for potential SPA fallback (request is moved by `serve_dist`)
 	let path_owned = path.to_string();
 
 	// Extract If-None-Match before request is consumed (needed for SPA fallback ETag)
@@ -425,11 +429,7 @@ pub(super) async fn static_fallback_handler(
 	// Only the asset roots reach the disk; everything else is a route question (see
 	// `is_serve_dir_path`), including `/` itself.
 	let response = if is_serve_dir_path(&path_owned) {
-		let mut serve_dir = ServeDir::new(dist_dir).precompressed_gzip().precompressed_br();
-		match serve_dir.call(request).await {
-			Ok(resp) => resp,
-			Err(infallible) => match infallible {},
-		}
+		serve_dist(dist_dir, request).await
 	} else if should_serve_spa_fallback(&path_owned) {
 		return serve_shell_index_html(dist_dir, disable_cache, if_none_match.as_deref())
 			.await
@@ -469,7 +469,7 @@ pub(super) async fn static_fallback_handler(
 				.unwrap_or_else(IntoResponse::into_response);
 		}
 		// Otherwise return the 404 as-is
-		return response.map(Body::new);
+		return response;
 	}
 
 	let mut response = response;
@@ -484,7 +484,63 @@ pub(super) async fn static_fallback_handler(
 			.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
 	}
 
-	response.map(Body::new)
+	response
+}
+
+/// Brotli decodes of `dist/` assets running at once. The frontend build compresses with a 4 MiB
+/// window, so decoders hold up to about 128 MiB; the format's 16 MiB maximum would make it 512.
+const MAX_CONCURRENT_DECODES: usize = 32;
+
+static DECODES: Semaphore = Semaphore::const_new(MAX_CONCURRENT_DECODES);
+
+/// `ServeDir` over `dist/`. Hashed assets and fonts ship as `X.br` only (`compressFile` in the
+/// frontend's `scripts/esbuild-common.js`), which `ServeDir` answers with a 404 unless the
+/// client takes br. So the request is served as it came, and only a GET/HEAD miss is looked up
+/// again as br and decoded.
+async fn serve_dist(dist_dir: &Path, request: Request<Body>) -> Response {
+	let method = request.method().clone();
+	let uri = request.uri().clone();
+	let service = ServeDir::new(dist_dir).precompressed_gzip().precompressed_br();
+	let Ok(resp) = service.oneshot(request).await;
+	if resp.status() != StatusCode::NOT_FOUND || !(method == Method::GET || method == Method::HEAD)
+	{
+		return resp.map(Body::new);
+	}
+	serve_decoded(dist_dir, method, uri).await
+}
+
+/// The decoded `X.br` behind `uri`, or `ServeDir`'s own answer when there is none. Always the
+/// full asset: validators and Range would name the br bytes, so none are passed on or offered.
+///
+/// Holds a [`DECODES`] permit until the body is dropped, and answers 503 when there is none:
+/// waiting would let stalled clients hold up every later one.
+// Each non-br fetch costs a decode + CompressionLayer re-encode, and stalled clients can use up
+// the permits (br clients are unaffected); cache decoded bytes if non-br traffic shows up.
+async fn serve_decoded(dist_dir: &Path, method: Method, uri: Uri) -> Response {
+	let mut request = Request::new(Body::empty());
+	*request.method_mut() = method;
+	*request.uri_mut() = uri;
+	request
+		.headers_mut()
+		.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br"));
+	let decoder = Decompression::new(ServeDir::new(dist_dir).precompressed_br());
+	let Ok(resp) = decoder.oneshot(request).await;
+	if !resp.status().is_success() {
+		return resp.map(Body::new);
+	}
+
+	let Ok(permit) = DECODES.try_acquire() else {
+		return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")]).into_response();
+	};
+	let (mut parts, body) = resp.into_parts();
+	for name in [header::ETAG, header::LAST_MODIFIED, header::ACCEPT_RANGES] {
+		parts.headers.remove(name);
+	}
+	let body = Body::new(body).into_data_stream().map(move |chunk| {
+		let _held = &permit;
+		chunk
+	});
+	Response::from_parts(parts, Body::from_stream(body))
 }
 
 /// The `<id>` of an `/apps/<id>/…` path, as `ServeDir` will resolve it: fully decoded
@@ -513,13 +569,9 @@ pub(super) async fn api_asset_handler(
 	State(app): State<App>,
 	request: Request<Body>,
 ) -> axum::response::Response {
-	// Captured before `serve_dir.call` moves the request.
+	// Captured before `serve_dist` moves the request.
 	let path = request.uri().path().to_string();
-	let mut serve_dir = ServeDir::new(&app.opts.dist_dir).precompressed_gzip().precompressed_br();
-	let mut response = match serve_dir.call(request).await {
-		Ok(resp) => resp,
-		Err(infallible) => match infallible {},
-	};
+	let mut response = serve_dist(&app.opts.dist_dir, request).await;
 
 	if let Some(value) = asset_cache_control(&response, &path, app.opts.disable_cache) {
 		response.headers_mut().insert(header::CACHE_CONTROL, value);
@@ -540,16 +592,18 @@ pub(super) async fn api_asset_handler(
 		);
 	}
 
-	response.map(Body::new)
+	response
 }
 
 #[cfg(test)]
 mod tests {
 	use super::{
-		GUEST_ROOT_PREFIXES, GUEST_ROOTS_EXACT, SERVE_DIR_ROOTS, SHELL_CSP, StatusCode,
-		asset_cache_control, bundled_app_id, decode_request_path, is_serve_dir_path,
-		is_shell_route, is_sw_file, shell_etag_matches, should_serve_spa_fallback,
+		Body, GUEST_ROOT_PREFIXES, GUEST_ROOTS_EXACT, Method, Path, Request, SERVE_DIR_ROOTS,
+		SHELL_CSP, StatusCode, asset_cache_control, bundled_app_id, decode_request_path,
+		is_serve_dir_path, is_shell_route, is_sw_file, shell_etag_matches,
+		should_serve_spa_fallback,
 	};
+	use axum::http::header;
 
 	#[test]
 	fn the_bundled_app_id_survives_every_spelling_serve_dir_accepts() {
@@ -919,6 +973,144 @@ mod tests {
 		assert_eq!(decode_request_path("/a%zz"), "/a%zz");
 		assert_eq!(decode_request_path("/a%2"), "/a%2");
 		assert_eq!(decode_request_path("/a%FF"), "/a%FF");
+	}
+
+	/// `b"hello"` as one uncompressed brotli meta-block.
+	const HELLO_BR: &[u8] = include_bytes!("../../tests/fixtures/hello.br");
+
+	/// `DECODES` is global: the test that exhausts it must not overlap the other decoding tests.
+	static DECODE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+	/// `assets-1/a.js.br` only, as the frontend build leaves hashed assets, plus a plain
+	/// `assets-1/p.txt` with no `.br` sibling.
+	fn br_only_dist() -> tempfile::TempDir {
+		let dir = tempfile::tempdir().expect("tempdir");
+		std::fs::create_dir(dir.path().join("assets-1")).expect("mkdir");
+		std::fs::write(dir.path().join("assets-1/a.js.br"), HELLO_BR).expect("write");
+		std::fs::write(dir.path().join("assets-1/p.txt"), b"plain").expect("write");
+		dir
+	}
+
+	async fn serve(
+		dist: &Path,
+		method: &str,
+		uri: &str,
+		headers: &[(header::HeaderName, &str)],
+	) -> (axum::http::response::Parts, Vec<u8>) {
+		let _guard = DECODE_TESTS.lock().await;
+		let mut req = Request::builder().method(method).uri(uri);
+		for (name, value) in headers {
+			req = req.header(name, *value);
+		}
+		let resp = super::serve_dist(dist, req.body(Body::empty()).expect("req")).await;
+		let (parts, body) = resp.into_parts();
+		let bytes = axum::body::to_bytes(body, usize::MAX).await.expect("body");
+		(parts, bytes.to_vec())
+	}
+
+	#[tokio::test]
+	async fn a_br_only_asset_is_decoded_for_clients_without_br() {
+		let dist = br_only_dist();
+		let dist = dist.path();
+
+		let (parts, body) = serve(dist, "GET", "/assets-1/a.js", &[]).await;
+		assert_eq!(parts.status, StatusCode::OK);
+		assert_eq!(body, b"hello");
+		assert_eq!(parts.headers[header::CONTENT_TYPE], "text/javascript");
+		for name in [
+			header::ETAG,
+			header::LAST_MODIFIED,
+			header::ACCEPT_RANGES,
+			header::CONTENT_LENGTH,
+			header::CONTENT_ENCODING,
+		] {
+			assert!(parts.headers.get(&name).is_none(), "{name} on a decoded response");
+		}
+		assert_eq!(parts.headers[header::VARY], "accept-encoding");
+
+		let (parts, _) =
+			serve(dist, "GET", "/assets-1/a.js", &[(header::ACCEPT_ENCODING, "br")]).await;
+		assert_eq!(parts.status, StatusCode::OK);
+		assert_eq!(parts.headers[header::CONTENT_ENCODING], "br");
+
+		let (parts, _) = serve(dist, "GET", "/assets-1/missing.js", &[]).await;
+		assert_eq!(parts.status, StatusCode::NOT_FOUND);
+		let (parts, _) = serve(dist, "GET", "/assets-1/../../etc/passwd", &[]).await;
+		assert_eq!(parts.status, StatusCode::NOT_FOUND);
+	}
+
+	/// No `.br` sibling: `ServeDir` falls back to the plain file and nothing is decoded.
+	#[tokio::test]
+	async fn a_plain_asset_is_served_as_is_to_clients_without_br() {
+		let dist = br_only_dist();
+		let (parts, body) = serve(dist.path(), "GET", "/assets-1/p.txt", &[]).await;
+		assert_eq!(parts.status, StatusCode::OK);
+		assert_eq!(body, b"plain");
+		assert!(parts.headers.get(header::CONTENT_ENCODING).is_none());
+
+		let range = [(header::RANGE, "bytes=0-1")];
+		let (parts, body) = serve(dist.path(), "GET", "/assets-1/p.txt", &range).await;
+		assert_eq!(parts.status, StatusCode::PARTIAL_CONTENT);
+		assert_eq!(body, b"pl");
+	}
+
+	#[tokio::test]
+	async fn a_gzip_client_gets_the_gz_sibling_undecoded() {
+		let dist = br_only_dist();
+		std::fs::write(dist.path().join("assets-1/a.js.gz"), b"gz bytes").expect("write");
+		let gzip = [(header::ACCEPT_ENCODING, "gzip")];
+		let (parts, body) = serve(dist.path(), "GET", "/assets-1/a.js", &gzip).await;
+		assert_eq!(parts.status, StatusCode::OK);
+		assert_eq!(parts.headers[header::CONTENT_ENCODING], "gzip");
+		assert_eq!(body, b"gz bytes");
+	}
+
+	/// tower-http rejects `q=.5` and drops the coding.
+	#[tokio::test]
+	async fn a_malformed_br_qvalue_gets_the_decoded_asset() {
+		let dist = br_only_dist();
+		let br = [(header::ACCEPT_ENCODING, "br;q=.5")];
+		let (parts, body) = serve(dist.path(), "GET", "/assets-1/a.js", &br).await;
+		assert_eq!(parts.status, StatusCode::OK);
+		assert!(parts.headers.get(header::CONTENT_ENCODING).is_none());
+		assert_eq!(body, b"hello");
+	}
+
+	#[tokio::test]
+	async fn a_decode_holds_its_permit_until_the_body_is_dropped() {
+		let _guard = DECODE_TESTS.lock().await;
+		let all_but_one = u32::try_from(super::MAX_CONCURRENT_DECODES - 1).expect("fits u32");
+		let _rest = super::DECODES.acquire_many(all_but_one).await.expect("permits");
+		let dist = br_only_dist();
+		let decode = || {
+			let uri = super::Uri::from_static("/assets-1/a.js");
+			super::serve_decoded(dist.path(), Method::GET, uri)
+		};
+
+		let first = decode().await;
+		assert_eq!(first.status(), StatusCode::OK);
+		let second = decode().await;
+		assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+		assert_eq!(second.headers()[header::RETRY_AFTER], "1");
+		drop(first);
+		assert_eq!(decode().await.status(), StatusCode::OK);
+	}
+
+	/// Range and `If-None-Match` name the br bytes: the decoded answer ignores both.
+	#[tokio::test]
+	async fn a_decoded_asset_is_always_a_full_200() {
+		let dist = br_only_dist();
+		let dist = dist.path();
+
+		let (parts, body) =
+			serve(dist, "GET", "/assets-1/a.js", &[(header::RANGE, "bytes=0-1")]).await;
+		assert_eq!(parts.status, StatusCode::OK);
+		assert_eq!(body, b"hello");
+
+		let (parts, body) =
+			serve(dist, "GET", "/assets-1/a.js", &[(header::IF_NONE_MATCH, "*")]).await;
+		assert_eq!(parts.status, StatusCode::OK);
+		assert_eq!(body, b"hello");
 	}
 }
 

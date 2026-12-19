@@ -148,11 +148,7 @@ fn init_api_service(app: App) -> Router {
 		// unaffected — they are served pre-compressed by
 		// `ServeDir::precompressed_br()/_gzip()`, which needs the `fs` feature,
 		// not `compression-br`.)
-		.layer(
-			CompressionLayer::new()
-				.quality(CompressionLevel::Precise(4))
-				.compress_when(SizeAbove::new(32).and(is_compressible_media_type)),
-		)
+		.layer(compression_layer())
 		// Global buffering-extractor body cap. Routes that need more override it
 		// inline with `upload_body_limit()` / `DefaultBodyLimit::disable()`.
 		.layer(DefaultBodyLimit::max(GLOBAL_BODY_LIMIT))
@@ -201,11 +197,19 @@ fn with_site_compression<S>(router: Router<S>) -> Router<S>
 where
 	S: Clone + Send + Sync + 'static,
 {
-	router.layer(
-		CompressionLayer::new()
-			.quality(CompressionLevel::Precise(4))
-			.compress_when(SizeAbove::new(32).and(is_compressible_media_type)),
-	)
+	router.layer(compression_layer())
+}
+
+/// The compression both services run; the policy is explained in `init_api_service`.
+///
+/// `no_br()` is required: tower-http's `decompression-br` feature (used by `static_files`) also
+/// makes this layer negotiate `br`, which it cannot encode without `compression-br`, so a
+/// `gzip, br` client would get an uncompressed body.
+fn compression_layer() -> CompressionLayer<impl Predicate> {
+	CompressionLayer::new()
+		.no_br()
+		.quality(CompressionLevel::Precise(4))
+		.compress_when(SizeAbove::new(32).and(is_compressible_media_type))
 }
 
 fn init_http_service(app: App) -> Router {
