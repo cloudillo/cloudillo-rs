@@ -33,6 +33,12 @@
 //! the bundled default. There is no way to turn a bundled format off, only to
 //! override it.
 //!
+//! # The public slice
+//!
+//! [`get_doc_schemas`] (`GET /api/doc-schemas`) is the one unauthenticated route here:
+//! a shell on another node needs the schema ceiling to open a document hosted here. It
+//! exposes the two schema numbers per content type and nothing else of the manifest.
+//!
 //! # Why apps cannot call this directly
 //!
 //! Apps run in sandboxed iframes with opaque origins and only ever hold
@@ -60,8 +66,9 @@
 //! registration older than the stored one.
 //!
 //! Bundled apps do not register at all — their versions are compared inside the
-//! bundle, not on the wire — so the gate covers installed (packaged) apps and
-//! older shells.
+//! bundle, not on the wire — so the gate covers installed (packaged) apps. A
+//! registration must state its version, its store type and, for a CRDT format, its
+//! schema range; one that does not is a `400`.
 //!
 //! An ignored registration answers `200` with the *stored* row, not `409`. The
 //! shell memoises a success like any other, so a stale device goes quiet after
@@ -70,10 +77,12 @@
 //! Orthogonal to [`crate::rules::SUPPORTED_VERSION`], which is the
 //! platform-owned schema version of the rules DSL itself.
 
+use std::collections::BTreeMap;
+
 use axum::{
 	Json,
 	extract::{Path, State},
-	http::StatusCode,
+	http::{HeaderName, StatusCode, header},
 };
 use cloudillo_core::{
 	abac, doc_format,
@@ -82,7 +91,7 @@ use cloudillo_core::{
 use cloudillo_types::extract::JsonBody;
 use cloudillo_types::{
 	auth_adapter::AuthCtx,
-	meta_adapter::{DocFormat, UpsertDocFormat},
+	meta_adapter::{DocFormat, UpsertDocFormat, check_doc_schema_range},
 	types::ApiResponse,
 };
 use serde::{Deserialize, Serialize};
@@ -99,13 +108,18 @@ pub struct PutDocFormat {
 	/// Encoded document format version, `MMMmmmppp` — three decimal digits for each
 	/// of `major.minor.patch`, so `2.1` patch `42` is `2_001_042`. Registrations are
 	/// ordered by it; see the module docs.
-	pub format_version: Option<i64>,
+	pub format_version: i64,
 	/// `"RTDB"` | `"CRDT"` | `"BLOB"`.
 	#[serde(rename = "storeType")]
-	pub store_tp: Option<String>,
+	pub store_tp: String,
 	/// Deep-link query param name, e.g. `"nav"`.
 	pub nav_param: Option<String>,
 	pub search: Option<serde_json::Value>,
+	/// Highest document schema the app writes. Required for CRDT, refused otherwise;
+	/// see [`check_doc_schema_range`].
+	pub doc_schema: Option<i64>,
+	/// Oldest document schema the app can migrate from. Same rule as `doc_schema`.
+	pub min_doc_schema: Option<i64>,
 	#[serde(rename = "extra")]
 	pub x: Option<serde_json::Value>,
 }
@@ -145,6 +159,45 @@ pub async fn list_doc_formats(
 	Ok((StatusCode::OK, Json(ApiResponse::new(formats))))
 }
 
+/// The schema range of one content type, as `GET /api/doc-schemas` exposes it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocSchemaRange {
+	doc_schema: i64,
+	min_doc_schema: i64,
+}
+
+/// `GET /api/doc-schemas` — content type → schema range, for every format in
+/// effect that declares one. Unauthenticated: expose nothing else here.
+pub async fn get_doc_schemas(
+	State(app): State<App>,
+	tn_id: TnId,
+) -> ClResult<(
+	StatusCode,
+	[(HeaderName, &'static str); 1],
+	Json<ApiResponse<BTreeMap<Box<str>, DocSchemaRange>>>,
+)> {
+	let schemas = schema_ranges(
+		doc_format::resolve_list(&app, tn_id)
+			.await?
+			.into_iter()
+			.map(|(format, _)| format),
+	);
+	// The public router still adds its default `Expires: 0`, which `max-age` overrides.
+	let headers = [(header::CACHE_CONTROL, "public, max-age=300")];
+	Ok((StatusCode::OK, headers, Json(ApiResponse::new(schemas))))
+}
+
+fn schema_ranges(formats: impl Iterator<Item = DocFormat>) -> BTreeMap<Box<str>, DocSchemaRange> {
+	formats
+		.filter_map(|f| {
+			let range =
+				DocSchemaRange { doc_schema: f.doc_schema?, min_doc_schema: f.min_doc_schema? };
+			Some((f.content_type, range))
+		})
+		.collect()
+}
+
 /// `PUT /api/doc-formats/{content_type}` — register or update a manifest.
 pub async fn put_doc_format(
 	State(app): State<App>,
@@ -159,6 +212,11 @@ pub async fn put_doc_format(
 		return Err(Error::ValidationError("Invalid content type".into()));
 	}
 	validate_format_version(body.format_version)?;
+	if !matches!(body.store_tp.as_str(), "RTDB" | "CRDT" | "BLOB") {
+		return Err(Error::ValidationError("Invalid storeType".into()));
+	}
+	check_doc_schema_range(Some(&body.store_tp), body.doc_schema, body.min_doc_schema)
+		.map_err(|e| Error::ValidationError(e.into()))?;
 	// Reject bad rules at registration rather than discovering them on every
 	// index run, when there is no caller left to tell.
 	if let Some(search) = &body.search {
@@ -168,9 +226,8 @@ pub async fn put_doc_format(
 	let existing = app.meta_adapter.read_doc_format(tn_id, &content_type).await?;
 
 	// A registration that restates what this build already bundles writes nothing.
-	// An older shell still registers bundled apps at runtime; without this, every
-	// tenant it touches would get a row duplicating data the process already holds
-	// in memory, permanently shadowing the bundled tier.
+	// Without this, a client registering a bundled app would leave a row duplicating
+	// data the process already holds in memory, permanently shadowing the bundled tier.
 	if existing.is_none()
 		&& let Some(bundled) = app.bundled_apps.get(&content_type)
 		&& same_as_bundled(bundled, &body)
@@ -195,7 +252,7 @@ pub async fn put_doc_format(
 			warn!(
 				content_type,
 				stored = ?existing.as_ref().and_then(|e| e.format_version),
-				submitted = ?body.format_version,
+				submitted = body.format_version,
 				app = %format!("{}/{}", body.publisher_tag, body.app_name),
 				"Ignored a doc format registration older than the stored one"
 			);
@@ -204,7 +261,7 @@ pub async fn put_doc_format(
 		GateDecision::WriteSameVersion => {
 			warn!(
 				content_type,
-				format_version = ?body.format_version,
+				format_version = body.format_version,
 				app = %format!("{}/{}", body.publisher_tag, body.app_name),
 				"Doc format rules changed without a formatVersion bump — two builds \
 				 sharing a version will re-index this content type against each other"
@@ -225,10 +282,12 @@ pub async fn put_doc_format(
 				content_type: &content_type,
 				publisher_tag: &body.publisher_tag,
 				app_name: &body.app_name,
-				format_version: body.format_version,
-				store_tp: body.store_tp.as_deref(),
+				format_version: Some(body.format_version),
+				store_tp: Some(&body.store_tp),
 				nav_param: body.nav_param.as_deref(),
 				search: body.search.as_ref(),
+				doc_schema: body.doc_schema,
+				min_doc_schema: body.min_doc_schema,
 				x: body.x.as_ref(),
 			},
 		)
@@ -380,10 +439,12 @@ fn claimed_by(existing: &DocFormat, publisher_tag: &str, app_name: &str) -> bool
 fn same_as_bundled(bundled: &DocFormat, body: &PutDocFormat) -> bool {
 	*bundled.publisher_tag == body.publisher_tag
 		&& *bundled.app_name == body.app_name
-		&& bundled.format_version == body.format_version
-		&& bundled.store_tp.as_deref() == body.store_tp.as_deref()
+		&& bundled.format_version == Some(body.format_version)
+		&& bundled.store_tp.as_deref() == Some(body.store_tp.as_str())
 		&& bundled.nav_param.as_deref() == body.nav_param.as_deref()
 		&& bundled.search.as_ref() == body.search.as_ref()
+		&& bundled.doc_schema == body.doc_schema
+		&& bundled.min_doc_schema == body.min_doc_schema
 		&& body.x.is_none()
 }
 
@@ -398,9 +459,11 @@ fn same_as_bundled(bundled: &DocFormat, body: &PutDocFormat) -> bool {
 fn same_content(existing: &DocFormat, body: &PutDocFormat) -> bool {
 	*existing.publisher_tag == body.publisher_tag
 		&& *existing.app_name == body.app_name
-		&& existing.store_tp.as_deref() == body.store_tp.as_deref()
+		&& existing.store_tp.as_deref() == Some(body.store_tp.as_str())
 		&& existing.nav_param.as_deref() == body.nav_param.as_deref()
 		&& existing.search.as_ref() == body.search.as_ref()
+		&& existing.doc_schema == body.doc_schema
+		&& existing.min_doc_schema == body.min_doc_schema
 		&& existing.x.as_ref() == body.x.as_ref()
 }
 
@@ -408,12 +471,11 @@ fn same_content(existing: &DocFormat, body: &PutDocFormat) -> bool {
 const FORMAT_VERSION_MAX: i64 = 999_999_999;
 
 /// Reject a version that cannot have come from the documented encoding.
-fn validate_format_version(format_version: Option<i64>) -> ClResult<()> {
-	match format_version {
-		Some(v) if !(0..=FORMAT_VERSION_MAX).contains(&v) => {
-			Err(Error::ValidationError("Invalid formatVersion".into()))
-		}
-		_ => Ok(()),
+fn validate_format_version(format_version: i64) -> ClResult<()> {
+	if (0..=FORMAT_VERSION_MAX).contains(&format_version) {
+		Ok(())
+	} else {
+		Err(Error::ValidationError("Invalid formatVersion".into()))
 	}
 }
 
@@ -438,30 +500,34 @@ fn gate(existing: Option<&DocFormat>, body: &PutDocFormat) -> GateDecision {
 	// Nothing to order against.
 	let Some(existing) = existing else { return GateDecision::Write };
 
-	// A NULL stored version predates the integer encoding, or came from a client
-	// that had none. It carries no ordering, so it must never block a write —
-	// otherwise a migrated row would be frozen forever.
+	// A NULL stored version predates the integer encoding. It carries no ordering, so it
+	// must never block a write — otherwise a migrated row would be frozen forever.
 	let Some(stored) = existing.format_version else { return GateDecision::Write };
 
-	// A caller that states no version cannot claim to be newer than one that did.
-	// Without this an old client clobbers `format_version` back to NULL on every
-	// session, restoring the ping-pong.
-	let Some(submitted) = body.format_version else { return GateDecision::Stale };
-
-	if submitted < stored {
+	if body.format_version < stored {
 		return GateDecision::Stale;
 	}
-	if submitted > stored {
+	if body.format_version > stored {
 		return GateDecision::Write;
 	}
 
 	// Equal. The common case by far is every open tab of one build re-registering
 	// identical rules, which must not write.
 	if same_content(existing, body) {
-		GateDecision::Unchanged
-	} else {
-		GateDecision::WriteSameVersion
+		return GateDecision::Unchanged;
 	}
+	// A row from before the range columns (migration v79) is being completed, not changed.
+	if existing.doc_schema.is_none() {
+		let completed = DocFormat {
+			doc_schema: body.doc_schema,
+			min_doc_schema: body.min_doc_schema,
+			..existing.clone()
+		};
+		if same_content(&completed, body) {
+			return GateDecision::Write;
+		}
+	}
+	GateDecision::WriteSameVersion
 }
 
 #[cfg(test)]
@@ -522,20 +588,24 @@ mod tests {
 			store_tp: Some("RTDB".into()),
 			nav_param: Some("nav".into()),
 			search,
+			doc_schema: None,
+			min_doc_schema: None,
 			x: None,
 			updated_at: Timestamp(0).into(),
 		}
 	}
 
 	/// An incoming registration.
-	fn put(format_version: Option<i64>, search: Option<serde_json::Value>) -> PutDocFormat {
+	fn put(format_version: i64, search: Option<serde_json::Value>) -> PutDocFormat {
 		PutDocFormat {
 			publisher_tag: "cloudillo.org".into(),
 			app_name: "notillo".into(),
 			format_version,
-			store_tp: Some("RTDB".into()),
+			store_tp: "RTDB".into(),
 			nav_param: Some("nav".into()),
 			search,
+			doc_schema: None,
+			min_doc_schema: None,
 			x: None,
 		}
 	}
@@ -547,7 +617,7 @@ mod tests {
 	fn the_write_gate_orders_registrations_by_version() {
 		use GateDecision::{Stale, Unchanged, Write, WriteSameVersion};
 
-		let (v0, v1) = (Some(1_000_000), Some(1_001_000));
+		let (v0, v1) = (1_000_000, 1_001_000);
 		let ti = || Some(rules("ti"));
 		let tj = || Some(rules("tj"));
 		let cases: Vec<(&str, Option<DocFormat>, PutDocFormat, GateDecision)> = vec![
@@ -560,20 +630,17 @@ mod tests {
 				put(v0, ti()),
 				Write,
 			),
-			// An old client would otherwise clobber `format_version` back to NULL on
-			// every session, restoring the reindex ping-pong (see `gate`).
 			(
-				"a caller stating no version cannot outrank one that did",
-				Some(stored(v0, ti())),
-				put(None, ti()),
+				"an older registration is ignored",
+				Some(stored(Some(v1), ti())),
+				put(v0, ti()),
 				Stale,
 			),
-			("an older registration is ignored", Some(stored(v1, ti())), put(v0, ti()), Stale),
-			("a newer registration writes", Some(stored(v0, ti())), put(v1, tj()), Write),
+			("a newer registration writes", Some(stored(Some(v0), ti())), put(v1, tj()), Write),
 			// Every open tab of one build takes this path on startup.
 			(
 				"the same version restating the same rules writes nothing",
-				Some(stored(v0, ti())),
+				Some(stored(Some(v0), ti())),
 				put(v0, ti()),
 				Unchanged,
 			),
@@ -581,7 +648,7 @@ mod tests {
 			// would break that loop — but it is the one path that can still bounce.
 			(
 				"the same version with different rules still writes",
-				Some(stored(v0, ti())),
+				Some(stored(Some(v0), ti())),
 				put(v0, tj()),
 				WriteSameVersion,
 			),
@@ -597,13 +664,13 @@ mod tests {
 		// field a registration can change has to be compared — not just `search`.
 		// An app editing `nav_param` without bumping its version would otherwise
 		// leave every deep link built from the stale param.
-		let v = Some(1_000_000);
-		let existing = stored(v, Some(rules("ti")));
+		let v = 1_000_000;
+		let existing = stored(Some(v), Some(rules("ti")));
 
 		let nav = PutDocFormat { nav_param: Some("page".into()), ..put(v, Some(rules("ti"))) };
 		assert_eq!(gate(Some(&existing), &nav), GateDecision::WriteSameVersion);
 
-		let store = PutDocFormat { store_tp: Some("CRDT".into()), ..put(v, Some(rules("ti"))) };
+		let store = PutDocFormat { store_tp: "CRDT".into(), ..put(v, Some(rules("ti"))) };
 		assert_eq!(gate(Some(&existing), &store), GateDecision::WriteSameVersion);
 
 		let x = PutDocFormat {
@@ -618,11 +685,9 @@ mod tests {
 
 	#[test]
 	fn a_registration_restating_the_bundled_default_writes_nothing() {
-		// The path an older shell — or any app that still registers — takes. Without
-		// it every tenant such a client touches grows a row duplicating what the
-		// process already holds in memory, permanently shadowing the bundled tier.
+		// Otherwise the redundant row would permanently shadow the bundled tier.
 		let bundled = stored(Some(1_000_000), Some(rules("ti")));
-		assert!(same_as_bundled(&bundled, &put(Some(1_000_000), Some(rules("ti")))));
+		assert!(same_as_bundled(&bundled, &put(1_000_000, Some(rules("ti")))));
 	}
 
 	#[test]
@@ -630,23 +695,73 @@ mod tests {
 		let bundled = stored(Some(1_000_000), Some(rules("ti")));
 
 		// Different rules, or a different version of them.
-		assert!(!same_as_bundled(&bundled, &put(Some(1_000_000), Some(rules("tj")))));
-		assert!(!same_as_bundled(&bundled, &put(Some(1_001_000), Some(rules("ti")))));
+		assert!(!same_as_bundled(&bundled, &put(1_000_000, Some(rules("tj")))));
+		assert!(!same_as_bundled(&bundled, &put(1_001_000, Some(rules("ti")))));
 
 		// A different app entirely — the override case, which must reach the write.
-		let mut other_app = put(Some(1_000_000), Some(rules("ti")));
+		let mut other_app = put(1_000_000, Some(rules("ti")));
 		other_app.app_name = "otherillo".into();
 		assert!(!same_as_bundled(&bundled, &other_app));
 
 		// `x` has no bundled counterpart, so a body carrying one always differs.
-		let mut with_x = put(Some(1_000_000), Some(rules("ti")));
+		let mut with_x = put(1_000_000, Some(rules("ti")));
 		with_x.x = Some(serde_json::json!({ "k": 1 }));
 		assert!(!same_as_bundled(&bundled, &with_x));
 
 		// A field the bundle states and the body does not.
-		let mut no_nav = put(Some(1_000_000), Some(rules("ti")));
+		let mut no_nav = put(1_000_000, Some(rules("ti")));
 		no_nav.nav_param = None;
 		assert!(!same_as_bundled(&bundled, &no_nav));
+	}
+
+	#[test]
+	fn any_schema_range_difference_is_a_change() {
+		let v = 1_000_000;
+		let mut format = stored(Some(v), Some(rules("ti")));
+		format.doc_schema = Some(2);
+		format.min_doc_schema = Some(1);
+		let body = |doc_schema, min_doc_schema| PutDocFormat {
+			doc_schema,
+			min_doc_schema,
+			..put(v, Some(rules("ti")))
+		};
+
+		let same = body(Some(2), Some(1));
+		assert!(same_as_bundled(&format, &same));
+		assert_eq!(gate(Some(&format), &same), GateDecision::Unchanged);
+		for changed in [body(Some(3), Some(1)), body(Some(2), Some(2)), body(None, None)] {
+			assert!(!same_as_bundled(&format, &changed));
+			assert_eq!(gate(Some(&format), &changed), GateDecision::WriteSameVersion);
+		}
+	}
+
+	#[test]
+	fn a_row_that_only_gains_its_schema_range_is_completed() {
+		let v = 1_000_000;
+		let existing = stored(Some(v), Some(rules("ti")));
+		let body = |title| PutDocFormat {
+			doc_schema: Some(2),
+			min_doc_schema: Some(1),
+			..put(v, Some(rules(title)))
+		};
+		assert_eq!(gate(Some(&existing), &body("ti")), GateDecision::Write);
+		assert_eq!(gate(Some(&existing), &body("tj")), GateDecision::WriteSameVersion);
+	}
+
+	#[test]
+	fn the_public_map_carries_the_schema_range_and_nothing_else() {
+		let mut with_range = stored(Some(1_000_000), Some(rules("ti")));
+		with_range.doc_schema = Some(2);
+		with_range.min_doc_schema = Some(1);
+		let mut without = stored(Some(1_000_000), None);
+		without.content_type = "cloudillo/other".into();
+
+		let map = schema_ranges([with_range, without].into_iter());
+
+		assert_eq!(
+			serde_json::to_value(map).expect("serialize"),
+			serde_json::json!({ "cloudillo/notillo": { "docSchema": 2, "minDocSchema": 1 } })
+		);
 	}
 
 	#[test]
@@ -656,7 +771,7 @@ mod tests {
 		// bundle), so a tenant installing a different app for a content type this
 		// build bundles is allowed — and its row then wins on every read.
 		let owner = auth("alice.example", &[]);
-		let mut challenger = put(Some(1_000_000), Some(rules("tj")));
+		let mut challenger = put(1_000_000, Some(rules("tj")));
 		challenger.publisher_tag = "other.example".into();
 		challenger.app_name = "otherillo".into();
 
@@ -665,14 +780,10 @@ mod tests {
 
 	#[test]
 	fn the_encoding_bounds_are_accepted_and_anything_outside_them_is_not() {
-		assert!(validate_format_version(None).is_ok());
-		assert!(validate_format_version(Some(0)).is_ok());
-		assert!(validate_format_version(Some(999_999_999)).is_ok());
-		assert!(matches!(validate_format_version(Some(-1)), Err(Error::ValidationError(_))));
-		assert!(matches!(
-			validate_format_version(Some(1_000_000_000)),
-			Err(Error::ValidationError(_))
-		));
+		assert!(validate_format_version(0).is_ok());
+		assert!(validate_format_version(999_999_999).is_ok());
+		assert!(matches!(validate_format_version(-1), Err(Error::ValidationError(_))));
+		assert!(matches!(validate_format_version(1_000_000_000), Err(Error::ValidationError(_))));
 	}
 }
 

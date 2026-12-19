@@ -48,9 +48,9 @@
 //! | [`extract`] | `serde_json::Value` → plain text |
 //! | [`prune`] | Deleting manifest-named nodes from a document before extraction |
 //! | [`objects`] | File / profile / action → its one index row; the debounced per-object task |
-//! | [`indexer`] | Stored document → deep index rows; the debounced per-document task |
+//! | [`indexer`] | Stored document → deep index rows and `files.doc_schema`; the debounced per-document task |
 //! | [`reindex`] | Bulk sweeps: startup backfill, weekly cron, rules-changed |
-//! | [`format`] | `/api/doc-formats` handlers |
+//! | [`format`] | `/api/doc-formats` handlers and the public `/api/doc-schemas` |
 //! | [`admin`] | `POST /api/search/reindex` |
 //! | [`handler`] | `GET /api/search` |
 
@@ -78,7 +78,11 @@ use cloudillo_types::{error::ClResult, types::TnId};
 /// `search` block on an action type. A tenant whose stored revision differs gets
 /// one full sweep on the next startup and then stops re-extracting; see
 /// [`reindex`].
-pub const INDEX_REV: u32 = 6;
+///
+/// The same sweep fills `files.doc_schema` ([`indexer::index_document`]), so a change
+/// in how that is read needs a bump too, and a migration that clears `files.doc_schema`:
+/// a sweep skips an unsearchable document already at its format's current schema.
+pub const INDEX_REV: u32 = 7;
 
 /// Serialises document materialisation across the whole process.
 ///
@@ -89,7 +93,9 @@ pub const INDEX_REV: u32 = 6;
 /// scheduler-run `IndexDocumentTask`s, which run concurrently.
 ///
 /// Held across the export → prune → `build_parts` span only, never across the
-/// meta-adapter write that follows.
+/// `replace_search_object` that follows. The one database write made under it is the
+/// single-row `files.doc_schema` update, so that overlapping runs of one document
+/// cannot store an older schema over a newer one.
 pub static MATERIALIZE_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /// Whether this tenant keeps the extracted plain text alongside its index.

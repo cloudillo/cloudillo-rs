@@ -1222,6 +1222,10 @@ pub struct FileView {
 	pub file_name: Box<str>,
 	#[serde(default, rename = "fileType")]
 	pub file_tp: Option<Box<str>>, // 'BLOB', 'CRDT', 'RTDB', 'FLDR'
+	/// Schema the document is stored in (`m.schema`). `None` for non-CRDT files, and for a
+	/// document whose schema was not read yet.
+	#[serde(default)]
+	pub doc_schema: Option<i64>,
 	/// Bytes of the current `orig` content; `None` for folders, references, CRDT/RTDB and pending
 	/// uploads.
 	#[serde(default)]
@@ -1467,6 +1471,14 @@ pub struct ListFileOptions {
 	pub pinned: Option<bool>,
 	/// Filter by starred status (user-specific)
 	pub starred: Option<bool>,
+	/// `true`: only CRDT documents stored below the current schema of their format, per
+	/// `outdated_formats`. A document whose schema was not read yet is left out: unknown is
+	/// not old. Absent or `false` = no filter.
+	pub outdated: Option<bool>,
+	/// `(content_type, doc_schema)` of every format that declares a current schema. Read only
+	/// when `outdated` is `true`; empty then means no rows. Set by handler.
+	#[serde(skip)]
+	pub outdated_formats: Vec<(Box<str>, i64)>,
 	/// Sort order: 'recent' (accessed_at), 'modified' (modified_at), 'name', 'created', 'size'
 	/// (content bytes; folders and live docs count as -1)
 	pub sort: Option<String>,
@@ -2199,6 +2211,34 @@ pub struct SpaceReport {
 	pub vacuumed: bool,
 }
 
+/// Highest valid document schema number. Anything outside `0..=DOC_SCHEMA_MAX`
+/// is not a schema. Mirrors `MAX_SCHEMA` in the frontend's `doc-schema.ts`.
+pub const DOC_SCHEMA_MAX: i64 = 1000;
+
+// The error text of `check_doc_schema_range` spells out the number.
+const _: () = assert!(DOC_SCHEMA_MAX == 1000);
+
+/// The one rule for a format's `docSchema` / `minDocSchema`: a CRDT format states both,
+/// with `0 <= min <= doc <= DOC_SCHEMA_MAX`; any other format states neither, because only
+/// Yjs documents carry `m.schema`.
+pub fn check_doc_schema_range(
+	store_tp: Option<&str>,
+	doc_schema: Option<i64>,
+	min_doc_schema: Option<i64>,
+) -> Result<(), &'static str> {
+	match (store_tp, doc_schema, min_doc_schema) {
+		(Some("CRDT"), Some(max), Some(min)) if 0 <= min && min <= max && max <= DOC_SCHEMA_MAX => {
+			Ok(())
+		}
+		(Some("CRDT"), Some(_), Some(_)) => {
+			Err("docSchema and minDocSchema must satisfy 0 <= minDocSchema <= docSchema <= 1000")
+		}
+		(Some("CRDT"), ..) => Err("A CRDT format requires docSchema and minDocSchema"),
+		(_, None, None) => Ok(()),
+		_ => Err("Only a CRDT format may have docSchema or minDocSchema"),
+	}
+}
+
 /// Document format manifest — how an app declares what it indexes.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2221,6 +2261,15 @@ pub struct DocFormat {
 	/// The FTS index manifest.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub search: Option<serde_json::Value>,
+	/// Highest document schema (`m.schema`) the app writes. Unrelated to
+	/// `format_version`, which versions the search-index contract.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub doc_schema: Option<i64>,
+	/// Oldest document schema the app can still migrate from. Both are set on CRDT
+	/// formats and absent on others, see [`check_doc_schema_range`]; a row written
+	/// before the columns existed has neither.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub min_doc_schema: Option<i64>,
 	#[serde(rename = "extra", skip_serializing_if = "Option::is_none")]
 	pub x: Option<serde_json::Value>,
 	pub updated_at: ApiTime,
@@ -2236,6 +2285,8 @@ pub struct UpsertDocFormat<'a> {
 	pub store_tp: Option<&'a str>,
 	pub nav_param: Option<&'a str>,
 	pub search: Option<&'a serde_json::Value>,
+	pub doc_schema: Option<i64>,
+	pub min_doc_schema: Option<i64>,
 	pub x: Option<&'a serde_json::Value>,
 }
 
@@ -3496,6 +3547,19 @@ pub trait MetaAdapter: Debug + Send + Sync {
 		opts: &UpdateFileOptions,
 	) -> ClResult<()>;
 
+	/// Record the schema a CRDT document is stored in (`FileView::doc_schema`). Leaves
+	/// `modified_at` alone. `file_id` is resolved like [`read_file`]; an unknown id is a no-op.
+	async fn update_file_doc_schema(
+		&self,
+		tn_id: TnId,
+		file_id: &str,
+		doc_schema: Option<i64>,
+	) -> ClResult<()>;
+
+	/// Live CRDT documents of the tenant per content type and stored schema, as
+	/// `(content_type, doc_schema, count)`; `None` = schema not read yet. Trash is excluded.
+	async fn count_doc_schemas(&self, tn_id: TnId) -> ClResult<Vec<(Box<str>, Option<i64>, i64)>>;
+
 	/// Move an entry to `parent_id` (`None` = root) and stamp `channel` on it and its whole
 	/// subtree (child folders and document-tree parts), in one transaction. `entry_id` is
 	/// resolved like [`read_file`].
@@ -4420,6 +4484,30 @@ pub trait MetaAdapter: Debug + Send + Sync {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_doc_schema_range_rule() {
+		for (store_tp, doc, min, ok) in [
+			(Some("CRDT"), Some(2), Some(1), true),
+			(Some("CRDT"), Some(0), Some(0), true),
+			(Some("CRDT"), Some(1000), Some(1000), true),
+			(Some("CRDT"), None, None, false),
+			(Some("CRDT"), Some(2), None, false),
+			(Some("CRDT"), None, Some(1), false),
+			(Some("CRDT"), Some(1), Some(2), false),
+			(Some("CRDT"), Some(2), Some(-1), false),
+			(Some("CRDT"), Some(-1), Some(-1), false),
+			(Some("CRDT"), Some(1001), Some(0), false),
+			(Some("RTDB"), None, None, true),
+			(Some("RTDB"), Some(2), Some(1), false),
+			(Some("RTDB"), None, Some(1), false),
+			(None, None, None, true),
+			(None, Some(2), Some(1), false),
+		] {
+			let res = check_doc_schema_range(store_tp, doc, min);
+			assert_eq!(res.is_ok(), ok, "{store_tp:?} {doc:?} {min:?}: {res:?}");
+		}
+	}
 
 	#[test]
 	fn patch_reader_state_tolerant() {

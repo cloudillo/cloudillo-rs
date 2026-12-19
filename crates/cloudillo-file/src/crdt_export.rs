@@ -48,11 +48,11 @@
 //! first: only `Y.Text` stores its content as string items, so a genuine array
 //! reads back as empty text and falls through to the sequence rules.
 
-use cloudillo_types::crdt_adapter::CrdtUpdate;
+use cloudillo_types::{crdt_adapter::CrdtUpdate, meta_adapter::DOC_SCHEMA_MAX};
 use serde_json::Value;
 use yrs::{
 	Any, ArrayRef, Doc, GetString, Map, MapRef, OffsetKind, Options, Out, ReadTxn, TextRef,
-	Transact, Update, branch::BranchPtr, types::ToJson, updates::decoder::Decode,
+	Transact, Update, any::Number, branch::BranchPtr, types::ToJson, updates::decoder::Decode,
 };
 
 use crate::prelude::*;
@@ -61,10 +61,34 @@ use crate::prelude::*;
 /// `"{collection}/{doc_id}"` shape [`cloudillo_types::rtdb_adapter::RtdbAdapter::export_all`]
 /// returns, so the indexer treats both stores identically.
 pub async fn export_all(app: &App, tn_id: TnId, doc_id: &str) -> ClResult<Vec<(Box<str>, Value)>> {
+	read_doc(app, tn_id, doc_id, materialize).await
+}
+
+/// The schema a CRDT document is stored in: key `schema` of its root map `m`, the
+/// convention every Yjs app shares. `0` when missing, invalid, or nothing is stored.
+///
+/// Replays the whole update log, so callers bound their concurrency like they do for
+/// [`export_all`].
+pub async fn read_doc_schema(app: &App, tn_id: TnId, doc_id: &str) -> ClResult<i64> {
+	read_doc(app, tn_id, doc_id, |doc, _| schema_of(doc)).await
+}
+
+/// [`read_doc_schema`] and [`export_all`] from a single replay.
+pub async fn export_with_schema(
+	app: &App,
+	tn_id: TnId,
+	doc_id: &str,
+) -> ClResult<(i64, Vec<(Box<str>, Value)>)> {
+	read_doc(app, tn_id, doc_id, |doc, doc_id| (schema_of(doc), materialize(doc, doc_id))).await
+}
+
+async fn read_doc<T: Send + 'static>(
+	app: &App,
+	tn_id: TnId,
+	doc_id: &str,
+	read: impl FnOnce(&Doc, &str) -> T + Send + 'static,
+) -> ClResult<T> {
 	let updates = app.crdt_adapter.get_updates(tn_id, doc_id).await?;
-	if updates.is_empty() {
-		return Ok(Vec::new());
-	}
 
 	// Decoding and replaying an update log is CPU-bound and unbounded in size, so
 	// it goes to the worker pool — and to the *low-priority* queue, because unlike
@@ -74,17 +98,33 @@ pub async fn export_all(app: &App, tn_id: TnId, doc_id: &str) -> ClResult<Vec<(B
 	// blocking pool), so neither half occupies a tokio worker.
 	let owned_id = doc_id.to_owned();
 	app.worker
-		.run_slow(move || materialize(&updates, &owned_id))
+		.run_slow(move || read(&replay(&updates, &owned_id), &owned_id))
 		.await
 		.map_err(|e| Error::Internal(format!("Worker pool failed reading CRDT doc: {e}")))
 }
 
-/// Replay `updates` into a fresh document and flatten its roots.
+/// Mirrors `isValidSchema` in the frontend's `doc-schema.ts`.
+fn schema_of(doc: &Doc) -> i64 {
+	let txn = doc.transact();
+	let value = txn.get_map("m").and_then(|m| m.get(&txn, "schema"));
+	let schema = match value {
+		Some(Out::Any(Any::Number(Number::Int(i)))) => i,
+		// JS numbers may arrive as floats; `try_i64` turns the integral ones into `Int`.
+		Some(Out::Any(Any::Number(Number::Float(f)))) => match Number::try_i64(f) {
+			Number::Int(i) => i,
+			Number::Float(_) => 0,
+		},
+		_ => 0,
+	};
+	if (0..=DOC_SCHEMA_MAX).contains(&schema) { schema } else { 0 }
+}
+
+/// Replay `updates` into a fresh document.
 ///
 /// A corrupt update is logged and skipped rather than failing the run: a
 /// partially replayed document still indexes usefully, and refusing to index
 /// would leave the search results stale forever with no way to recover.
-fn materialize(updates: &[CrdtUpdate], doc_id: &str) -> Vec<(Box<str>, Value)> {
+fn replay(updates: &[CrdtUpdate], doc_id: &str) -> Doc {
 	// Yjs encodes item lengths in UTF-16 units, and `block_len` is summed straight
 	// off the wire from those. yrs defaults to `OffsetKind::Bytes`, so the
 	// document's own two length accountings disagree for any non-ASCII content.
@@ -105,7 +145,11 @@ fn materialize(updates: &[CrdtUpdate], doc_id: &str) -> Vec<(Box<str>, Value)> {
 			}
 		}
 	}
+	doc
+}
 
+/// Flatten a replayed document's roots.
+fn materialize(doc: &Doc, doc_id: &str) -> Vec<(Box<str>, Value)> {
 	let txn = doc.transact();
 	let mut out = Vec::new();
 	// Sorted by root name: `root_refs` walks yrs' own `HashMap`, so its order is
@@ -287,10 +331,10 @@ fn any_to_json(any: &Any, depth: usize, truncated: &mut bool) -> Value {
 	match any {
 		Any::Null | Any::Undefined | Any::Buffer(_) => Value::Null,
 		Any::Bool(b) => Value::Bool(*b),
-		Any::Number(yrs::any::Number::Float(n)) => {
+		Any::Number(Number::Float(n)) => {
 			serde_json::Number::from_f64(*n).map_or(Value::Null, Value::Number)
 		}
-		Any::Number(yrs::any::Number::Int(i)) => Value::Number((*i).into()),
+		Any::Number(Number::Int(i)) => Value::Number((*i).into()),
 		Any::String(s) => Value::String(s.to_string()),
 		Any::Array(_) | Any::Map(_) if depth == 0 => {
 			*truncated = true;
@@ -331,6 +375,37 @@ mod tests {
 		vec![CrdtUpdate::with_client(data, "test".to_owned())]
 	}
 
+	/// `doc` as it comes back from storage.
+	fn stored(doc: &Doc) -> Doc {
+		replay(&updates_of(doc), "f1~doc")
+	}
+
+	#[test]
+	fn the_doc_schema_is_read_from_the_meta_map() {
+		// Through `stored`, as a replayed document never declared its roots.
+		let schema = |value: Option<Any>| {
+			let doc = Doc::new();
+			let meta = doc.get_or_insert_map("m");
+			{
+				let mut txn = doc.transact_mut();
+				meta.insert(&mut txn, "other", 7);
+				if let Some(value) = value {
+					meta.insert(&mut txn, "schema", value);
+				}
+			}
+			schema_of(&stored(&doc))
+		};
+
+		assert_eq!(schema(Some(Any::from(2_i64))), 2);
+		assert_eq!(schema(Some(Any::from(2.0))), 2);
+		assert_eq!(schema(Some(Any::from(1000_i64))), 1000);
+		assert_eq!(schema(None), 0);
+		for invalid in [Any::from(2.5), Any::from(1001_i64), Any::from(-1_i64), Any::from("2")] {
+			assert_eq!(schema(Some(invalid)), 0);
+		}
+		assert_eq!(schema_of(&stored(&Doc::new())), 0);
+	}
+
 	#[test]
 	fn a_root_map_becomes_one_document_per_key() {
 		let doc = Doc::new();
@@ -343,7 +418,7 @@ mod tests {
 
 		// Deliberately not sorted: `materialize` owes the caller key order, and a
 		// sort here would hide its loss behind yrs' randomised `HashMap` order.
-		let out = materialize(&updates_of(&doc), "f1~doc");
+		let out = materialize(&stored(&doc), "f1~doc");
 
 		assert_eq!(out.len(), 2);
 		assert_eq!(&*out[0].0, "p/page1");
@@ -362,7 +437,7 @@ mod tests {
 		}
 
 		// Positional: this order is the array's own, not the key sort's.
-		let out = materialize(&updates_of(&doc), "f1~doc");
+		let out = materialize(&stored(&doc), "f1~doc");
 
 		assert_eq!(out.len(), 2);
 		assert_eq!(&*out[0].0, "s/0");
@@ -383,7 +458,7 @@ mod tests {
 			first.insert(&mut txn, "k", MapPrelim::from([("ti", "Első")]));
 		}
 
-		let out = materialize(&updates_of(&doc), "f1~doc");
+		let out = materialize(&stored(&doc), "f1~doc");
 
 		assert_eq!(out.len(), 2);
 		assert_eq!(&*out[0].0, "a/k");
@@ -403,7 +478,7 @@ mod tests {
 			);
 		}
 
-		let out = materialize(&updates_of(&doc), "f1~doc");
+		let out = materialize(&stored(&doc), "f1~doc");
 		assert_eq!(out.len(), 1);
 		assert_eq!(out[0].1["c"], serde_json::json!(["hello", "world"]));
 	}
@@ -417,7 +492,7 @@ mod tests {
 			text.push(&mut txn, "A címsor\nés a törzsszöveg.");
 		}
 
-		let out = materialize(&updates_of(&doc), "f1~doc");
+		let out = materialize(&stored(&doc), "f1~doc");
 		assert_eq!(out.len(), 1);
 		assert_eq!(&*out[0].0, "body/_");
 		assert_eq!(out[0].1["t"], serde_json::json!("A címsor\nés a törzsszöveg."));
@@ -433,7 +508,7 @@ mod tests {
 			text.push(&mut txn, "  \n\n");
 		}
 
-		assert!(materialize(&updates_of(&doc), "f1~doc").is_empty());
+		assert!(materialize(&stored(&doc), "f1~doc").is_empty());
 	}
 
 	/// An embed splits the chunk run, which under a stricter "all items are
@@ -450,7 +525,7 @@ mod tests {
 			text.insert(&mut txn, 8, " after");
 		}
 
-		let out = materialize(&updates_of(&doc), "f1~doc");
+		let out = materialize(&stored(&doc), "f1~doc");
 		assert_eq!(out.len(), 1, "an embed must not split the document into positional rows");
 		assert_eq!(&*out[0].0, "body/_");
 		assert_eq!(out[0].1["t"], serde_json::json!("before  after"));
@@ -473,7 +548,7 @@ mod tests {
 			text.remove_range(&mut txn, 9, 1); // the space, splitting the run
 		}
 
-		let out = materialize(&updates_of(&doc), "f1~doc");
+		let out = materialize(&stored(&doc), "f1~doc");
 		assert_eq!(out.len(), 1);
 		assert_eq!(&*out[0].0, "body/_");
 		assert_eq!(out[0].1["t"], serde_json::json!("árvíztűrőtükörfúrógép"));
@@ -505,7 +580,7 @@ mod tests {
 		let updates = updates_of(&doc);
 		let (tx, rx) = std::sync::mpsc::channel();
 		let worker = std::thread::spawn(move || {
-			let _ = tx.send(materialize(&updates, "f1~doc"));
+			let _ = tx.send(materialize(&replay(&updates, "f1~doc"), "f1~doc"));
 		});
 		let out = rx
 			.recv_timeout(std::time::Duration::from_secs(10))
@@ -528,7 +603,7 @@ mod tests {
 			lines.push_back(&mut txn, " és a többi");
 		}
 
-		let out = materialize(&updates_of(&doc), "f1~doc");
+		let out = materialize(&stored(&doc), "f1~doc");
 		assert_eq!(out.len(), 1);
 		assert_eq!(&*out[0].0, "l/_");
 		assert_eq!(out[0].1["t"], serde_json::json!("Első sor és a többi"));
@@ -544,7 +619,7 @@ mod tests {
 			nums.push_back(&mut txn, Any::Bool(true));
 		}
 
-		assert!(materialize(&updates_of(&doc), "f1~doc").is_empty());
+		assert!(materialize(&stored(&doc), "f1~doc").is_empty());
 	}
 
 	#[test]
@@ -559,14 +634,14 @@ mod tests {
 		let mut updates = updates_of(&doc);
 		updates.insert(0, CrdtUpdate::with_client(vec![0xff, 0xff, 0xff], "test".to_owned()));
 
-		let out = materialize(&updates, "f1~doc");
+		let out = materialize(&replay(&updates, "f1~doc"), "f1~doc");
 		assert_eq!(out.len(), 1, "the readable update must still be indexed");
 		assert_eq!(out[0].1["ti"], serde_json::json!("Kept"));
 	}
 
 	#[test]
 	fn an_empty_log_yields_nothing() {
-		assert!(materialize(&[], "f1~doc").is_empty());
+		assert!(materialize(&replay(&[], "f1~doc"), "f1~doc").is_empty());
 	}
 
 	/// `any_to_json` with a full depth budget and the truncation flag discarded.

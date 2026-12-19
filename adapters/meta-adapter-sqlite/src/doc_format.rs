@@ -21,7 +21,7 @@ use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 pub async fn read(db: &SqlitePool, tn_id: TnId, content_type: &str) -> ClResult<Option<DocFormat>> {
 	let row = sqlx::query(
 		"SELECT content_type, publisher_tag, app_name, format_version, store_tp, nav_param, \
-		 search, x, updated_at \
+		 search, doc_schema, min_doc_schema, x, updated_at \
 		 FROM doc_formats WHERE tn_id=? AND content_type=? AND status='A'",
 	)
 	.bind(tn_id.0)
@@ -37,7 +37,7 @@ pub async fn read(db: &SqlitePool, tn_id: TnId, content_type: &str) -> ClResult<
 pub async fn list(db: &SqlitePool, tn_id: TnId) -> ClResult<Vec<DocFormat>> {
 	let rows = sqlx::query(
 		"SELECT content_type, publisher_tag, app_name, format_version, store_tp, nav_param, \
-		 search, x, updated_at \
+		 search, doc_schema, min_doc_schema, x, updated_at \
 		 FROM doc_formats WHERE tn_id=? AND status='A' ORDER BY content_type",
 	)
 	.bind(tn_id.0)
@@ -57,8 +57,8 @@ pub async fn upsert(db: &SqlitePool, tn_id: TnId, fmt: &UpsertDocFormat<'_>) -> 
 	sqlx::query(
 		"INSERT INTO doc_formats \
 		 (tn_id, content_type, publisher_tag, app_name, format_version, store_tp, nav_param, \
-		 search, x) \
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+		 search, doc_schema, min_doc_schema, x) \
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
 		 ON CONFLICT(tn_id, content_type) DO UPDATE SET \
 			publisher_tag = excluded.publisher_tag, \
 			app_name = excluded.app_name, \
@@ -66,6 +66,8 @@ pub async fn upsert(db: &SqlitePool, tn_id: TnId, fmt: &UpsertDocFormat<'_>) -> 
 			store_tp = excluded.store_tp, \
 			nav_param = excluded.nav_param, \
 			search = excluded.search, \
+			doc_schema = excluded.doc_schema, \
+			min_doc_schema = excluded.min_doc_schema, \
 			x = excluded.x, \
 			status = 'A'",
 	)
@@ -77,6 +79,8 @@ pub async fn upsert(db: &SqlitePool, tn_id: TnId, fmt: &UpsertDocFormat<'_>) -> 
 	.bind(fmt.store_tp)
 	.bind(fmt.nav_param)
 	.bind(search)
+	.bind(fmt.doc_schema)
+	.bind(fmt.min_doc_schema)
 	.bind(x)
 	.execute(db)
 	.await
@@ -119,6 +123,8 @@ fn map_row(row: &SqliteRow) -> Result<DocFormat, sqlx::Error> {
 		store_tp: row.try_get::<Option<String>, _>("store_tp")?.map(Into::into),
 		nav_param: row.try_get::<Option<String>, _>("nav_param")?.map(Into::into),
 		search: parse_json(row.try_get::<Option<String>, _>("search")?.as_deref(), "search"),
+		doc_schema: row.try_get::<Option<i64>, _>("doc_schema")?,
+		min_doc_schema: row.try_get::<Option<i64>, _>("min_doc_schema")?,
 		x: parse_json(row.try_get::<Option<String>, _>("x")?.as_deref(), "x"),
 		updated_at: ApiTime(row.try_get::<Option<i64>, _>("updated_at")?.unwrap_or(0)),
 	})

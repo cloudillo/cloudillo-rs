@@ -32,7 +32,7 @@ use std::{
 
 use async_trait::async_trait;
 use cloudillo_core::scheduler::{Task, TaskId};
-use cloudillo_types::meta_adapter::{SearchObject, SearchPart};
+use cloudillo_types::meta_adapter::{FileView, SearchObject, SearchPart};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -166,6 +166,7 @@ pub async fn index_document(app: &App, tn_id: TnId, file_id: &str) -> ClResult<(
 	// trashed file) immediately before this. A narrower guard here would rebuild
 	// the `'D'` rows it had just deleted.
 	if !crate::objects::is_indexable(&file) {
+		refresh_schema(app, tn_id, &file).await;
 		return forget(app, tn_id, file_id).await;
 	}
 
@@ -180,6 +181,7 @@ pub async fn index_document(app: &App, tn_id: TnId, file_id: &str) -> ClResult<(
 		_ => None,
 	};
 	let Some(rules) = rules else {
+		refresh_schema(app, tn_id, &file).await;
 		return app.meta_adapter.delete_search_object(tn_id, OBJ_DOC, file_id).await;
 	};
 
@@ -187,8 +189,8 @@ pub async fn index_document(app: &App, tn_id: TnId, file_id: &str) -> ClResult<(
 	// the process-wide permit and `docs` is dropped before the permit is released
 	// — see [`crate::MATERIALIZE_PERMIT`]. `BuiltPart` owns its strings, so
 	// nothing borrows the export past the end of this block. Do not widen the
-	// block to cover the adapter write below: the permit must not be held across
-	// a database round trip.
+	// block to cover the `replace_search_object` below: the one write made under the
+	// permit is the single-row `store_schema`.
 	let parts = {
 		let _permit = crate::MATERIALIZE_PERMIT
 			.acquire()
@@ -198,7 +200,10 @@ pub async fn index_document(app: &App, tn_id: TnId, file_id: &str) -> ClResult<(
 		// Both stores hand back the same `"{collection}/{doc_id}"` shape, so the
 		// manifest and everything below it are store-agnostic.
 		let mut docs = if store_tp == Some(STORE_CRDT) {
-			cloudillo_file::crdt_export::export_all(app, tn_id, file_id).await?
+			let (schema, docs) =
+				cloudillo_file::crdt_export::export_with_schema(app, tn_id, file_id).await?;
+			store_schema(app, tn_id, &file, schema).await;
+			docs
 		} else {
 			app.rtdb_adapter.export_all(tn_id, file_id).await?
 		};
@@ -246,6 +251,69 @@ pub async fn index_document(app: &App, tn_id: TnId, file_id: &str) -> ClResult<(
 			&parts.iter().map(BuiltPart::as_search_part).collect::<Vec<_>>(),
 		)
 		.await
+}
+
+/// Whether `files.doc_schema` is kept for this file: a local CRDT document only. A
+/// reference holds no local bytes, and its `file_id` is chosen by the upstream.
+fn tracks_schema(file: &FileView) -> bool {
+	file.file_tp.as_deref() == Some(STORE_CRDT) && file.upstream_tag.is_none()
+}
+
+/// Whether the schema has to be read again: never read, or still below what the format writes.
+/// Schemas only go up, so a document that reached `current` is settled. With no format in
+/// effect there is nothing to compare with, and one read is enough until there is.
+fn needs_schema_read(stored: Option<i64>, current: Option<i64>) -> bool {
+	stored.is_none_or(|s| current.is_some_and(|c| s < c))
+}
+
+/// Re-read and store the schema of a document that gets no deep rows: it is tracked
+/// whether or not the document is searchable. A settled one is skipped, because a read
+/// replays the whole update log. Failures are logged, never propagated.
+///
+/// Takes [`crate::MATERIALIZE_PERMIT`], so never call it while holding that permit.
+async fn refresh_schema(app: &App, tn_id: TnId, file: &FileView) {
+	if !tracks_schema(file) {
+		return;
+	}
+	let current = match file.content_type.as_deref() {
+		Some(content_type) => cloudillo_core::doc_format::resolve(app, tn_id, content_type)
+			.await
+			.inspect_err(|e| warn!(content_type, error = %e, "Cannot read doc format"))
+			.ok()
+			.flatten()
+			.and_then(|format| format.doc_schema),
+		None => None,
+	};
+	if !needs_schema_read(file.doc_schema, current) {
+		return;
+	}
+	let file_id = file.index_id();
+	let Ok(_permit) = crate::MATERIALIZE_PERMIT.acquire().await else {
+		warn!(tn_id = %tn_id, file_id, "Document schema not read: search index permit closed");
+		return;
+	};
+	match cloudillo_file::crdt_export::read_doc_schema(app, tn_id, file_id).await {
+		Ok(schema) => store_schema(app, tn_id, file, schema).await,
+		Err(e) => warn!(tn_id = %tn_id, file_id, error = %e, "Failed to read document schema"),
+	}
+}
+
+/// Store a schema just read from the document's update log. Call with
+/// [`crate::MATERIALIZE_PERMIT`] held since before that read: runs are then serialized,
+/// so the last writer has read the newest log. Never fails the index run.
+async fn store_schema(app: &App, tn_id: TnId, file: &FileView, schema: i64) {
+	if !tracks_schema(file) {
+		return;
+	}
+	// Not compared with `file.doc_schema`, which was read before the permit.
+	if let Err(e) = app
+		.meta_adapter
+		.update_file_doc_schema(tn_id, &file.entry_id, Some(schema))
+		.await
+	{
+		warn!(tn_id = %tn_id, file_id = %file.index_id(), error = %e,
+			"Failed to store document schema");
+	}
 }
 
 /// Drop the deep parts of a file that is gone or deleted.
@@ -611,6 +679,20 @@ impl Task<App> for IndexDocumentTask {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_settled_schema_is_not_read_again() {
+		for (stored, current, expected) in [
+			(None, None, true),
+			(None, Some(2), true),
+			(Some(1), None, false),
+			(Some(1), Some(2), true),
+			(Some(2), Some(2), false),
+			(Some(3), Some(2), false),
+		] {
+			assert_eq!(needs_schema_read(stored, current), expected, "{stored:?} / {current:?}");
+		}
+	}
 
 	fn notillo_rules() -> IndexRules {
 		IndexRules::parse(&serde_json::json!({

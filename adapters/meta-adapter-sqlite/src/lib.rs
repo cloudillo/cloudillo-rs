@@ -953,6 +953,19 @@ impl MetaAdapter for MetaAdapterSqlite {
 		file::update_data(&self.db, tn_id, file_id, opts).await
 	}
 
+	async fn update_file_doc_schema(
+		&self,
+		tn_id: TnId,
+		file_id: &str,
+		doc_schema: Option<i64>,
+	) -> ClResult<()> {
+		file::update_doc_schema(&self.db, tn_id, file_id, doc_schema).await
+	}
+
+	async fn count_doc_schemas(&self, tn_id: TnId) -> ClResult<Vec<(Box<str>, Option<i64>, i64)>> {
+		file::count_doc_schemas(&self.dbr, tn_id).await
+	}
+
 	async fn move_entry_subtree(
 		&self,
 		tn_id: TnId,

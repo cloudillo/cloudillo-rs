@@ -135,6 +135,7 @@ fn all_api_tables() -> axum::Router<crate::prelude::App> {
 		.merge(search::search())
 		.merge(search::reindex())
 		.merge(search::doc_formats())
+		.merge(search::doc_schemas_public())
 		.merge(shared::well_known_dav())
 		.merge(site::config())
 		.merge(websocket::all())

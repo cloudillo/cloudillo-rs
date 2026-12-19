@@ -134,8 +134,8 @@ const FILE_VIEW_COLS: &str = concat!(
 	e.parent_id, f.root_id, e.file_name, ",
 	file_tp_expr!(),
 	" AS file_tp, \
-	e.created_at, f.accessed_at, f.modified_at, e.status, e.tags, e.upstream_tag, e.owner_tag, \
-	e.action_id, COALESCE(f.preset, e.ref_preset) AS preset, \
+	e.created_at, f.accessed_at, f.modified_at, f.doc_schema, e.status, e.tags, e.upstream_tag, \
+	e.owner_tag, e.action_id, COALESCE(f.preset, e.ref_preset) AS preset, \
 	CASE WHEN e.f_id IS NULL AND e.ref_file_id IS NULL THEN 'cloudillo/folder' \
 	ELSE COALESCE(f.content_type, e.ref_content_type) END AS content_type, e.visibility, \
 	e.hidden, COALESCE(f.x, e.ref_x) AS x, e.broken_at, e.broken_reason, e.channel, \
@@ -864,6 +864,27 @@ pub(crate) async fn list(
 	}
 	if let Some(before) = opts.modified_before {
 		query.push(" AND COALESCE(f.modified_at, e.updated_at) < ").push_bind(before.0);
+	}
+
+	// Unknown schema (a reference, or not read yet) is NULL: not old, so the comparison drops it.
+	if opts.outdated == Some(true) {
+		if opts.outdated_formats.is_empty() {
+			query.push(" AND 1=0");
+		} else {
+			query.push(" AND f.file_tp='CRDT' AND (");
+			for (i, (content_type, doc_schema)) in opts.outdated_formats.iter().enumerate() {
+				if i > 0 {
+					query.push(" OR ");
+				}
+				query
+					.push("(f.content_type=")
+					.push_bind(&**content_type)
+					.push(" AND f.doc_schema < ")
+					.push_bind(*doc_schema)
+					.push(")");
+			}
+			query.push(")");
+		}
 	}
 
 	// Determine sort order
@@ -2442,6 +2463,45 @@ pub(crate) async fn update_data(
 	Ok(())
 }
 
+/// Set `files.doc_schema` on the content row of the entry `file_id` names.
+pub(crate) async fn update_doc_schema(
+	db: &SqlitePool,
+	tn_id: TnId,
+	file_id: &str,
+	doc_schema: Option<i64>,
+) -> ClResult<()> {
+	let Some(e_id) = resolve_entry(db, tn_id, file_id).await? else {
+		return Ok(());
+	};
+	sqlx::query(
+		"UPDATE files SET doc_schema=? \
+		 WHERE f_id=(SELECT f_id FROM entries WHERE e_id=?) AND doc_schema IS NOT ?",
+	)
+	.bind(doc_schema)
+	.bind(e_id)
+	.bind(doc_schema)
+	.execute(db)
+	.await
+	.db()?;
+	Ok(())
+}
+
+/// Live CRDT documents per `(content_type, doc_schema)`; `None` = schema not read yet.
+pub(crate) async fn count_doc_schemas(
+	db: &SqlitePool,
+	tn_id: TnId,
+) -> ClResult<Vec<(Box<str>, Option<i64>, i64)>> {
+	let mut q = sqlx::QueryBuilder::new(
+		"SELECT f.content_type, f.doc_schema, COUNT(*) \
+		 FROM entries e JOIN files f ON f.f_id=e.f_id \
+		 WHERE f.file_tp='CRDT' AND f.content_type IS NOT NULL AND e.status='A' AND e.tn_id=",
+	);
+	q.push_bind(tn_id.0);
+	push_not_under_trash_or_managed(&mut q, tn_id);
+	q.push(" GROUP BY 1, 2 ORDER BY 1, 2");
+	q.build_query_as().fetch_all(db).await.db()
+}
+
 // The literal `64` in `SUBTREE_CTE` and `count_channel_entries` is `MAX_PARENT_DEPTH`.
 const _: () = assert!(MAX_PARENT_DEPTH == 64);
 
@@ -2718,6 +2778,7 @@ fn row_to_file_view(row: &SqliteRow, user_data: Option<FileUserData>) -> ClResul
 		content_type: row.try_get("content_type").ok().flatten(),
 		file_name: row.try_get("file_name").db()?,
 		file_tp: row.try_get("file_tp").ok().flatten(),
+		doc_schema: row.try_get("doc_schema").ok().flatten(),
 		size: row.try_get::<Option<i64>, _>("size").ok().flatten().map(i64::cast_unsigned),
 		created_at: row.try_get::<i64, _>("created_at").map(ApiTime).db()?,
 		accessed_at: accessed_at.map(ApiTime),
@@ -3826,6 +3887,81 @@ mod tests {
 		assert_eq!(names(&s.db, &opts).await, ["fa", "fb"]);
 		let opts = ListFileOptions { modified_after: Some(ApiTime(1000)), ..Default::default() };
 		assert_eq!(names(&s.db, &opts).await, ["A", "B"]);
+	}
+
+	#[tokio::test]
+	async fn list_outdated() {
+		let s = seed().await;
+		for (id, content_type, file_tp, schema) in [
+			("unread", "test/doc", "CRDT", None),
+			("old", "test/doc", "CRDT", Some(1)),
+			("current", "test/doc", "CRDT", Some(2)),
+			("other", "test/other", "CRDT", None),
+			("rtdb", "test/doc", "RTDB", None),
+		] {
+			let opts = CreateFile {
+				file_id: Some(id.into()),
+				content_type: content_type.into(),
+				file_name: id.into(),
+				file_tp: Some(file_tp.into()),
+				status: Some(FileStatus::Active),
+				..Default::default()
+			};
+			super::create(&s.db, TnId(1), opts).await.expect("create");
+			super::update_doc_schema(&s.db, TnId(1), id, schema).await.expect("doc_schema");
+		}
+		let mut opts = ListFileOptions {
+			outdated: Some(true),
+			outdated_formats: vec![("test/doc".into(), 2)],
+			..Default::default()
+		};
+		assert_eq!(names(&s.db, &opts).await, ["old"]);
+		let files = super::list(&s.db, TnId(1), &opts).await.expect("list");
+		let old = files.iter().find(|f| &*f.file_name == "old").expect("old");
+		assert_eq!(old.doc_schema, Some(1));
+
+		opts.outdated_formats.clear();
+		assert!(names(&s.db, &opts).await.is_empty());
+		opts.outdated = None;
+		assert!(names(&s.db, &opts).await.contains(&"current".to_string()));
+	}
+
+	#[tokio::test]
+	async fn count_doc_schemas() {
+		let s = seed().await;
+		for (id, parent, content_type, file_tp, status, schema) in [
+			("unread", None, "test/doc", "CRDT", FileStatus::Active, None),
+			("zero", Some("A"), "test/doc", "CRDT", FileStatus::Active, Some(0)),
+			("two", None, "test/doc", "CRDT", FileStatus::Active, Some(2)),
+			("other", None, "test/other", "CRDT", FileStatus::Active, Some(1)),
+			("rtdb", None, "test/doc", "RTDB", FileStatus::Active, None),
+			("pending", None, "test/doc", "CRDT", FileStatus::Pending, None),
+			("trashed", Some(TRASH_PARENT_ID), "test/doc", "CRDT", FileStatus::Active, None),
+			("in_trashed", Some("TS"), "test/doc", "CRDT", FileStatus::Active, None),
+		] {
+			let opts = CreateFile {
+				file_id: Some(id.into()),
+				parent_id: parent.map(Into::into),
+				content_type: content_type.into(),
+				file_name: id.into(),
+				file_tp: Some(file_tp.into()),
+				status: Some(status),
+				..Default::default()
+			};
+			super::create(&s.db, TnId(1), opts).await.expect("create");
+			super::update_doc_schema(&s.db, TnId(1), id, schema).await.expect("doc_schema");
+		}
+		let counts = super::count_doc_schemas(&s.db, TnId(1)).await.expect("count");
+		assert_eq!(
+			counts,
+			[
+				("test/doc".into(), None, 1),
+				("test/doc".into(), Some(0), 1),
+				("test/doc".into(), Some(2), 1),
+				("test/other".into(), Some(1), 1)
+			]
+		);
+		assert!(super::count_doc_schemas(&s.db, TnId(2)).await.expect("count").is_empty());
 	}
 
 	#[tokio::test]

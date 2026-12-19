@@ -6,6 +6,7 @@
 pub mod audit;
 pub mod backup;
 pub mod cert;
+pub mod doc_schema;
 pub mod email;
 pub mod invite;
 pub mod maintenance;

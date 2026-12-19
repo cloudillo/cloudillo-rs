@@ -816,6 +816,14 @@ pub async fn get_file_list(
 	let limit = opts.limit.unwrap_or(30) as usize; // clamped to 1..=200 at the top
 	let sort_field = opts.sort.as_deref().unwrap_or("created");
 
+	if opts.outdated == Some(true) {
+		opts.outdated_formats = cloudillo_core::doc_format::resolve_list(&app, tn_id)
+			.await?
+			.into_iter()
+			.filter_map(|(fmt, _)| fmt.doc_schema.map(|schema| (fmt.content_type, schema)))
+			.collect();
+	}
+
 	let files = app.meta_adapter.list_files(tn_id, &opts).await?;
 
 	// Compute access_level (Read/Write) for each file

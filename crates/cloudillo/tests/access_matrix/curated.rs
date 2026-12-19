@@ -1693,10 +1693,39 @@ const PUT_COMMUNITY_BAD_REF: Route = Call(
 const REFRESH_UNTRACKED: Route = Call("POST", "/api/profiles/zqm-untracked.test/refresh", "");
 const TAGS: Route = Call("GET", "/api/tags", "");
 const FORMATS: Route = Call("GET", "/api/doc-formats", "");
+const DOC_SCHEMAS: Route = Get("/api/doc-schemas");
 const FORMAT_PUT: Route = Call(
 	"PUT",
 	"/api/doc-formats/zqm%2Fmatrix",
-	r#"{"publisherIdTag":"zqm.test","appName":"zqm"}"#,
+	r#"{"publisherIdTag":"zqm.test","appName":"zqm","formatVersion":1000000,"storeType":"RTDB"}"#,
+);
+const FORMAT_PUT_NO_VERSION: Route = Call(
+	"PUT",
+	"/api/doc-formats/zqm%2Fbad",
+	r#"{"publisherIdTag":"zqm.test","appName":"zqm","storeType":"RTDB"}"#,
+);
+const FORMAT_PUT_NO_STORE: Route = Call(
+	"PUT",
+	"/api/doc-formats/zqm%2Fbad",
+	r#"{"publisherIdTag":"zqm.test","appName":"zqm","formatVersion":1000000}"#,
+);
+const FORMAT_PUT_CRDT_NO_MAX: Route = Call(
+	"PUT",
+	"/api/doc-formats/zqm%2Fbad",
+	r#"{"publisherIdTag":"zqm.test","appName":"zqm","formatVersion":1000000,"storeType":"CRDT",
+		"minDocSchema":1}"#,
+);
+const FORMAT_PUT_CRDT_NO_MIN: Route = Call(
+	"PUT",
+	"/api/doc-formats/zqm%2Fbad",
+	r#"{"publisherIdTag":"zqm.test","appName":"zqm","formatVersion":1000000,"storeType":"CRDT",
+		"docSchema":1}"#,
+);
+const FORMAT_PUT_RTDB_RANGE: Route = Call(
+	"PUT",
+	"/api/doc-formats/zqm%2Fbad",
+	r#"{"publisherIdTag":"zqm.test","appName":"zqm","formatVersion":1000000,"storeType":"RTDB",
+		"docSchema":1,"minDocSchema":1}"#,
 );
 const FORMAT_DEL: Route = Call("DELETE", "/api/doc-formats/zqm%2Fmatrix", "");
 const ADDR_BOOKS: Route = Call("GET", "/api/address-books", "");
@@ -1797,7 +1826,7 @@ const FILE_META: Route = Call("GET", "/api/files/{obj}/metadata", "");
 /// Management routes: admin, settings writes, profile writes and settings, tags, doc formats,
 /// the `require_leader` and `require_tenant_self` groups, session helpers, IdP, file shares and
 /// refs. Allow rows run in table order, so a write precedes the delete that clears it.
-/// Ids are grouped by topic, not number. Next free id: MG-1111 (bump when adding; the
+/// Ids are grouped by topic, not number. Next free id: MG-1126 (bump when adding; the
 /// [`GRIDS`] route tables such as `OWNER_CRED_ROUTES` draw from the same sequence).
 pub const MG: &[Row] = &[
 	// `/api/admin/*`: SADM only.
@@ -1985,7 +2014,23 @@ pub const MG: &[Row] = &[
 	("MG-50", "m_leader@club", "", FORMATS, "Allow"),
 	("MG-51", "m_contributor@club", "", FORMATS, "Deny"),
 	("MG-52", "stranger@alice", "", FORMATS, "Deny"),
+	// The schema ranges alone are public: another node's shell reads them without a credential.
+	("MG-1111", "anon@alice", "", DOC_SCHEMAS, "Allow"),
+	("MG-1112", "stranger@alice", "", DOC_SCHEMAS, "Allow"),
+	("MG-1116", "sharelink-r@alice", "", DOC_SCHEMAS, "Allow"),
+	("MG-1117", "follower@alice", "", DOC_SCHEMAS, "Allow"),
+	("MG-1118", "m_contributor@club", "", DOC_SCHEMAS, "Allow"),
+	("MG-1119", "apikey-dav@alice", "", DOC_SCHEMAS, "Allow"),
+	// A refused key is a 401, never a step-down to anonymous.
+	("MG-1120", "idp-key@alice", "", DOC_SCHEMAS, "Deny"),
+	("MG-1113", "anon@alice", "", FORMATS, "Deny"),
 	("MG-53", "owner@alice", "", FORMAT_PUT, "Allow"),
+	// Version information is required; only a CRDT format has a schema range.
+	("MG-1121", "owner@alice", "", FORMAT_PUT_NO_VERSION, "400"),
+	("MG-1122", "owner@alice", "", FORMAT_PUT_NO_STORE, "400"),
+	("MG-1123", "owner@alice", "", FORMAT_PUT_CRDT_NO_MAX, "400"),
+	("MG-1124", "owner@alice", "", FORMAT_PUT_CRDT_NO_MIN, "400"),
+	("MG-1125", "owner@alice", "", FORMAT_PUT_RTDB_RANGE, "400"),
 	("MG-54", "m_leader@club", "", FORMAT_PUT, "Deny"),
 	("MG-55", "sharelink-w@alice", "", FORMAT_PUT, "Deny"),
 	("MG-56", "owner@alice", "", FORMAT_DEL, "Allow"),
@@ -2281,7 +2326,7 @@ pub const MG: &[Row] = &[
 		Call(
 			"PUT",
 			"/api/doc-formats/zqm%2Fheld",
-			r#"{"publisherIdTag":"zqm.test","appName":"zqm"}"#,
+			r#"{"publisherIdTag":"zqm.test","appName":"zqm","formatVersion":1000000,"storeType":"RTDB"}"#,
 		),
 		"Deny",
 	),
@@ -2866,6 +2911,7 @@ pub const MG: &[Row] = &[
 	("MG-508", "m_leader@club", "", Get("/api/auth/audit"), "Deny"),
 	("MG-509", "owner-sadm@admin", "", Get("/api/auth/audit"), "Allow"),
 	("MG-510", "owner-sadm@admin", "", Get("/api/admin/audit"), "Allow"),
+	("MG-1114", "owner-sadm@admin", "", Get("/api/admin/doc-schemas"), "Allow"),
 	("MG-511", "owner-sadm@admin", "", Get("/api/admin/audit"), "Allow"),
 	// `{}` is refused, not read as "clear the expiry".
 	("MG-526", "owner-sadm@admin", "", Call("PATCH", "/api/admin/tenants/trash.test", "{}"), "400"),
@@ -3863,6 +3909,7 @@ const ADMIN_ROUTES: &[(&str, Route)] = &[
 	("MG-223", Call("POST", "/api/admin/proxy-sites/1/renew", "{}")),
 	("MG-224", Call("POST", "/api/admin/community-invites", "{}")),
 	("MG-496", Get("/api/admin/audit")),
+	("MG-1115", Get("/api/admin/doc-schemas")),
 	("MG-497", Get("/api/admin/audit")),
 	("MG-498", Call("POST", "/api/admin/tenants/trash.test/mfa/reset", "{}")),
 	("MG-499", Call("POST", "/api/admin/tenants/trash.test/suspend", "{}")),

@@ -962,6 +962,7 @@ pub async fn duplicate_file(
 		}
 	}
 
+	let is_crdt = file_tp == "CRDT";
 	let created = app
 		.meta_adapter
 		.create_file(
@@ -986,6 +987,19 @@ pub async fn duplicate_file(
 			},
 		)
 		.await?;
+
+	// The copy holds the source's content, so its schema too. Not worth failing a finished
+	// duplicate over: the first edit's index run reads it from the document.
+	if is_crdt
+		&& file.doc_schema.is_some()
+		&& let Err(e) = app
+			.meta_adapter
+			.update_file_doc_schema(tn_id, &created.entry_id, file.doc_schema)
+			.await
+	{
+		warn!(tn_id = %tn_id, file_id = %new_file_id, error = %e,
+			"Failed to copy the document schema to a duplicate");
+	}
 
 	info!("User {} duplicated file {} -> {}", auth.id_tag, file_id, new_file_id);
 	cloudillo_core::search_index_file(&app, tn_id, &new_file_id);

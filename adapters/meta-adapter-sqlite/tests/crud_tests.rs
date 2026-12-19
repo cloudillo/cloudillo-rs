@@ -910,6 +910,8 @@ async fn doc_format_claim_round_trips_and_deletes() {
 				store_tp: Some("RTDB"),
 				nav_param: Some("nav"),
 				search: Some(&rules),
+				doc_schema: Some(2),
+				min_doc_schema: Some(1),
 				x: None,
 			},
 		)
@@ -927,6 +929,7 @@ async fn doc_format_claim_round_trips_and_deletes() {
 	// The column must be INTEGER-declared: a TEXT affinity coerces the bound i64 back
 	// to a string, and `map_row`'s panicking accessor then dies on the next read.
 	assert_eq!(fmt.format_version, Some(1_000_000));
+	assert_eq!((fmt.doc_schema, fmt.min_doc_schema), (Some(2), Some(1)));
 
 	assert_eq!(adapter.list_doc_formats(tn_id).await.expect("list").len(), 1);
 
@@ -942,6 +945,8 @@ async fn doc_format_claim_round_trips_and_deletes() {
 				store_tp: Some("RTDB"),
 				nav_param: Some("nav"),
 				search: Some(&rules),
+				doc_schema: Some(3),
+				min_doc_schema: None,
 				x: None,
 			},
 		)
@@ -954,6 +959,7 @@ async fn doc_format_claim_round_trips_and_deletes() {
 		.expect("read")
 		.expect("present");
 	assert_eq!(fmt.format_version, Some(1_001_000));
+	assert_eq!((fmt.doc_schema, fmt.min_doc_schema), (Some(3), None));
 
 	adapter.delete_doc_format(tn_id, "cloudillo/notillo").await.expect("delete");
 	assert!(

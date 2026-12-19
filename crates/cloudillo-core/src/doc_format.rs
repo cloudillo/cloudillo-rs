@@ -14,6 +14,10 @@
 //! (`DELETE /api/doc-formats/{content_type}`) reverts to the bundled entry; there
 //! is no way to suppress a bundled format outright, only to override it.
 //!
+//! One exception: a row without a schema range, written before those columns existed,
+//! takes the range of the bundled entry when both name the same app. Nothing else is
+//! merged, and a different app's row never inherits one. See [`with_schema_range`].
+//!
 //! Every *reader* goes through here so the two tiers cannot drift apart. The
 //! *writer* deliberately does not: `put_doc_format`'s claim check reads the tenant
 //! row alone, because a bundled manifest is a default rather than a claim.
@@ -125,6 +129,19 @@ pub fn new_doc_format_cache() -> DocFormatCache {
 	DocFormatCache::new(DOC_FORMAT_CACHE_CAPACITY)
 }
 
+/// Fill a tenant row's missing schema range from the same app's bundled entry.
+fn with_schema_range(mut row: DocFormat, bundled: Option<&DocFormat>) -> DocFormat {
+	if row.doc_schema.is_none()
+		&& let Some(bundled) = bundled
+		&& bundled.publisher_tag == row.publisher_tag
+		&& bundled.app_name == row.app_name
+	{
+		row.doc_schema = bundled.doc_schema;
+		row.min_doc_schema = bundled.min_doc_schema;
+	}
+	row
+}
+
 /// The format that governs `content_type` for this tenant, if any.
 pub async fn resolve(app: &App, tn_id: TnId, content_type: &str) -> ClResult<Option<DocFormat>> {
 	// Absent when `App` is built without the server crate's extension set — in
@@ -137,9 +154,10 @@ pub async fn resolve(app: &App, tn_id: TnId, content_type: &str) -> ClResult<Opt
 		return Ok(cached);
 	}
 
+	let bundled = app.bundled_apps.get(content_type);
 	let resolved = match app.meta_adapter.read_doc_format(tn_id, content_type).await? {
-		Some(row) => Some(row),
-		None => app.bundled_apps.get(content_type).cloned(),
+		Some(row) => Some(with_schema_range(row, bundled)),
+		None => bundled.cloned(),
 	};
 
 	if let Some(cache) = cache {
@@ -162,7 +180,8 @@ pub async fn resolve_list(app: &App, tn_id: TnId) -> ClResult<Vec<(DocFormat, So
 	let rows = app.meta_adapter.list_doc_formats(tn_id).await?;
 	let mut out: Vec<(DocFormat, Source)> = Vec::with_capacity(rows.len() + app.bundled_apps.len());
 	for row in rows {
-		out.push((row, Source::Tenant));
+		let bundled = app.bundled_apps.get(&row.content_type);
+		out.push((with_schema_range(row, bundled), Source::Tenant));
 	}
 	for bundled in app.bundled_apps.iter() {
 		if !out.iter().any(|(fmt, _)| fmt.content_type == bundled.content_type) {
@@ -185,9 +204,33 @@ mod tests {
 			store_tp: Some("CRDT".into()),
 			nav_param: Some(nav_param.into()),
 			search: None,
+			doc_schema: None,
+			min_doc_schema: None,
 			x: None,
 			updated_at: Timestamp(0).into(),
 		}
+	}
+
+	#[test]
+	fn only_the_same_apps_row_without_a_range_inherits_the_bundled_one() {
+		let with_range = |doc, min| DocFormat {
+			doc_schema: doc,
+			min_doc_schema: min,
+			..format("cloudillo/quillo", "nav")
+		};
+		let bundled = with_range(Some(3), Some(1));
+		let range = |row| {
+			let f = with_schema_range(row, Some(&bundled));
+			(f.doc_schema, f.min_doc_schema)
+		};
+
+		assert_eq!(range(with_range(None, None)), (Some(3), Some(1)));
+		assert_eq!(range(with_range(Some(2), Some(2))), (Some(2), Some(2)));
+		let other_app = DocFormat { app_name: "otherillo".into(), ..with_range(None, None) };
+		assert_eq!(range(other_app), (None, None));
+		let other_publisher =
+			DocFormat { publisher_tag: "bob.example".into(), ..with_range(None, None) };
+		assert_eq!(range(other_publisher), (None, None));
 	}
 
 	#[test]

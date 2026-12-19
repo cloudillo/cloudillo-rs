@@ -521,7 +521,7 @@ const CALENDAR_ALARM_INDEX_DDL: &str = "CREATE INDEX IF NOT EXISTS idx_cobj_next
 /// Initialize the database schema with all required tables and indexes
 pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 	// Current schema version - update this when adding new migrations
-	const CURRENT_DB_VERSION: i64 = 78;
+	const CURRENT_DB_VERSION: i64 = 79;
 
 	let mut tx = db.begin().await?;
 
@@ -702,6 +702,7 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			merged_into integer,		-- Deduped pending upload: the surviving f_id
 			accessed_at INTEGER,		-- Global: when anyone last accessed this file
 			modified_at INTEGER,		-- Global: when anyone last modified this file
+			doc_schema integer,			-- CRDT only: the document's `m.schema`, NULL = not read yet
 			updated_at INTEGER DEFAULT (unixepoch()),
 			PRIMARY KEY(f_id)
 		)",
@@ -1422,6 +1423,8 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			store_tp char(4),
 			nav_param text,
 			search json,
+			doc_schema integer,
+			min_doc_schema integer,
 			x json,
 			status char(1) DEFAULT 'A',
 			created_at INTEGER DEFAULT (unixepoch()),
@@ -3671,6 +3674,14 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 		.execute(&mut *tx)
 		.await?;
 		set_db_version(&mut tx, 78).await?;
+	}
+
+	// Migration v79: document schema range per content type, current schema per document.
+	if version < 79 {
+		add_column_if_missing(&mut tx, "doc_formats", "doc_schema", "integer").await?;
+		add_column_if_missing(&mut tx, "doc_formats", "min_doc_schema", "integer").await?;
+		add_column_if_missing(&mut tx, "files", "doc_schema", "integer").await?;
+		set_db_version(&mut tx, 79).await?;
 	}
 
 	// Unversioned and idempotent: a DB that reached v58 on a pre-rename build still has

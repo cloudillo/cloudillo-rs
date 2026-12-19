@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Szilárd Hajba
 // SPDX-License-Identifier: MPL-2.0
 
-//! `/api/search/**`, `/api/doc-formats/**`.
+//! `/api/search/**`, `/api/doc-formats/**`, `/api/doc-schemas`.
 //!
 //! ## Method matrix
 //!
@@ -11,15 +11,17 @@
 //! | `/api/search/reindex`             | | `reindex()` ᴸ | | |
 //! | `/api/doc-formats`                | `doc_formats()` ᴱ | | | |
 //! | `/api/doc-formats/{content_type}` | | | `doc_formats()` ᴱ | `doc_formats()` ᴱ |
+//! | `/api/doc-schemas`                | `doc_schemas_public()` | | | |
 //!
 //! ᴱ auth only — handler self-enforces. ᴸ `require_leader`. ᴼ `optional_auth` —
 //! the handler self-enforces `SubjectAccessLevel`, including the guest case, and
 //! drops `'P'` profile rows for an unauthenticated caller. ᴿ additionally rate
 //! limited in its own `"search"` bucket, because a search is an unauthenticated
-//! full-corpus FTS scan rather than a bounded lookup. Guards for `search()` are
-//! in `routes/public.rs`, the other two in `routes/protected.rs`.
+//! full-corpus FTS scan rather than a bounded lookup. Guards for `search()`
+//! and `doc_schemas_public()` are in `routes/public.rs`, the other two in
+//! `routes/protected.rs`.
 //!
-//! The three tables are separate because they answer to three different
+//! The first three tables are separate because they answer to three different
 //! credentials. `cloudillo_core::scope::scope_permits` whitelists `/api/search`
 //! for `TokenScope::File`, so an app or share-link guest can search inside the
 //! one document it holds — that whitelist is an **exact** path match, so the
@@ -29,6 +31,9 @@
 //! unscoped credential — in practice the shell's, acting on a verified app's
 //! behalf. `/api/search/reindex` narrows further still: only a tenant owner or
 //! community leader may start a sweep over a whole tenant.
+//!
+//! `/api/doc-schemas` needs no credential: it is only the schema range per content
+//! type, which a shell on another node reads before opening a document hosted here.
 //!
 //! Handlers live in `cloudillo-search`; kept here to match their URL prefix.
 
@@ -65,6 +70,11 @@ pub(crate) fn doc_formats() -> Router<App> {
 			put(cloudillo_search::format::put_doc_format)
 				.delete(cloudillo_search::format::delete_doc_format),
 		)
+}
+
+/// Schema range per content type. Public — see the module docs.
+pub(crate) fn doc_schemas_public() -> Router<App> {
+	Router::new().route("/api/doc-schemas", get(cloudillo_search::format::get_doc_schemas))
 }
 
 // vim: ts=4

@@ -72,6 +72,7 @@ pub(super) fn init(app: App) -> Router<App> {
 		)
 		.merge(tables::file::list_public())
 		.merge(tables::profile::channels_public())
+		.merge(tables::search::doc_schemas_public())
 		.layer(RateLimitLayer::new(limiter.clone(), "general", mode));
 
 	Router::new()

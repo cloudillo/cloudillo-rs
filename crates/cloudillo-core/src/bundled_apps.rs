@@ -26,15 +26,17 @@
 //! blob — and a backend upgrade must never silently repoint it at a bundled app.
 //! `DELETE /api/doc-formats/{content_type}` drops the row and reverts to the
 //! bundled entry. There is no way to *suppress* a bundled format, only to override
-//! it; see `cloudillo_core::doc_format` for the resolution itself.
+//! it; see `cloudillo_core::doc_format` for the resolution itself, and for the one
+//! exception: a row with no schema range.
 //!
 //! # Failure is not fatal
 //!
 //! `DIST_DIR` is externally supplied data that a deployment can point anywhere,
 //! and dev checkouts frequently have no `dist` at all. A missing directory, an
-//! unreadable file, malformed JSON or an invalid `search` block therefore degrade
-//! — to an empty registry, or to one format fewer — rather than failing startup.
-//! An empty registry leaves resolution entirely to the tenant's own rows.
+//! unreadable file, malformed JSON, or a format with an invalid `search` block, a
+//! missing `formatVersion` or a bad schema range therefore degrade — to an empty registry,
+//! or to one format fewer — rather than failing startup. An empty registry leaves
+//! resolution entirely to the tenant's own rows.
 //!
 //! # Bundle sandbox fails closed
 //!
@@ -51,7 +53,7 @@ use std::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use cloudillo_types::meta_adapter::DocFormat;
+use cloudillo_types::meta_adapter::{DocFormat, check_doc_schema_range};
 
 use crate::prelude::*;
 
@@ -131,6 +133,22 @@ impl BundledAppRegistry {
 						"Bundled manifest has an invalid search block; skipping this format");
 					continue;
 				}
+				let format_version = ct.format_version.as_deref().and_then(encode_format_version);
+				if format_version.is_none() && (ct.store_tp.is_some() || ct.search.is_some()) {
+					error!(app = %manifest.id, content_type = %ct.mime_type,
+						format_version = ?ct.format_version,
+						"Bundled manifest has no valid formatVersion; skipping this format");
+					continue;
+				}
+				let (doc_schema, min_doc_schema) = match schema_range(ct) {
+					Ok(range) => range,
+					Err(e) => {
+						error!(app = %manifest.id, content_type = %ct.mime_type, error = %e,
+							doc_schema = ?ct.doc_schema, min_doc_schema = ?ct.min_doc_schema,
+							"Bundled manifest has an invalid schema range; skipping this format");
+						continue;
+					}
+				};
 				let primary = ct.priority.as_deref() == Some("primary");
 				if let Some((held, held_primary)) = formats.get(ct.mime_type.as_str())
 					&& (*held_primary || !primary)
@@ -144,17 +162,12 @@ impl BundledAppRegistry {
 					content_type: ct.mime_type.as_str().into(),
 					publisher_tag: publisher.into(),
 					app_name: manifest.id.as_str().into(),
-					format_version: ct.format_version.as_deref().and_then(|v| {
-						let encoded = encode_format_version(v);
-						if encoded.is_none() {
-							warn!(app = %manifest.id, content_type = %ct.mime_type,
-								format_version = %v, "Unparseable formatVersion; ignoring it");
-						}
-						encoded
-					}),
+					format_version,
 					store_tp: ct.store_tp.as_deref().map(Into::into),
 					nav_param: ct.nav_param.as_deref().map(Into::into),
 					search: ct.search.clone(),
+					doc_schema,
+					min_doc_schema,
 					x: None,
 					updated_at: (*updated_at).into(),
 				};
@@ -237,6 +250,22 @@ struct BundledContentType {
 	/// `major.minor.patch`, encoded by [`encode_format_version`].
 	format_version: Option<String>,
 	search: Option<serde_json::Value>,
+	/// Raw JSON, checked by [`schema_range`]: typed as integers, one bad value
+	/// would fail the parse of the whole manifest.
+	doc_schema: Option<serde_json::Value>,
+	min_doc_schema: Option<serde_json::Value>,
+}
+
+/// The `(docSchema, minDocSchema)` a content type declares, or why they are invalid.
+fn schema_range(ct: &BundledContentType) -> Result<(Option<i64>, Option<i64>), &'static str> {
+	let int = |raw: Option<&serde_json::Value>| {
+		raw.map(|v| v.as_i64().ok_or("docSchema and minDocSchema must be integers"))
+			.transpose()
+	};
+	let (doc_schema, min_doc_schema) =
+		(int(ct.doc_schema.as_ref())?, int(ct.min_doc_schema.as_ref())?);
+	check_doc_schema_range(ct.store_tp.as_deref(), doc_schema, min_doc_schema)?;
+	Ok((doc_schema, min_doc_schema))
 }
 
 /// Read `shell-apps.json` and every `apps/*/cloudillo.json` under `dist_dir`.
@@ -342,8 +371,7 @@ fn rules_hash(formats: &HashMap<Box<str>, DocFormat>) -> Box<str> {
 /// `0..=999`.
 ///
 /// `None` for anything else — a two-component version, a component out of range,
-/// anything non-numeric. The caller treats that as "no version stated", which the
-/// registration gate already handles.
+/// anything non-numeric. The caller treats that like a missing version.
 pub fn encode_format_version(s: &str) -> Option<i64> {
 	let mut parts = s.split('.');
 	let mut component = || -> Option<i64> {
@@ -471,6 +499,43 @@ mod tests {
 	}
 
 	#[test]
+	fn missing_or_bad_version_fields_cost_only_their_own_format() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let null = serde_json::Value::Null;
+		let n = |v: i64| serde_json::json!(v);
+		let v1 = serde_json::json!("1.0.0");
+		let cases = [
+			("good", "CRDT", &v1, n(2), n(1), true),
+			("norange", "CRDT", &v1, null.clone(), null.clone(), false),
+			("nomin", "CRDT", &v1, n(2), null.clone(), false),
+			("nomax", "CRDT", &v1, null.clone(), n(1), false),
+			("inverted", "CRDT", &v1, n(1), n(2), false),
+			("toobig", "CRDT", &v1, n(1001), n(0), false),
+			("text", "CRDT", &v1, serde_json::json!("2"), n(1), false),
+			("rtdbrange", "RTDB", &v1, n(2), n(1), false),
+			("noversion", "CRDT", &null, n(2), n(1), false),
+			("badversion", "RTDB", &serde_json::json!("1.0"), null.clone(), null.clone(), false),
+		];
+		for (id, store_tp, version, max, min, _) in &cases {
+			let mut manifest = app_manifest(id, &format!("x/{id}"), None);
+			let ct = &mut manifest["contentTypes"][0];
+			ct["storeTp"] = serde_json::json!(store_tp);
+			ct["formatVersion"] = (*version).clone();
+			ct["docSchema"] = max.clone();
+			ct["minDocSchema"] = min.clone();
+			write_app(dir.path(), id, &manifest);
+		}
+
+		let reg = BundledAppRegistry::load(dir.path(), validate);
+
+		for (id, .., kept) in cases {
+			assert_eq!(reg.get(&format!("x/{id}")).is_some(), kept, "{id}");
+		}
+		let good = reg.get("x/good").expect("good missing");
+		assert_eq!((good.doc_schema, good.min_doc_schema), (Some(2), Some(1)));
+	}
+
+	#[test]
 	fn a_manifest_may_name_its_own_publisher() {
 		let dir = tempfile::tempdir().expect("tempdir");
 		let mut manifest = app_manifest("thirdillo", "x/thirdillo", None);
@@ -584,6 +649,8 @@ mod tests {
 			store_tp: Some("RTDB".into()),
 			nav_param: Some(nav.into()),
 			search: Some(search),
+			doc_schema: None,
+			min_doc_schema: None,
 			x: None,
 			updated_at: Timestamp(0).into(),
 		};

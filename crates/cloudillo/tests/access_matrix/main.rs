@@ -209,7 +209,10 @@ async fn management() {
 		let n = format!("owner@{}", host.trim_end_matches(".test"));
 		fx.subject(&n)
 	};
-	let held = r#"{"publisherIdTag":"zqm-other.test","appName":"zqm-other"}"#;
+	let held = concat!(
+		r#"{"publisherIdTag":"zqm-other.test","appName":"zqm-other","#,
+		r#""formatVersion":1000000,"storeType":"RTDB"}"#,
+	);
 	for host in [ALICE, CLUB] {
 		let uri = "/api/doc-formats/zqm%2Fheld";
 		let r = req(host, Method::PUT, uri, bearer(owner(host)), Body::from(held));
@@ -5601,6 +5604,132 @@ async fn duplicating_a_crdt_reference_does_not_copy_local_doc() {
 		let opts = ListFileOptions { file_name: Some(copy), ..Default::default() };
 		let left = fx.app.meta_adapter.list_files(tn, &opts).await.unwrap();
 		assert!(left.is_empty(), "{placer}: a refused duplicate left an entry: {left:?}");
+	}
+}
+
+/// A CRDT document's schema (`m.schema`) is stored by the index run, searchable or not, and by a
+/// duplicate; `outdated=true` lists a document below its format's `docSchema`, to those who may
+/// read it only. A reference never gets a schema.
+#[tokio::test]
+async fn doc_schema_is_tracked_and_outdated_keeps_the_gates() {
+	use cloudillo_search::indexer::index_document;
+	use yrs::{Doc, Map, MapPrelim, ReadTxn, StateVector, Transact};
+	const CT: &str = "zqm/docschema";
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let (alice, club) = (fx.tenants.alice.tn_id, fx.tenants.club.tn_id);
+	let meta = &fx.app.meta_adapter;
+	let send = |n: &'static str, m, uri: &str, v| send_as(fx, n, m, uri.to_owned(), v);
+	let null = serde_json::Value::Null;
+	// Direct, so every subject missing it below is stopped by the read gate.
+	let mk = async |n: &'static str, name: &str, room: Option<&str>| {
+		let v = serde_json::json!({
+			"fileType": "CRDT", "contentType": CT, "fileName": name, "visibility": "direct",
+			"channel": room,
+		});
+		let (st, b) = send(n, Method::POST, "/api/files", v).await;
+		assert!(st.is_success(), "create {name}: {st} {b}");
+		find_str(&b, "id").expect("id")
+	};
+	let schema =
+		async |tn, id: &str| meta.read_file(tn, id).await.unwrap().expect("file").doc_schema;
+	// Entry ids `n` lists as outdated, or `None` when refused.
+	let outdated = async |n: &'static str| {
+		let (st, b) =
+			send(n, Method::GET, "/api/files?outdated=true&limit=100", null.clone()).await;
+		st.is_success().then(|| {
+			let rows = b["data"].as_array().expect("rows").iter();
+			rows.map(|r| r["id"].as_str().expect("id").to_owned()).collect::<Vec<_>>()
+		})
+	};
+	let doc = Doc::new();
+	let (m, pages) = (doc.get_or_insert_map("m"), doc.get_or_insert_map("p"));
+	let write = async |id: &str, version: i64| {
+		let data = {
+			let mut txn = doc.transact_mut();
+			m.insert(&mut txn, "schema", version);
+			pages.insert(&mut txn, "one", MapPrelim::from([("ti", "zqmdocschemaword")]));
+			txn.encode_state_as_update_v1(&StateVector::default())
+		};
+		let update = cloudillo::crdt_adapter::CrdtUpdate::with_client(data, "zqm");
+		fx.app.crdt_adapter.store_update(alice, id, update).await.unwrap();
+	};
+
+	// 1. No format claims the type: not searchable, still tracked.
+	let entry = mk("owner@alice", "zqm-docschema", None).await;
+	let content = meta.read_file(alice, &entry).await.unwrap().expect("file").file_id.expect("id");
+	assert_eq!(schema(alice, &entry).await, None, "not read yet");
+	write(&content, 1).await;
+	index_document(&fx.app, alice, &content).await.unwrap();
+	assert_eq!(schema(alice, &entry).await, Some(1), "unsearchable path");
+
+	// 2. A searchable format: schema and deep rows come out of one replay.
+	let format = serde_json::json!({
+		"publisherIdTag": "zqm.test", "appName": "zqm", "formatVersion": 1_000_000,
+		"storeType": "CRDT", "docSchema": 2, "minDocSchema": 1,
+		"search": { "v": 1, "parts": [{ "kind": "p", "title": ["ti"] }] },
+	});
+	let format_uri = "/api/doc-formats/zqm%2Fdocschema";
+	for n in ["owner@alice", "owner@club"] {
+		let (st, b) = send(n, Method::PUT, format_uri, format.clone()).await;
+		assert!(st.is_success(), "{n} PUT format: {st} {b}");
+	}
+	// Cleared first, so the run below has to write it.
+	meta.update_file_doc_schema(alice, &entry, None).await.unwrap();
+	index_document(&fx.app, alice, &content).await.unwrap();
+	assert_eq!(schema(alice, &entry).await, Some(1), "searchable path");
+	let (st, b) =
+		send("owner@alice", Method::GET, "/api/search?q=zqmdocschemaword", null.clone()).await;
+	assert!(st.is_success() && b.to_string().contains(&*content), "deep rows: {st} {b}");
+
+	// 3. A copy has its source's schema before any index run.
+	let v = serde_json::json!({ "fileName": "zqm-docschema-copy" });
+	let uri = format!("/api/files/{entry}/duplicate");
+	let (st, b) = send("owner@alice", Method::POST, &uri, v).await;
+	assert!(st.is_success(), "duplicate: {st} {b}");
+	let copy = find_str(&b, "id").expect("id");
+	assert_ne!(copy, entry);
+	assert_eq!(schema(alice, &copy).await, Some(1), "the copy's schema");
+
+	// 4. `outdated=true` shows it to its owner alone. The club document is listed only once its
+	// schema was read: unread is unknown, not old, and an empty log reads as 0. It sits in a
+	// moderators' room, because a contributor reads the whole main drive by role (FC-196).
+	let club_entry = mk("owner@club", "zqm-docschema-club", Some("@club.test~mods")).await;
+	assert!(outdated("owner@alice").await.expect("listed").contains(&entry));
+	assert!(!outdated("owner@club").await.expect("listed").contains(&club_entry), "unread");
+	index_document(&fx.app, club, &club_entry).await.unwrap();
+	assert!(outdated("owner@club").await.expect("listed").contains(&club_entry));
+	for n in [
+		"anon@alice.test",
+		"stranger@alice.test",
+		"follower@alice.test",
+		"sharelink-r@alice",
+		"m-contributor@club.test",
+	] {
+		let rows = outdated(n).await.unwrap_or_default();
+		let leaked = [&entry, &copy, &club_entry].into_iter().any(|id| rows.contains(id));
+		assert!(!leaked, "{n} lists an outdated Direct document: {rows:?}");
+	}
+	assert_eq!(outdated("idp-key@alice").await, None, "a refused key lists nothing");
+
+	// 5. An upgraded document leaves the list.
+	write(&content, 2).await;
+	index_document(&fx.app, alice, &content).await.unwrap();
+	assert_eq!(schema(alice, &entry).await, Some(2), "after the upgrade");
+	let rows = outdated("owner@alice").await.expect("listed");
+	assert!(!rows.contains(&entry) && rows.contains(&copy), "after the upgrade: {rows:?}");
+
+	// 6. A reference's content id is the upstream's choice: local bytes under it say nothing.
+	let remote = "f1~zqm-docschema-ref";
+	write(remote, 2).await;
+	let reference = seed_reference(fx, alice, remote, "CRDT", "connected@alice.test").await;
+	index_document(&fx.app, alice, &reference).await.unwrap();
+	assert_eq!(schema(alice, &reference).await, None, "a reference's schema");
+
+	for (n, tn) in [("owner@alice", alice), ("owner@club", club)] {
+		let (st, b) = send(n, Method::DELETE, format_uri, null.clone()).await;
+		assert!(st.is_success(), "{n} DELETE format: {st} {b}");
+		assert!(meta.read_doc_format(tn, CT).await.unwrap().is_none());
 	}
 }
 
