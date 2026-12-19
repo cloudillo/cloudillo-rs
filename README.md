@@ -140,11 +140,14 @@ CI runs tests, formatting checks, and Clippy on every push and pull request.
 Releases are built, signed and published from the maintainer's workstation with
 [`release.sh`](release.sh): `./release.sh vX.Y.Z`.
 
+Run it inside `nix-shell`, which sets `LLVM_COV` and `LLVM_PROFDATA` for the coverage step.
+
 Prerequisites: `git`, `jq`, `cargo` with `cargo-deny`, `cargo-llvm-cov` and `cargo-cyclonedx`,
 the `cyclonedx` CLI, `syft`, `cosign`, `docker` with `buildx` (a builder that can push
-attestations), `gh`, `pnpm`, `npx` and `sha256sum`; logged in with `docker login`, `cargo login`
-and `gh auth login`; the release key from the one-time setup below. The frontend checkout is
-`../cloudillo` (override with `FRONTEND_DIR`), the key `~/.cosign/cloudillo.key` (`COSIGN_KEY`).
+attestations), `gh`, `pnpm`, `npx`, `sha256sum`, `curl` and `tar`; logged in with
+`docker login`, `cargo login` and `gh auth login`; the release key from the one-time setup below.
+The frontend checkout is `../cloudillo` (override with `FRONTEND_DIR`), the key
+`~/.cosign/cloudillo.key` (`COSIGN_KEY`).
 
 1. Set the same version `X.Y.Z` in the workspace `Cargo.toml` and the frontend's `package.json`,
    and rename `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) and in
@@ -155,7 +158,8 @@ and `gh auth login`; the release key from the one-time setup below. The frontend
 2. Run `./release.sh --check vX.Y.Z`. It runs the same gates as step 4 at HEAD of both checkouts
    (HEAD must already be pushed to its branch), lists every failing version, changelog, branch
    and dependency-policy gate at once and stops there; once those pass it runs
-   `cargo publish --dry-run` and the tests, and prints the tag commands. Tag only when it passes.
+   `cargo publish --dry-run` (with `SKIP_CRATES=1` the crates.io check below) and the tests, and
+   prints the tag commands. Tag only when it passes.
 3. Push the same annotated tag to both repositories, the frontend first (the image build clones
    both from GitHub at the tag). Both local checkouts must be clean and checked out at the tag:
    ```bash
@@ -165,16 +169,22 @@ and `gh auth login`; the release key from the one-time setup below. The frontend
    `vX.Y.0` is tagged on `main`. Later `vX.Y.Z` are tagged on `release/X.Y` or `lts/X.Y` once the
    line has such a branch (on `main` before that).
 4. `./release.sh vX.Y.Z` checks that both tags are pushed unchanged, the versions and the
-   changelog, runs `cargo deny check`, the frontend `pnpm audit`, `cargo publish --dry-run` and
-   the full test suite with coverage (including the access matrix), then asks you to type `X.Y.Z`
-   to go on. Nothing is pushed before that.
+   changelog, runs `cargo deny check`, the frontend `pnpm audit`, `cargo publish --dry-run`
+   (or the `SKIP_CRATES=1` check) and the full test suite with coverage (including the
+   access matrix), then asks you to type `X.Y.Z` to go on. Nothing is pushed before that.
 5. It builds the image from the tag, generates the CycloneDX SBOMs, cross-checks them with
    `syft`, signs the image and the SBOM attestation with the project's `cosign` key, tags the
-   image `X.Y.Z`, `X.Y` and (for the newest release) `latest`, publishes the crates, and creates
-   the GitHub release `vX.Y.Z` with these assets:
+   image `X.Y.Z`, `X.Y` and (for the newest release) `latest`, publishes the crates
+   (not with `SKIP_CRATES=1`), and creates the GitHub release `vX.Y.Z` with these assets:
    `cloudillo-X.Y.Z.cdx.json` (release SBOM), `cloudillo-X.Y.Z-{server,frontend,native}.cdx.json`
    (SBOM parts), `cloudillo-X.Y.Z.image-digest.txt`, `cloudillo-X.Y.Z-access-matrix.md`,
    `cloudillo-X.Y.Z-coverage.txt`, `SHA256SUMS` and `SHA256SUMS.sigstore.json`.
+
+If a release fails after the crates were published, rerun it with `SKIP_CRATES=1 ./release.sh
+vX.Y.Z`: crates.io does not accept a version twice. Instead of the dry run and the publish, it
+downloads every crate at `X.Y.Z` from crates.io and checks that the commit it was packaged from has
+the same crate sources and workspace `Cargo.toml` as the tag. The tag may therefore move over a fix
+outside the crates (such as `release.sh`); a change to crate sources needs a new version.
 
 Verify a release before installing it (full steps, including the SBOM attestation, in
 [DOCKER.md](DOCKER.md#verifying-a-release)):

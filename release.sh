@@ -7,7 +7,9 @@
 # --check runs every gate against HEAD of both checkouts before the tags exist, and stops before
 # anything is built or pushed.
 # Env: FRONTEND_DIR (default ../cloudillo), COSIGN_KEY (default ~/.cosign/cloudillo.key),
-#      IMAGE (default docker.io/cloudillo/cloudillo)
+#      IMAGE (default docker.io/cloudillo/cloudillo),
+#      SKIP_CRATES=1 (crates already on crates.io: verify them against the release commit
+#      instead of both `cargo publish` steps)
 #
 # Everything before the typed confirmation is local and read-only (apart from git fetch and
 # target/); everything after it pushes.
@@ -37,21 +39,50 @@ PATCH="${BASH_REMATCH[3]}"
 changelog_section() {
 	awk -v h="## [$VERSION]" 'index($0, h) == 1 { f = 1; next } /^## / { f = 0 } f' "$1"
 }
+# SKIP_CRATES=1: every publishable crate is on crates.io at $VERSION, packaged from a commit whose
+# sources are those of $commit. The commit itself may differ, e.g. a tag moved over a script fix.
+verify_published_crates() {
+	local root crates name dir file info sha
+	root=$(git rev-parse --show-toplevel)
+	crates=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[]
+		| select(.publish != []) | "\(.name) \(.manifest_path | rtrimstr("/Cargo.toml"))"')
+	[ -n "$crates" ] || fail "no publishable crates found"
+	while read -r name dir; do
+		file="$WORK/$name-$VERSION.crate"
+		curl -fsSL -o "$file" \
+			"https://static.crates.io/crates/$name/$name-$VERSION.crate" \
+			|| fail "cannot download $name $VERSION from crates.io"
+		info=$(tar -xzOf "$file" "$name-$VERSION/.cargo_vcs_info.json") \
+			|| fail "$name $VERSION on crates.io names no source commit"
+		sha=$(jq -r 'select(.git.dirty != true) | .git.sha1 // empty' <<< "$info")
+		[[ "$sha" =~ ^[0-9a-f]{40}$ ]] \
+			|| fail "$name $VERSION on crates.io was not packaged from a clean commit"
+		git diff --quiet "$sha" "$commit" -- "${dir#"$root"/}" Cargo.toml \
+			|| fail "$name $VERSION on crates.io was packaged from $sha, whose sources differ from $commit"
+	done <<< "$crates"
+}
+CRATES_VERIFIED="crates: already published, verified against crates.io"
 
 cd "$(dirname "$0")"
 export LC_ALL=C RUSTC_WRAPPER="" CARGO_TERM_COLOR=always
 FRONTEND_DIR=${FRONTEND_DIR:-../cloudillo}
 COSIGN_KEY=${COSIGN_KEY:-$HOME/.cosign/cloudillo.key}
 IMAGE=${IMAGE:-docker.io/cloudillo/cloudillo}
+case "${SKIP_CRATES:-0}" in
+	0) SKIP_CRATES= ;;
+	1) ;;
+	*) fail "SKIP_CRATES must be 0 or 1, not '$SKIP_CRATES'" ;;
+esac
 DIST="target/release-dist/$VERSION"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 # Tools and credentials
 for t in git jq cargo cargo-deny cargo-llvm-cov cargo-cyclonedx cyclonedx syft cosign docker gh \
-	pnpm npx sha256sum; do
+	pnpm npx sha256sum curl tar; do
 	command -v "$t" > /dev/null || fail "$t not found"
 done
+[ -n "${LLVM_COV:-}" ] || fail "LLVM_COV not set: run inside nix-shell"
 docker buildx version > /dev/null || fail "docker buildx not available"
 # The default `docker` driver cannot attach provenance or push by digest.
 export BUILDX_BUILDER=cloudillo-release
@@ -130,7 +161,11 @@ if [ "${#errors[@]}" -gt 0 ]; then
 fi
 
 # Packaging (compiles every crate, so only once the cheap gates pass)
-cargo publish --workspace --locked --dry-run
+if [ -z "$SKIP_CRATES" ]; then
+	cargo publish --workspace --locked --dry-run
+else
+	verify_published_crates
+fi
 
 # Full test suite with coverage (includes the access matrix), and its evidence
 rm -rf "$DIST"
@@ -179,6 +214,7 @@ jq --arg v "$VERSION" --arg rel "$deb_release (trixie)" --slurpfile d "$WORK/deb
 		else . end)' sbom/native-components.cdx.json > "$DIST/cloudillo-$VERSION-native.cdx.json"
 
 if [ -n "$CHECK" ]; then
+	[ -z "$SKIP_CRATES" ] || echo "$CRATES_VERIFIED"
 	echo "All gates pass at HEAD. Tag and push, frontend first, then run: $0 $TAG"
 	echo "  git -C $FRONTEND_DIR tag -a $TAG -m 'Cloudillo $VERSION' && git -C $FRONTEND_DIR push origin $TAG"
 	echo "  git tag -a $TAG -m 'Cloudillo $VERSION' && git push origin $TAG"
@@ -188,8 +224,9 @@ fi
 # Approval: everything below pushes.
 echo
 echo "Release $TAG at commit $commit, image $IMAGE"
+[ -z "$SKIP_CRATES" ] || echo "$CRATES_VERIFIED"
 read -rp "Type $VERSION to build, sign and publish: " answer
-[ "$answer" = "$VERSION" ] || fail "not confirmed"
+[ "$answer" = "$VERSION" ] || fail "not confirmed (read $(printf %q "$answer"))"
 
 # Build and push the image (untagged). The Dockerfile clones both repositories at RS_REF /
 # FRONTEND_REF; both are this tag, so the image is built from the sources tested above. Pushed
@@ -254,10 +291,12 @@ for f in "$DIST"/*.cdx.json; do cyclonedx validate --input-file "$f" --fail-on-e
 syft scan "registry:$IMAGE@$DIGEST" -o "cyclonedx-json=$WORK/image.cdx.json"
 jq -r '.components[]? | select(.purl) | "\(.name)@\(.version)"' "$WORK/image.cdx.json" \
 	| sort -u > "$WORK/found.txt"
-# Debian ELF package notes carry the source package name (gcc-14, not libgcc-s1).
+# Debian ELF package notes carry the source package name (gcc-14, not libgcc-s1); syft's binary
+# classifier reports the source name with the upstream version (krb5@1.21.3, not 1.21.3-5).
 jq -r '.metadata.component // empty, .components[]? | recurse(.components[]?) | . as $c
 		| "\(.name)@\(.version)",
-			(.properties[]? | select(.name == "debian:source") | "\(.value)@\($c.version)")' \
+			(.properties[]? | select(.name == "debian:source") | "\(.value)@\($c.version)",
+				"\(.value)@\($c.version | sub("^[0-9]+:"; "") | sub("-[^-]*$"; ""))")' \
 	"$out" | sort -u > "$WORK/declared.txt"
 comm -23 "$WORK/found.txt" "$WORK/declared.txt" > "$WORK/undeclared.txt"
 [ ! -s "$WORK/undeclared.txt" ] \
@@ -291,7 +330,7 @@ newest=$(git tag -l 'v[0-9]*' --sort=-v:refname | head -n1)
 docker buildx imagetools create "${tags[@]}" "$IMAGE@$DIGEST"
 
 # Publish crates (credentials from `cargo login`)
-cargo publish --workspace --locked
+[ -n "$SKIP_CRATES" ] || cargo publish --workspace --locked
 
 # GitHub release (credentials from `gh auth login`)
 {
