@@ -193,6 +193,13 @@ async fn crdt_http_update() {
 	// Let both connections register before posting.
 	tokio::time::sleep(Duration::from_millis(300)).await;
 
+	// The memory status counts what was loaded, then every applied update.
+	let alice = fx.tenants.alice.tn_id;
+	let open_usage = async || cloudillo_crdt::open_doc_usage().await.get(&alice).copied();
+	let stored = fx.app.crdt_adapter.get_updates(alice, &file).await.unwrap();
+	let loaded: u64 = stored.iter().map(|u| u.data.len() as u64).sum();
+	assert_eq!(open_usage().await, Some((1, loaded)), "open bytes after load");
+
 	let doc = Doc::new();
 	doc.get_or_insert_text("t")
 		.insert(&mut doc.transact_mut(), 0, "zqm-http-update");
@@ -203,7 +210,8 @@ async fn crdt_http_update() {
 	assert_eq!(st, StatusCode::NO_CONTENT, "crdt-update: {resp}");
 	assert!(binary_within(&mut a, &body, Duration::from_secs(3)).await, "socket a missed it");
 	assert!(binary_within(&mut b, &body, Duration::from_secs(3)).await, "socket b missed it");
-	let alice = fx.tenants.alice.tn_id;
+	let grown = Some((1, loaded + update.len() as u64));
+	assert_eq!(open_usage().await, grown, "open bytes after an update");
 	let rows = fx.app.crdt_adapter.get_updates(alice, &file).await.unwrap();
 	assert!(rows.iter().any(|u| u.data == update), "the update was not stored");
 
@@ -220,6 +228,7 @@ async fn crdt_http_update() {
 	}
 	let after = fx.app.crdt_adapter.get_updates(alice, &file).await.unwrap();
 	assert_eq!(after.len(), rows.len(), "a refused update was stored");
+	assert_eq!(open_usage().await, grown, "a refused update was counted");
 
 	// A large body (over the WS cap) goes through the spooled path and reaches both sockets.
 	let large = Doc::new();

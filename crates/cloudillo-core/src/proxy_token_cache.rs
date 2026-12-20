@@ -93,6 +93,15 @@ impl ProxyTokenCache {
 		let mut cache = self.entries.lock();
 		cache.pop(&(tn_id, Box::<str>::from(id_tag)));
 	}
+
+	/// Number of cached entries, expired ones included.
+	pub fn len(&self) -> usize {
+		self.entries.lock().len()
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.entries.lock().is_empty()
+	}
 }
 
 impl Default for ProxyTokenCache {

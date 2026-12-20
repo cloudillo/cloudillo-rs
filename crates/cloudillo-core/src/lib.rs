@@ -15,6 +15,7 @@ pub mod audit;
 pub mod backup;
 pub mod bootstrap_types;
 pub mod bundled_apps;
+pub mod cache_limits;
 pub mod channels;
 pub mod core_settings;
 pub mod create_perm;

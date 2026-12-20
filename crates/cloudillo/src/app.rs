@@ -214,6 +214,9 @@ impl AppBuilder {
 	///
 	/// Returns `(app, api_router, app_router, http_router)` as `routes::init` builds them.
 	pub async fn build(self) -> ClResult<(App, axum::Router, axum::Router, axum::Router)> {
+		// The process start time, as the memory status reports it.
+		std::sync::LazyLock::force(&crate::memory::STARTED_AT);
+
 		// Validate that all local addresses are the same type
 		if let Err(e) =
 			cloudillo_types::address::validate_address_type_consistency(&self.opts.local_address)
@@ -554,6 +557,7 @@ impl AppBuilder {
 		})?;
 
 		// Init modules
+		cloudillo_core::cache_limits::apply(&app).await;
 		cloudillo_action::init(&app)?;
 		file::init(&app)?;
 		cloudillo_profile::init(&app)?;

@@ -286,6 +286,7 @@ pub async fn update_setting(
 	notify_if_signins_off(&app, target_tn_id, &name, will_be_on).await;
 	app.settings.set(target_tn_id, &name, req.value.clone(), &auth.roles).await?;
 	invalidate_profile_me(&app, target_tn_id, &name);
+	apply_cache_limits(&app, &name).await;
 	audit_setting_change(&app, &auth, &addr, &name, target_tn_id, definition, prev).await;
 
 	info!(
@@ -310,6 +311,13 @@ pub async fn update_setting(
 fn invalidate_profile_me(app: &App, tn_id: TnId, name: &str) {
 	if name == "profile.badges" {
 		app.profile_me.invalidate(tn_id);
+	}
+}
+
+/// The document stores hold their own copy of the `cache.*` limits.
+async fn apply_cache_limits(app: &App, name: &str) {
+	if name.starts_with("cache.") {
+		crate::cache_limits::apply(app).await;
 	}
 }
 
@@ -445,6 +453,7 @@ pub async fn delete_setting(
 	}
 	app.settings.clear(target_tn_id, &name, &auth.roles).await?;
 	invalidate_profile_me(&app, target_tn_id, &name);
+	apply_cache_limits(&app, &name).await;
 	audit_setting_change(&app, &auth, &addr, &name, target_tn_id, definition, prev).await;
 
 	info!("User {} cleared setting {} at tn_id={}", auth.id_tag, name, target_tn_id.0);

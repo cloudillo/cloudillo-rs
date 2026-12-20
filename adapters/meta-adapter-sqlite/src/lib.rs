@@ -66,6 +66,7 @@ use cloudillo_types::{
 	prelude::*,
 	secret_box::SecretBox,
 	snapshot::SnapshotPart,
+	types::SQLITE_PAGE_CACHE_BYTES,
 	worker::WorkerPool,
 };
 
@@ -1831,5 +1832,9 @@ impl MetaAdapter for MetaAdapterSqlite {
 		limit: u32,
 	) -> ClResult<Vec<(TnId, u64, Box<str>, Option<Timestamp>)>> {
 		calendar::list_calendar_objects_needing_alarm_backfill(&self.dbr, limit).await
+	}
+
+	fn page_cache_estimate(&self) -> Option<u64> {
+		Some(u64::from(self.db.size() + self.dbr.size()) * SQLITE_PAGE_CACHE_BYTES)
 	}
 }

@@ -4479,6 +4479,13 @@ pub trait MetaAdapter: Debug + Send + Sync {
 	/// Write a consistent online copy of this store into the existing directory `dest`.
 	/// Writes `meta.db` (SQLite `VACUUM INTO`).
 	async fn snapshot(&self, dest: &std::path::Path) -> ClResult<crate::snapshot::SnapshotPart>;
+
+	/// Upper estimate of the memory this store's page caches use, in bytes.
+	///
+	/// Defaults to `None`, for a backend that cannot tell.
+	fn page_cache_estimate(&self) -> Option<u64> {
+		None
+	}
 }
 
 #[cfg(test)]

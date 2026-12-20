@@ -15,7 +15,8 @@ readme = "../../README.md"
 cloudillo-types = { workspace = true }
 
 # Core dependencies
-redb = "4.5"
+# Without `cache_metrics`, `cache_stats().used_bytes()` is always 0.
+redb = { version = "4.5", features = ["cache_metrics"] }
 tokio = { version = "1.54", features = ["full"] }
 async-trait = "0.1"
 async-stream = "0.3"

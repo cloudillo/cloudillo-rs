@@ -1662,6 +1662,8 @@ const SET_TILES: Route = Call(
 );
 const SET_ALERT_EMAIL: Route = Call("PUT", "/api/settings/audit.alert_email", r#"{"value":""}"#);
 const SET_REMEMBER: Route = Call("PUT", "/api/settings/auth.remember_days", r#"{"value":30}"#);
+const SET_CACHE_MB: Route = Call("PUT", "/api/settings/cache.db_file_mb", r#"{"value":32}"#);
+const SET_CACHE_IDLE: Route = Call("PUT", "/api/settings/cache.idle_minutes", r#"{"value":60}"#);
 const SET_TRASH_DAYS: Route =
 	Call("PUT", "/api/settings/file.trash_retention_days", r#"{"value":30}"#);
 // Profile expiry: the tenant's own retention is User-level, the instance cap Global/Admin.
@@ -1826,7 +1828,7 @@ const FILE_META: Route = Call("GET", "/api/files/{obj}/metadata", "");
 /// Management routes: admin, settings writes, profile writes and settings, tags, doc formats,
 /// the `require_leader` and `require_tenant_self` groups, session helpers, IdP, file shares and
 /// refs. Allow rows run in table order, so a write precedes the delete that clears it.
-/// Ids are grouped by topic, not number. Next free id: MG-1126 (bump when adding; the
+/// Ids are grouped by topic, not number. Next free id: MG-1132 (bump when adding; the
 /// [`GRIDS`] route tables such as `OWNER_CRED_ROUTES` draw from the same sequence).
 pub const MG: &[Row] = &[
 	// `/api/admin/*`: SADM only.
@@ -1928,6 +1930,8 @@ pub const MG: &[Row] = &[
 	("MG-541", "owner-sadm@admin", "", SET_ALERT_EMAIL, "Allow"),
 	("MG-542", "owner-sadm@admin", "", SET_REMEMBER, "Allow"),
 	("MG-543", "owner-sadm@admin", "", SET_TRASH_DAYS, "Allow"),
+	("MG-1126", "owner-sadm@admin", "", SET_CACHE_MB, "Allow"),
+	("MG-1130", "owner-sadm@admin", "", SET_CACHE_IDLE, "Allow"),
 	// `readable_by_all` keys: any unscoped authenticated caller reads them (a follower or a
 	// remote stranger too: instance UI config, not tenant data); scoped and link credentials do
 	// not (`READABLE_ALL_DENIED`).
@@ -2912,6 +2916,7 @@ pub const MG: &[Row] = &[
 	("MG-509", "owner-sadm@admin", "", Get("/api/auth/audit"), "Allow"),
 	("MG-510", "owner-sadm@admin", "", Get("/api/admin/audit"), "Allow"),
 	("MG-1114", "owner-sadm@admin", "", Get("/api/admin/doc-schemas"), "Allow"),
+	("MG-1128", "owner-sadm@admin", "", Get("/api/admin/memory"), "Allow"),
 	("MG-511", "owner-sadm@admin", "", Get("/api/admin/audit"), "Allow"),
 	// `{}` is refused, not read as "clear the expiry".
 	("MG-526", "owner-sadm@admin", "", Call("PATCH", "/api/admin/tenants/trash.test", "{}"), "400"),
@@ -3910,6 +3915,7 @@ const ADMIN_ROUTES: &[(&str, Route)] = &[
 	("MG-224", Call("POST", "/api/admin/community-invites", "{}")),
 	("MG-496", Get("/api/admin/audit")),
 	("MG-1115", Get("/api/admin/doc-schemas")),
+	("MG-1129", Get("/api/admin/memory")),
 	("MG-497", Get("/api/admin/audit")),
 	("MG-498", Call("POST", "/api/admin/tenants/trash.test/mfa/reset", "{}")),
 	("MG-499", Call("POST", "/api/admin/tenants/trash.test/suspend", "{}")),
@@ -4061,9 +4067,9 @@ const SETTINGS_WRITE_DENIED: &[&str] = &[
 	"follower@alice",
 ];
 
-/// Admin-level settings writes (MG-536..543 and MG-861 are SADM's Allow rows). The tenant owner
-/// is refused too: Global keys are instance-wide, and Tenant/Admin keys bound the owner's own
-/// session, API keys, trash and profile retention (as `auth.session_timeout`, MG-20).
+/// Admin-level settings writes (MG-536..543, MG-861, MG-1126 and MG-1130 are SADM's Allow rows).
+/// The tenant owner is refused too: Global keys are instance-wide, and Tenant/Admin keys bound the
+/// owner's own session, API keys, trash and profile retention (as `auth.session_timeout`, MG-20).
 const ADMIN_SETTINGS_ROUTES: &[(&str, Route)] = &[
 	("MG-546", SET_PEERS),
 	("MG-547", SET_PUSH_ALLOWED),
@@ -4073,6 +4079,8 @@ const ADMIN_SETTINGS_ROUTES: &[(&str, Route)] = &[
 	("MG-551", SET_REMEMBER),
 	("MG-552", SET_TRASH_DAYS),
 	("MG-862", SET_EXPIRE_CAP),
+	("MG-1127", SET_CACHE_MB),
+	("MG-1131", SET_CACHE_IDLE),
 ];
 const ADMIN_SETTINGS_DENIED: &[&str] = &[
 	"owner@alice",

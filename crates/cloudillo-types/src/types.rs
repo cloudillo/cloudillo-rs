@@ -1822,6 +1822,38 @@ pub struct CompactReport {
 	pub bytes_after: u64,
 }
 
+/// Memory limits for the document stores' database files.
+#[derive(Debug, Clone, Copy)]
+pub struct CacheLimits {
+	/// Page cache limit of one open database file, in bytes.
+	pub db_file_bytes: usize,
+	/// Seconds without use after which a database file is closed.
+	pub idle_secs: u64,
+}
+
+impl Default for CacheLimits {
+	fn default() -> Self {
+		Self { db_file_bytes: 32 * 1024 * 1024, idle_secs: 3600 }
+	}
+}
+
+/// Page cache held by one open database file.
+#[derive(Debug, Clone, Copy)]
+pub struct CacheUsage {
+	/// Owner of the file; `None` for a file shared by all tenants.
+	pub tn_id: Option<TnId>,
+	pub bytes: u64,
+}
+
+/// The tenant a `tn_<id>.db` file belongs to; `None` for a file shared by all tenants.
+pub fn tenant_of_db_file(path: &std::path::Path) -> Option<TnId> {
+	path.file_stem()?.to_str()?.strip_prefix("tn_")?.parse().ok().map(TnId)
+}
+
+/// SQLite's default page-cache limit per connection (`cache_size` -2000), which the SQLite
+/// adapters' connect options do not override.
+pub const SQLITE_PAGE_CACHE_BYTES: u64 = 2_048_000;
+
 #[cfg(test)]
 mod api_time_tests {
 	use super::{ApiTime, Timestamp};

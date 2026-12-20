@@ -240,11 +240,14 @@ struct DocState {
 	inflight: Arc<AtomicUsize>,
 	/// See [`ParkedCache`].
 	parked: ParkedCache,
+	/// Encoded bytes loaded plus applied since, for [`open_doc_usage`]. An estimate: it leaves
+	/// out yrs' in-memory overhead.
+	bytes: Arc<AtomicUsize>,
 }
 
 impl DocState {
-	/// `parked` is [`encode_parked`] of `doc`.
-	fn new(doc: Doc, parked: Option<Vec<u8>>) -> Self {
+	/// `parked` is [`encode_parked`] of `doc`, `bytes` the encoded size it was loaded from.
+	fn new(doc: Doc, parked: Option<Vec<u8>>, bytes: usize) -> Self {
 		Self {
 			awareness_tx: Arc::new(tokio::sync::broadcast::channel(256).0),
 			sync_tx: Arc::new(tokio::sync::broadcast::channel(256).0),
@@ -254,6 +257,7 @@ impl DocState {
 			unstored: Arc::new(AtomicBool::new(false)),
 			inflight: Arc::new(AtomicUsize::new(0)),
 			parked: Arc::new(parking_lot::Mutex::new(parked)),
+			bytes: Arc::new(AtomicUsize::new(bytes)),
 		}
 	}
 
@@ -320,14 +324,14 @@ pub async fn handle_crdt_connection(
 		if let Some(state) = docs.get(&key) {
 			state.join()
 		} else {
-			let (live_doc, parked) = match load_or_init_doc(&app, tn_id, &doc_id).await {
+			let (live_doc, parked, bytes) = match load_or_init_doc(&app, tn_id, &doc_id).await {
 				Ok(loaded) => loaded,
 				Err(e) => {
 					warn!("Failed to load doc {}, closing connection: {}", doc_id, e);
 					return;
 				}
 			};
-			let state = DocState::new(live_doc, parked);
+			let state = DocState::new(live_doc, parked, bytes);
 			let joined = state.join();
 			docs.insert(key, state);
 			joined
@@ -571,12 +575,12 @@ async fn unregister_if_idle(tn_id: TnId, doc_id: &str) -> bool {
 ///
 /// Called once per document when the first connection opens. The returned Doc is kept
 /// in-memory in the `CRDT_DOCS` registry for the lifetime of the document's connections.
-/// Also returns its [`encode_parked`], for [`DocState::new`].
+/// Also returns its [`encode_parked`] and its encoded size, for [`DocState::new`].
 async fn load_or_init_doc(
 	app: &App,
 	tn_id: TnId,
 	doc_id: &str,
-) -> ClResult<(Doc, Option<Vec<u8>>)> {
+) -> ClResult<(Doc, Option<Vec<u8>>, usize)> {
 	let updates = app.crdt_adapter.get_updates(tn_id, doc_id).await?;
 
 	if updates.is_empty() {
@@ -590,6 +594,7 @@ async fn load_or_init_doc(
 
 		// Persist the initial update
 		let initial_data = doc.transact().encode_state_as_update_v1(&StateVector::default());
+		let initial_bytes = initial_data.len();
 		if !initial_data.is_empty() {
 			let update = cloudillo_types::crdt_adapter::CrdtUpdate::with_client(
 				initial_data,
@@ -601,7 +606,7 @@ async fn load_or_init_doc(
 				info!("Document {} initialized", doc_id);
 			}
 		}
-		Ok((doc, None))
+		Ok((doc, None, initial_bytes))
 	} else {
 		let total_bytes: usize = updates.iter().map(|u| u.data.len()).sum();
 		info!("Loading {} CRDT updates for doc {} ({} bytes)", updates.len(), doc_id, total_bytes);
@@ -637,7 +642,7 @@ async fn load_or_init_doc(
 			})
 			.await
 		{
-			Ok(loaded) => Ok(loaded),
+			Ok((doc, parked)) => Ok((doc, parked, total_bytes)),
 			Err(e) => {
 				warn!("Worker pool failed loading doc {}: {}", doc_id, e);
 				Err(Error::Internal(format!("Worker pool failed loading doc {}", doc_id)))
@@ -1079,6 +1084,8 @@ async fn apply_to_doc(
 		}
 		Ok((Applied::Changed, data)) => data,
 	};
+	// Before the store: the live doc holds the update even if storing it fails.
+	state.bytes.fetch_add(data.len(), Ordering::Relaxed);
 
 	// Persist to DB — the live doc is already updated. On persist failure the
 	// live doc is ahead of DB; the guard flags it, so compaction on close
@@ -1179,6 +1186,18 @@ async fn open_doc(tn_id: TnId, doc_id: &str) -> ClResult<(DocState, BroadcastRx,
 /// Whether a connection has `doc_id` of `tn_id` open on this node.
 pub async fn doc_is_open(tn_id: TnId, doc_id: &str) -> bool {
 	CRDT_DOCS.read().await.contains_key(&(tn_id, doc_id.to_owned()))
+}
+
+/// Documents open on this node, per tenant: how many, and their approximate size in bytes
+/// (see `DocState::bytes`).
+pub async fn open_doc_usage() -> HashMap<TnId, (usize, u64)> {
+	let mut usage: HashMap<TnId, (usize, u64)> = HashMap::new();
+	for ((tn_id, _), state) in CRDT_DOCS.read().await.iter() {
+		let (count, bytes) = usage.entry(*tn_id).or_default();
+		*count += 1;
+		*bytes += state.bytes.load(Ordering::Relaxed) as u64;
+	}
+	usage
 }
 
 /// Apply an update that arrived over HTTP because it is too large for a WebSocket frame,
@@ -2128,7 +2147,26 @@ mod tests {
 	//**********//
 
 	fn doc_state() -> DocState {
-		DocState::new(Doc::new(), None)
+		DocState::new(Doc::new(), None, 0)
+	}
+
+	/// The usage is per tenant and other tests register docs in parallel, so the tenants here
+	/// are this test's own.
+	#[tokio::test]
+	async fn open_doc_usage_counts_docs_and_bytes_per_tenant() {
+		let (tn, other) = (TnId(990_001), TnId(990_002));
+		let keys = [(tn, "a".to_owned()), (tn, "b".to_owned()), (other, "a".to_owned())];
+		for (key, bytes) in keys.iter().zip([100, 20, 3]) {
+			let state = DocState::new(Doc::new(), None, bytes);
+			CRDT_DOCS.write().await.insert(key.clone(), state);
+		}
+		let usage = open_doc_usage().await;
+		assert_eq!(usage.get(&tn), Some(&(2, 120)));
+		assert_eq!(usage.get(&other), Some(&(1, 3)));
+		for key in &keys {
+			CRDT_DOCS.write().await.remove(key);
+		}
+		assert!(!open_doc_usage().await.contains_key(&tn));
 	}
 
 	/// A closer holding a copy of an unregistered state must not compact it.

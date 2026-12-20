@@ -11,10 +11,11 @@ mod transaction;
 use async_trait::async_trait;
 use futures_core::Stream;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::{OnceCell, OwnedRwLockReadGuard, RwLock};
 use tracing::{debug, error, info, warn};
 
@@ -29,7 +30,7 @@ use cloudillo_types::rtdb_adapter::{
 	SubscriptionScope, Transaction, project_doc, selection_changed,
 };
 use cloudillo_types::snapshot::SnapshotPart;
-use cloudillo_types::types::CompactReport;
+use cloudillo_types::types::{CacheLimits, CacheUsage, CompactReport, tenant_of_db_file};
 
 /// Lazily-initialized `redb::Database` handle. Wrapped in `OnceCell` so
 /// concurrent first-openers for the same path serialize on initialization,
@@ -45,16 +46,23 @@ type PathBarrier = Arc<RwLock<()>>;
 /// Supports two tenant isolation strategies:
 /// - `per_tenant_files = false`: Single shared file for all tenants
 /// - `per_tenant_files = true`: Separate file per tenant
-#[derive(Debug)]
+///
+/// A clone shares all state with the original; the eviction task runs on one.
+#[derive(Debug, Clone)]
 pub struct RtdbAdapterRedb {
 	storage_dir: PathBuf,
 	per_tenant_files: bool,
 	instances: Arc<RwLock<HashMap<InstanceKey, Arc<DatabaseInstance>>>>,
 	file_databases: Arc<RwLock<HashMap<PathBuf, DbCell>>>,
 	config: AdapterConfig,
+	/// Cache limit for each redb file, in bytes, applied as files are opened.
+	cache_bytes: Arc<AtomicUsize>,
+	/// Current idle timeout in seconds, read by every eviction sweep.
+	idle_secs: Arc<AtomicU64>,
 	/// One barrier per redb file. Every operation on a path holds a *read* guard
-	/// for its whole duration; `compact_storage` takes the *write* guard, so it
-	/// cannot begin until no live `Arc<redb::Database>` for that path remains.
+	/// for its whole duration; `compact_storage` and the idle sweep take the *write*
+	/// guard, so they cannot begin until no live `Arc<redb::Database>` for that path
+	/// remains in use.
 	///
 	/// `redb::Database::compact` needs sole ownership of the handle, so
 	/// compaction drops the cached one and opens the file bare. flock is
@@ -77,10 +85,12 @@ pub struct InstanceKey {
 /// Adapter configuration options
 #[derive(Debug, Clone)]
 pub struct AdapterConfig {
-	/// Maximum number of open database instances
+	/// Maximum number of open database instances. A soft cap: instances with
+	/// subscribers or in use are never evicted for it.
 	pub max_instances: usize,
 
-	/// Close databases after this many seconds of inactivity
+	/// Initial idle timeout: close databases after this many seconds of inactivity, until
+	/// `set_cache_limits` replaces it
 	pub idle_timeout_secs: u64,
 
 	/// Broadcast channel capacity for real-time events
@@ -126,6 +136,8 @@ impl RtdbAdapterRedb {
 			per_tenant_files,
 			instances: Arc::new(RwLock::new(HashMap::new())),
 			file_databases: Arc::new(RwLock::new(HashMap::new())),
+			cache_bytes: Arc::new(AtomicUsize::new(CacheLimits::default().db_file_bytes)),
+			idle_secs: Arc::new(AtomicU64::new(config.idle_timeout_secs)),
 			config,
 			maintenance: Arc::new(RwLock::new(HashMap::new())),
 		};
@@ -294,11 +306,13 @@ impl RtdbAdapterRedb {
 		let db = cell
 			.get_or_try_init(|| async {
 				let db_path = db_path.clone();
+				let cache_bytes = self.cache_bytes.load(Ordering::Relaxed);
 				tokio::task::spawn_blocking(move || -> ClResult<Arc<redb::Database>> {
+					let builder = db_builder(cache_bytes);
 					let db = if db_path.exists() {
-						redb::Database::open(&db_path).map_err(error::from_redb_error)?
+						builder.open(&db_path).map_err(error::from_redb_error)?
 					} else {
-						redb::Database::create(&db_path).map_err(error::from_redb_error)?
+						builder.create(&db_path).map_err(error::from_redb_error)?
 					};
 					let tx = db.begin_write().map_err(error::from_redb_error)?;
 					let _ =
@@ -326,8 +340,8 @@ impl RtdbAdapterRedb {
 	/// Reopen only when something is holding this file: a live instance needs its
 	/// handle back even after a failed compaction, and a path that was in the
 	/// cache before the sweep was warm for a reason. A file only found by walking
-	/// the directory has no user, and caching a handle for it would pin an fd and
-	/// a redb page cache forever, since nothing ever evicts `file_databases`.
+	/// the directory has no user, and caching a handle for it would hold an fd and
+	/// a redb page cache for nothing until the idle sweep closes it again.
 	///
 	/// Failing here is logged, not fatal: `get_or_open_instance` re-opens a cached
 	/// instance whose handle slot is empty, so the next use heals it.
@@ -335,7 +349,7 @@ impl RtdbAdapterRedb {
 		&self,
 		path: &Path,
 		on_this_file: &[Arc<DatabaseInstance>],
-		cached: &std::collections::HashSet<PathBuf>,
+		cached: &HashSet<PathBuf>,
 	) {
 		if on_this_file.is_empty() && !cached.contains(path) {
 			return;
@@ -384,10 +398,10 @@ impl RtdbAdapterRedb {
 				instance.touch();
 				let instance = Arc::clone(instance);
 				if instance.db().is_err() {
-					// A compaction whose reopen failed left this instance without a
-					// handle. Heal it rather than drop it: dropping closes
-					// `change_tx` and kills every live subscription, which the
-					// compaction protocol exists to avoid. A failed
+					// The idle sweep closed the file and kept this instance for its
+					// subscribers, or a compaction failed to reopen it. Heal it
+					// rather than drop it: dropping closes `change_tx` and kills
+					// every live subscription. A failed
 					// `get_or_try_init` leaves the `OnceCell` uninitialized, so
 					// the retry actually re-opens.
 					drop(instances);
@@ -427,10 +441,19 @@ impl RtdbAdapterRedb {
 		Ok((instance, guard))
 	}
 
-	/// Evict least recently used instance
+	/// Evict the least recently used instance nothing depends on.
+	///
+	/// Runs without the path's write guard, so an instance with subscribers, or one
+	/// held by an open transaction or a `subscribe` that has not subscribed yet, must
+	/// stay: its `change_tx` would go with it. The caller's write lock on the map
+	/// keeps both checks valid until the removal. With no candidate nothing is
+	/// evicted, which makes `max_instances` a soft cap.
 	fn evict_lru(instances: &mut HashMap<InstanceKey, Arc<DatabaseInstance>>) {
 		if let Some(key) = instances
 			.iter()
+			.filter(|(_, inst)| {
+				inst.change_tx.receiver_count() == 0 && Arc::strong_count(inst) == 1
+			})
 			.min_by_key(|(_, inst)| inst.last_accessed())
 			.map(|(k, _)| k.clone())
 		{
@@ -441,42 +464,106 @@ impl RtdbAdapterRedb {
 
 	/// Spawn background eviction task
 	fn spawn_eviction_task(&self) {
-		let instances = Arc::clone(&self.instances);
-		let idle_timeout = self.config.idle_timeout_secs;
-
+		let adapter = self.clone();
 		tokio::spawn(async move {
 			let mut interval = tokio::time::interval(std::time::Duration::from_mins(1));
-
 			loop {
 				interval.tick().await;
-
-				let now = storage::now_timestamp();
-				let mut instances = instances.write().await;
-
-				let initial_count = instances.len();
-				instances.retain(|_key, instance| {
-					let last_access = instance.last_accessed();
-					let idle_time = now - last_access;
-
-					idle_time <= idle_timeout
-				});
-
-				if instances.len() < initial_count {
-					debug!("Auto-evicted {} idle databases", initial_count - instances.len());
-				}
-
-				// Clean up expired locks in remaining instances
-				for instance in instances.values() {
-					if let Ok(mut locks) = instance.locks.write() {
-						locks
-							.retain(|_, lock| now < lock.acquired_at.saturating_add(lock.ttl_secs));
-					} else {
-						warn!("skipping locks cleanup: rwlock poisoned");
-					}
-				}
+				adapter.sweep_idle(storage::now_timestamp()).await;
 			}
 		});
 	}
+
+	/// Drops instances unused for more than `idle_secs`, closes the files on which
+	/// every instance is idle, and cleans up expired locks.
+	///
+	/// Each file is handled under its barrier's *write* guard, taken with
+	/// `try_write_owned`: a file in use is skipped, and the guard is held until the
+	/// handle is dropped, so the next open cannot overlap it.
+	///
+	/// An idle instance with subscribers is never dropped, because `change_tx` would
+	/// go with it. It only gives up its handle; `get_or_open_instance` reopens the
+	/// file on the next use.
+	async fn sweep_idle(&self, now: u64) {
+		let idle = self.idle_secs.load(Ordering::Relaxed);
+		// Files without instances (left by `snapshot`) and instances without an open
+		// file (kept for their subscribers) both need a visit.
+		let mut paths: HashSet<PathBuf> =
+			self.file_databases.read().await.keys().cloned().collect();
+		paths.extend(
+			self.instances.read().await.keys().map(|key| self.db_file_path(TnId(key.tn_id))),
+		);
+
+		for path in paths {
+			let Ok(guard) = self.path_barrier(&path).await.try_write_owned() else {
+				continue;
+			};
+			let is_open = self.file_databases.read().await.contains_key(&path);
+
+			let released = {
+				let on_file = |key: &InstanceKey| self.db_file_path(TnId(key.tn_id)) == path;
+				let is_idle =
+					|inst: &DatabaseInstance| now.saturating_sub(inst.last_accessed()) > idle;
+
+				let mut instances = self.instances.write().await;
+				let close = is_open
+					&& instances.iter().filter(|(key, _)| on_file(key)).all(|(_, i)| is_idle(i));
+				instances.retain(|key, inst| {
+					!on_file(key) || !is_idle(inst) || inst.change_tx.receiver_count() > 0
+				});
+				close
+					&& instances
+						.iter()
+						.filter(|(key, _)| on_file(key))
+						.all(|(_, inst)| inst.clear_db().is_ok())
+			};
+			if !released {
+				continue;
+			}
+
+			let cell = {
+				let mut cache = self.file_databases.write().await;
+				// A cancelled caller drops its guard while its blocking closure still
+				// runs with a handle. Keep the cell then: the cached handle stays the
+				// only one, and a later sweep tries again.
+				let in_use = cache
+					.get(&path)
+					.and_then(|cell| cell.get())
+					.is_some_and(|db| Arc::strong_count(db) > 1);
+				if in_use { None } else { cache.remove(&path) }
+			};
+			let Some(cell) = cell else {
+				debug!("RTDB database {} is idle but still held, not closed", path.display());
+				continue;
+			};
+			// Closing a redb file is sync I/O. The guard goes along, so that it
+			// outlives the handle whatever happens to this task.
+			let closed = tokio::task::spawn_blocking(move || {
+				drop(cell);
+				drop(guard);
+			});
+			match closed.await {
+				Ok(()) => debug!("Closed idle RTDB database {}", path.display()),
+				Err(e) => warn!("closing RTDB database {} failed: {}", path.display(), e),
+			}
+		}
+
+		for instance in self.instances.read().await.values() {
+			if let Ok(mut locks) = instance.locks.write() {
+				locks.retain(|_, lock| now < lock.acquired_at.saturating_add(lock.ttl_secs));
+			} else {
+				warn!("skipping locks cleanup: rwlock poisoned");
+			}
+		}
+	}
+}
+
+/// The only way this adapter opens a redb file (the one-off global-file migration aside):
+/// redb fixes the cache limit at open, and its own default is 1 GiB per file.
+fn db_builder(cache_bytes: usize) -> redb::Builder {
+	let mut builder = redb::Database::builder();
+	builder.set_cache_size(cache_bytes);
+	builder
 }
 
 #[async_trait]
@@ -978,7 +1065,7 @@ impl RtdbAdapter for RtdbAdapterRedb {
 	/// This only returns space already dead inside the file; it does not shrink a
 	/// document whose data is still live.
 	async fn compact_storage(&self) -> ClResult<CompactReport> {
-		let cached: std::collections::HashSet<PathBuf> = {
+		let cached: HashSet<PathBuf> = {
 			let cache = self.file_databases.read().await;
 			cache.keys().cloned().collect()
 		};
@@ -1045,13 +1132,15 @@ impl RtdbAdapter for RtdbAdapterRedb {
 			}
 
 			let compact_path = path.clone();
+			let cache_bytes = self.cache_bytes.load(Ordering::Relaxed);
 			// Never `?`-ed here: every instance for this path has had `clear_db()`
 			// called on it and the cached handle is gone, so an early return before
-			// `reopen_instances` would leave those tenants answering "rtdb file is
-			// being compacted" until their next use heals them. A panicking
-			// `Database::open` on a damaged file is exactly that case.
+			// `reopen_instances` would leave those instances without a handle until
+			// their next use heals them. A panicking `Database::open` on a damaged
+			// file is exactly that case.
 			let compacted = tokio::task::spawn_blocking(move || -> ClResult<()> {
-				let mut db = redb::Database::open(&compact_path).map_err(error::from_redb_error)?;
+				let mut db =
+					db_builder(cache_bytes).open(&compact_path).map_err(error::from_redb_error)?;
 				db.compact().map_err(|e| {
 					cloudillo_types::error::Error::Internal(format!("redb compact failed: {e}"))
 				})?;
@@ -1073,6 +1162,27 @@ impl RtdbAdapter for RtdbAdapterRedb {
 			report.bytes_after += after;
 		}
 		Ok(report)
+	}
+
+	fn set_cache_limits(&self, limits: CacheLimits) {
+		self.cache_bytes.store(limits.db_file_bytes, Ordering::Relaxed);
+		self.idle_secs.store(limits.idle_secs, Ordering::Relaxed);
+	}
+
+	/// Reads each handle through its cell, under the cache lock and without cloning the
+	/// `Arc<redb::Database>`: a clone could outlive the lock and overlap a reopen of the
+	/// same file.
+	async fn cache_usage(&self) -> ClResult<Vec<CacheUsage>> {
+		use redb::ReadableDatabase;
+
+		let cache = self.file_databases.read().await;
+		Ok(cache
+			.iter()
+			.filter_map(|(path, cell)| {
+				let bytes = cell.get()?.cache_stats().used_bytes() as u64;
+				Some(CacheUsage { tn_id: tenant_of_db_file(path), bytes })
+			})
+			.collect())
 	}
 
 	async fn delete_tenant_databases(&self, tn_id: TnId) -> ClResult<()> {
@@ -1213,11 +1323,12 @@ impl RtdbAdapter for RtdbAdapterRedb {
 				let _guard = self.path_barrier(&path).await.read_owned().await;
 				let db = self.open_db_file_guarded(path.clone()).await?;
 				let out = to.clone();
+				let cache_bytes = self.cache_bytes.load(Ordering::Relaxed);
 				tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
 					use redb::{ReadableDatabase, ReadableTable};
 
 					let rtx = db.begin_read()?;
-					let target = redb::Database::create(&out)?;
+					let target = db_builder(cache_bytes).create(&out)?;
 					let wtx = target.begin_write()?;
 					for def in
 						[storage::TABLE_DOCUMENTS, storage::TABLE_INDEXES, storage::TABLE_METADATA]
@@ -1240,6 +1351,184 @@ impl RtdbAdapter for RtdbAdapterRedb {
 			part.files.push(name);
 		}
 		Ok(part)
+	}
+}
+
+#[cfg(test)]
+mod eviction_tests {
+	use super::*;
+	use futures::StreamExt;
+	use serde_json::json;
+
+	const TN: TnId = TnId(42);
+	const IDLE: u64 = 300;
+	/// Over `IDLE` but under the config default of 600, so that a sweep closes files only if
+	/// it uses the limit from `set_cache_limits`.
+	const LATER: u64 = 400;
+	const CACHE: usize = 1024 * 1024;
+
+	async fn adapter(dir: &tempfile::TempDir) -> RtdbAdapterRedb {
+		let config = AdapterConfig { auto_evict: false, ..Default::default() };
+		let adapter = RtdbAdapterRedb::new(dir.path().to_path_buf(), true, config).await.unwrap();
+		adapter.set_cache_limits(CacheLimits { db_file_bytes: CACHE, idle_secs: IDLE });
+		adapter
+	}
+
+	async fn write(adapter: &RtdbAdapterRedb, db_id: &str, n: u64) {
+		let mut tx = adapter.transaction(TN, db_id).await.unwrap();
+		tx.create("p", json!({ "n": n })).await.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	/// Sweeps as if `IDLE` had long passed. A transaction's actor lets go of the barrier
+	/// shortly *after* `commit` returns, so wait for that first.
+	async fn sweep_later(adapter: &RtdbAdapterRedb) {
+		let barrier = adapter.path_barrier(&adapter.db_file_path(TN)).await;
+		drop(barrier.write_owned().await);
+		adapter.sweep_idle(storage::now_timestamp() + LATER).await;
+	}
+
+	async fn open_files(adapter: &RtdbAdapterRedb) -> usize {
+		adapter.cache_usage().await.unwrap().len()
+	}
+
+	async fn instance(adapter: &RtdbAdapterRedb, db_id: &str) -> Option<Arc<DatabaseInstance>> {
+		let key = InstanceKey { tn_id: TN.0, db_id: db_id.into() };
+		adapter.instances.read().await.get(&key).map(Arc::clone)
+	}
+
+	#[tokio::test]
+	async fn the_cache_stays_within_its_limit() {
+		let dir = tempfile::TempDir::new().unwrap();
+		let adapter = adapter(&dir).await;
+		let text = "x".repeat(64 * 1024);
+		let mut ids = Vec::new();
+		for _ in 0..64 {
+			let mut tx = adapter.transaction(TN, "a").await.unwrap();
+			ids.push(tx.create("p", json!({ "text": text })).await.unwrap());
+			tx.commit().await.unwrap();
+		}
+		for id in &ids {
+			let doc = adapter.get(TN, "a", &format!("p/{id}")).await.unwrap().unwrap();
+			assert_eq!(doc["text"], text.as_str());
+		}
+
+		let usage = adapter.cache_usage().await.unwrap();
+		assert_eq!(usage.len(), 1);
+		assert!(usage[0].bytes <= CACHE as u64, "cache over its limit: {}", usage[0].bytes);
+	}
+
+	#[tokio::test]
+	async fn an_idle_file_closes_once_all_its_instances_are_idle() {
+		let dir = tempfile::TempDir::new().unwrap();
+		let adapter = adapter(&dir).await;
+		write(&adapter, "a", 1).await;
+		write(&adapter, "b", 1).await;
+
+		adapter.get(TN, "a", "p/x").await.unwrap();
+
+		let usage = adapter.cache_usage().await.unwrap();
+		assert_eq!(usage.len(), 1);
+		assert_eq!(usage[0].tn_id, Some(TN));
+		assert!(usage[0].bytes > 0);
+
+		// "b" is still fresh at sweep time: only "a" goes, and the file stays open.
+		let b = instance(&adapter, "b").await.unwrap();
+		b.last_accessed.store(storage::now_timestamp() + 1000, Ordering::Release);
+		drop(b);
+		sweep_later(&adapter).await;
+		assert!(instance(&adapter, "a").await.is_none());
+		assert!(instance(&adapter, "b").await.is_some());
+		assert_eq!(open_files(&adapter).await, 1);
+
+		instance(&adapter, "b").await.unwrap().last_accessed.store(0, Ordering::Release);
+		sweep_later(&adapter).await;
+		assert!(adapter.instances.read().await.is_empty());
+		assert_eq!(open_files(&adapter).await, 0);
+		assert!(adapter.file_databases.read().await.is_empty());
+	}
+
+	#[tokio::test]
+	async fn a_subscription_survives_the_idle_close() {
+		let dir = tempfile::TempDir::new().unwrap();
+		let adapter = adapter(&dir).await;
+		write(&adapter, "a", 1).await;
+		let mut stream = adapter.subscribe(TN, "a", SubscriptionOptions::all("p")).await.unwrap();
+		// Drain the initial replay so the next event read is a live one.
+		assert!(matches!(stream.next().await, Some(ChangeEvent::Create { .. })));
+		assert!(matches!(stream.next().await, Some(ChangeEvent::Ready { .. })));
+
+		sweep_later(&adapter).await;
+		assert_eq!(open_files(&adapter).await, 0);
+
+		write(&adapter, "a", 2).await;
+		assert_eq!(open_files(&adapter).await, 1);
+		let event = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+			.await
+			.expect("the subscription stopped delivering after the idle close")
+			.expect("the idle close ended the subscription");
+		match event {
+			ChangeEvent::Create { data, .. } => assert_eq!(data["n"], 2),
+			other => panic!("expected Create, got {other:?}"),
+		}
+	}
+
+	#[tokio::test]
+	async fn an_instance_kept_for_its_subscriber_goes_after_it_leaves() {
+		let dir = tempfile::TempDir::new().unwrap();
+		let adapter = adapter(&dir).await;
+		let stream = adapter.subscribe(TN, "a", SubscriptionOptions::all("p")).await.unwrap();
+
+		sweep_later(&adapter).await;
+		assert_eq!(open_files(&adapter).await, 0);
+		assert!(instance(&adapter, "a").await.is_some());
+
+		drop(stream);
+		sweep_later(&adapter).await;
+		assert!(instance(&adapter, "a").await.is_none());
+	}
+
+	#[tokio::test]
+	async fn a_file_held_by_a_transaction_is_skipped() {
+		let dir = tempfile::TempDir::new().unwrap();
+		let adapter = adapter(&dir).await;
+		let mut tx = adapter.transaction(TN, "a").await.unwrap();
+		tx.create("p", json!({ "n": 1 })).await.unwrap();
+
+		// Not `sweep_later`: that would wait for this very transaction.
+		adapter.sweep_idle(storage::now_timestamp() + LATER).await;
+		assert_eq!(open_files(&adapter).await, 1);
+		assert!(instance(&adapter, "a").await.is_some());
+
+		tx.commit().await.unwrap();
+		sweep_later(&adapter).await;
+		assert_eq!(open_files(&adapter).await, 0);
+	}
+
+	#[tokio::test]
+	async fn evict_lru_keeps_subscribed_and_held_instances() {
+		let dir = tempfile::TempDir::new().unwrap();
+		let adapter = adapter(&dir).await;
+		adapter.get(TN, "free", "p/x").await.unwrap();
+		let _stream = adapter
+			.subscribe(TN, "subscribed", SubscriptionOptions::all("p"))
+			.await
+			.unwrap();
+		let _tx = adapter.transaction(TN, "held").await.unwrap();
+
+		let mut instances = adapter.instances.write().await;
+		// The most recently used one, so it is chosen only because the others may not be.
+		for (key, inst) in &*instances {
+			let last = if key.db_id.as_ref() == "free" { 1000 } else { 0 };
+			inst.last_accessed.store(last, Ordering::Release);
+		}
+		RtdbAdapterRedb::evict_lru(&mut instances);
+		let mut left: Vec<&str> = instances.keys().map(|k| k.db_id.as_ref()).collect();
+		left.sort_unstable();
+		assert_eq!(left, ["held", "subscribed"]);
+
+		RtdbAdapterRedb::evict_lru(&mut instances);
+		assert_eq!(instances.len(), 2);
 	}
 }
 

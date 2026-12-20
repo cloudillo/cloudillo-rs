@@ -25,6 +25,7 @@ use cloudillo_types::{
 	prelude::*,
 	secret_box::{self, SecretBox},
 	snapshot::SnapshotPart,
+	types::SQLITE_PAGE_CACHE_BYTES,
 	worker::WorkerPool,
 };
 
@@ -645,6 +646,10 @@ impl AuthAdapter for AuthAdapterSqlite {
 		sqlx::query("VACUUM INTO ?").bind(target).execute(&self.db).await.db()?;
 		let bytes = fs::metadata(&file).await?.len();
 		Ok(SnapshotPart { files: vec!["auth.db".into()], bytes })
+	}
+
+	fn page_cache_estimate(&self) -> Option<u64> {
+		Some(u64::from(self.db.size()) * SQLITE_PAGE_CACHE_BYTES)
 	}
 }
 

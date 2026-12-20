@@ -48,6 +48,8 @@ pub(crate) fn tenant() -> Router<App> {
 		.route("/api/admin/certificates", get(admin::cert::get_cert_status))
 		.route("/api/admin/db/maintenance", post(admin::maintenance::post_db_maintenance))
 		.route("/api/admin/doc-schemas", get(admin::doc_schema::get_doc_schema_counts))
+		// Handler lives in this crate: it reads state of crates that admin does not depend on.
+		.route("/api/admin/memory", get(crate::memory::get_memory_status))
 		// Handler lives in `cloudillo-file` (admin does not depend on it).
 		.route("/api/admin/gc", post(file::gc::post_admin_gc))
 		.route("/api/admin/backup", get(admin::backup::get_backup).post(admin::backup::post_backup))

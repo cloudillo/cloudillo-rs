@@ -224,6 +224,11 @@ impl ContainerCache {
 		self.entries.lock().put(variant_id.clone(), index);
 		self.stores.lock().put((tn_id, file_id.into()), (blob_tn, variant_id));
 	}
+
+	/// Zip entries held over all cached indexes, for estimating the cache's memory use.
+	pub fn entry_count(&self) -> usize {
+		self.entries.lock().iter().map(|(_, index)| index.entries.len()).sum()
+	}
 }
 
 /// Parse a zip file's central directory and build an index of entries

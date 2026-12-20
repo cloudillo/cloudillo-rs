@@ -40,8 +40,10 @@ use std::sync::Arc;
 use futures::TryStreamExt;
 
 use cloudillo_types::worker::Priority;
-use container::ContainerCache;
 use prelude::*;
+
+/// Re-exported by name so other crates can look it up in the app extensions.
+pub use container::ContainerCache;
 
 /// What the container index knows about one entry, without reading its bytes.
 ///

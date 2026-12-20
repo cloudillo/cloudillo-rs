@@ -139,6 +139,15 @@ impl ProfileMeCache {
 		self.epoch.fetch_add(1, Ordering::SeqCst);
 		cache.pop(&tn_id);
 	}
+
+	/// Number of cached entries, expired ones included.
+	pub fn len(&self) -> usize {
+		self.entries.lock().len()
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.entries.lock().is_empty()
+	}
 }
 
 impl Default for ProfileMeCache {

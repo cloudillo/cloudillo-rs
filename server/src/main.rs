@@ -135,9 +135,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// CRDT adapter for collaborative editing
 	let crdt_config = CrdtConfig {
 		max_instances: 100,      // max concurrent open documents
-		idle_timeout_secs: 3600, // evict after 1 hour of inactivity
 		broadcast_capacity: 128, // channel buffer for sync broadcasts
 		auto_evict: true,
+		// `AppBuilder::build()` applies the `cache.idle_minutes` setting.
+		..Default::default()
 	};
 	let crdt_adapter = Arc::new(
 		CrdtAdapterRedb::new(config.db_dir.join("crdt"), true, crdt_config)
@@ -148,9 +149,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// RTDB adapter for real-time database
 	let rtdb_config = RtdbConfig {
 		max_instances: 100,      // max concurrent open databases
-		idle_timeout_secs: 3600, // evict after 1 hour of inactivity
 		broadcast_capacity: 128, // channel buffer for change broadcasts
 		auto_evict: true,
+		// `AppBuilder::build()` applies the `cache.idle_minutes` setting.
+		..Default::default()
 	};
 	let rtdb_adapter = Arc::new(
 		RtdbAdapterRedb::new(config.db_dir.join("rtdb"), true, rtdb_config)

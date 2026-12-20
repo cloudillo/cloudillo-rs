@@ -39,7 +39,7 @@ use cloudillo_types::crdt_adapter::{
 use cloudillo_types::error::Error as ClError;
 use cloudillo_types::prelude::*;
 use cloudillo_types::snapshot::SnapshotPart;
-use cloudillo_types::types::CompactReport;
+use cloudillo_types::types::{CacheLimits, CacheUsage, CompactReport, tenant_of_db_file};
 use dashmap::DashMap;
 use futures_core::Stream;
 use redb::{ReadableDatabase, ReadableTable};
@@ -47,7 +47,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::{OnceCell, RwLock};
 use tracing::trace;
 
@@ -60,7 +60,8 @@ pub struct AdapterConfig {
 	/// Maximum number of in-memory document instances per database
 	pub max_instances: usize,
 
-	/// Idle timeout in seconds before removing document instances from memory
+	/// Initial idle timeout in seconds before removing document instances from memory and
+	/// closing their files, until `set_cache_limits` replaces it
 	pub idle_timeout_secs: u64,
 
 	/// Capacity of the broadcast channel for document updates
@@ -272,6 +273,14 @@ pub(crate) struct DbHandle {
 	_guard: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
+/// The only way this adapter opens a redb file: redb fixes the cache limit at open, and
+/// its own default is 1 GiB per file.
+fn db_builder(cache_bytes: usize) -> redb::Builder {
+	let mut builder = redb::Database::builder();
+	builder.set_cache_size(cache_bytes);
+	builder
+}
+
 impl std::ops::Deref for DbHandle {
 	type Target = redb::Database;
 
@@ -290,6 +299,12 @@ pub struct CrdtAdapterRedb {
 
 	/// Configuration
 	config: AdapterConfig,
+
+	/// Cache limit for each redb file, in bytes, applied as files are opened
+	cache_bytes: AtomicUsize,
+
+	/// Current idle timeout in seconds, read by every eviction sweep
+	idle_secs: Arc<AtomicU64>,
 
 	/// Cache of redb Database instances (one per file). Idle files are closed by the
 	/// eviction sweep ([`evict_db_files`]).
@@ -340,6 +355,8 @@ impl CrdtAdapterRedb {
 		let adapter = Self {
 			storage_path,
 			per_tenant_files,
+			cache_bytes: AtomicUsize::new(CacheLimits::default().db_file_bytes),
+			idle_secs: Arc::new(AtomicU64::new(config.idle_timeout_secs)),
 			config,
 			file_databases: Arc::new(RwLock::new(HashMap::new())),
 			db_last_used: Arc::new(DashMap::new()),
@@ -352,7 +369,7 @@ impl CrdtAdapterRedb {
 		Ok(adapter)
 	}
 
-	/// Background sweep honouring `idle_timeout_secs` and `max_instances`, after
+	/// Background sweep honouring `idle_secs` and `max_instances`, after
 	/// rtdb-adapter-redb's `spawn_eviction_task`: every minute it drops idle document
 	/// instances and closes idle redb files.
 	/// The `max_instances` cap is enforced per sweep, not at insert, so it can be
@@ -362,12 +379,14 @@ impl CrdtAdapterRedb {
 		let file_databases = Arc::clone(&self.file_databases);
 		let db_last_used = Arc::clone(&self.db_last_used);
 		let maintenance = Arc::clone(&self.maintenance);
-		let (idle, max) = (self.config.idle_timeout_secs, self.config.max_instances);
+		let idle_secs = Arc::clone(&self.idle_secs);
+		let max = self.config.max_instances;
 		tokio::spawn(async move {
 			let mut interval = tokio::time::interval(std::time::Duration::from_mins(1));
 			loop {
 				interval.tick().await;
 				let now = Timestamp::now().0.cast_unsigned();
+				let idle = idle_secs.load(Ordering::Relaxed);
 				evict_doc_instances(&doc_instances, now, idle, max);
 				evict_db_files(&file_databases, &db_last_used, &maintenance, now, idle, max).await;
 			}
@@ -431,8 +450,9 @@ impl CrdtAdapterRedb {
 		let db = cell
 			.get_or_try_init(|| async {
 				let db_path = db_path.clone();
+				let cache_bytes = self.cache_bytes.load(Ordering::Relaxed);
 				tokio::task::spawn_blocking(move || -> ClResult<Arc<redb::Database>> {
-					let db = redb::Database::create(db_path.clone()).map_err(|e| {
+					let db = db_builder(cache_bytes).create(db_path).map_err(|e| {
 						ClError::from(Error::DbError(format!("Failed to open database: {}", e)))
 					})?;
 					let tx = db.begin_write().map_err(|e| {
@@ -916,13 +936,14 @@ impl CrdtAdapter for CrdtAdapterRedb {
 			}
 
 			let compact_path = path.clone();
+			let cache_bytes = self.cache_bytes.load(Ordering::Relaxed);
 			// The join result is folded into the same deferred `Result` as the
 			// compaction's own rather than `?`-ed: the cached handle for this path
 			// has already been evicted, so an early return here would skip the
 			// reopen below and abandon the rest of the sweep. A panicking
 			// `Database::open` on a damaged file is exactly that case.
 			let compacted = tokio::task::spawn_blocking(move || -> ClResult<()> {
-				let mut db = redb::Database::open(&compact_path).map_err(|e| {
+				let mut db = db_builder(cache_bytes).open(&compact_path).map_err(|e| {
 					ClError::from(Error::DbError(format!("Failed to open database: {}", e)))
 				})?;
 				db.compact().map_err(|e| {
@@ -962,6 +983,25 @@ impl CrdtAdapter for CrdtAdapterRedb {
 			report.bytes_after += after;
 		}
 		Ok(report)
+	}
+
+	fn set_cache_limits(&self, limits: CacheLimits) {
+		self.cache_bytes.store(limits.db_file_bytes, Ordering::Relaxed);
+		self.idle_secs.store(limits.idle_secs, Ordering::Relaxed);
+	}
+
+	/// Reads each handle through its cell, under the cache lock and without cloning the
+	/// `Arc<redb::Database>`: a clone could outlive the lock and overlap a reopen of the
+	/// same file.
+	async fn cache_usage(&self) -> ClResult<Vec<CacheUsage>> {
+		let cache = self.file_databases.read().await;
+		Ok(cache
+			.iter()
+			.filter_map(|(path, cell)| {
+				let bytes = cell.get()?.cache_stats().used_bytes() as u64;
+				Some(CacheUsage { tn_id: tenant_of_db_file(path), bytes })
+			})
+			.collect())
 	}
 
 	async fn delete_tenant_documents(&self, tn_id: TnId) -> ClResult<()> {
@@ -1102,9 +1142,10 @@ impl CrdtAdapter for CrdtAdapterRedb {
 				// The handle carries the path-barrier read guard, like rtdb's snapshot takes.
 				let db = self.get_or_open_db_file(path.clone()).await?;
 				let out = to.clone();
+				let cache_bytes = self.cache_bytes.load(Ordering::Relaxed);
 				tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
 					let rtx = db.begin_read()?;
-					let target = redb::Database::create(&out)?;
+					let target = db_builder(cache_bytes).create(&out)?;
 					let wtx = target.begin_write()?;
 					for def in [TABLE_UPDATES, TABLE_SCHEMA_VERSION] {
 						let src = rtx.open_table(def)?;
@@ -1184,6 +1225,55 @@ mod eviction_tests {
 		evict_db_files(&cache, &last_used, &maintenance, 1000, 300, 100).await;
 		assert!(cache.read().await.is_empty());
 		assert!(last_used.is_empty());
+	}
+}
+
+#[cfg(test)]
+mod cache_tests {
+	use super::*;
+
+	async fn adapter(dir: &tempfile::TempDir) -> CrdtAdapterRedb {
+		let config = AdapterConfig { auto_evict: false, ..Default::default() };
+		CrdtAdapterRedb::new(dir.path(), true, config).await.unwrap()
+	}
+
+	#[tokio::test]
+	async fn cache_usage_names_the_tenant() {
+		let dir = tempfile::TempDir::new().unwrap();
+		let adapter = adapter(&dir).await;
+		assert!(adapter.cache_usage().await.unwrap().is_empty());
+
+		let update = CrdtUpdate::new(vec![7; 10_000]);
+		adapter.store_update(TnId(42), "doc", update).await.unwrap();
+		adapter.get_updates(TnId(42), "doc").await.unwrap();
+
+		let usage = adapter.cache_usage().await.unwrap();
+		assert_eq!(usage.len(), 1);
+		assert_eq!(usage[0].tn_id, Some(TnId(42)));
+		assert!(usage[0].bytes > 0);
+	}
+
+	#[tokio::test]
+	async fn an_update_larger_than_the_cache_limit_survives() {
+		let dir = tempfile::TempDir::new().unwrap();
+		let adapter = adapter(&dir).await;
+		// Before the first use: the limit is fixed when the file opens.
+		adapter.set_cache_limits(CacheLimits { db_file_bytes: 1024 * 1024, idle_secs: 60 });
+
+		let data: Vec<u8> = (0..4 * 1024 * 1024_u32).map(|i| (i % 251) as u8).collect();
+		adapter
+			.store_update(TnId(1), "doc", CrdtUpdate::new(data.clone()))
+			.await
+			.unwrap();
+
+		let updates = adapter.get_updates(TnId(1), "doc").await.unwrap();
+		assert_eq!(updates.len(), 1);
+		assert_eq!(updates[0].data, data);
+
+		let usage = adapter.cache_usage().await.unwrap();
+		assert_eq!(usage.len(), 1);
+		assert!(usage[0].bytes <= 1024 * 1024, "cache over its limit: {}", usage[0].bytes);
+		assert_eq!(adapter.idle_secs.load(Ordering::Relaxed), 60);
 	}
 }
 

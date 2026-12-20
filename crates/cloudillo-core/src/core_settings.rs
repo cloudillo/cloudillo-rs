@@ -81,6 +81,40 @@ pub fn register_settings(registry: &mut SettingsRegistry) -> ClResult<()> {
 			.build()?,
 	)?;
 
+	// Memory limits of the document stores, applied by `cache_limits::apply`. The defaults
+	// match `CacheLimits::default()`.
+	registry.register(
+		SettingDefinition::builder("cache.db_file_mb")
+			.description(
+				"Memory each open document database may use as cache, in megabytes. Applies \
+				 gradually, as databases reopen.",
+			)
+			.default(SettingValue::Int(32))
+			.scope(SettingScope::Global)
+			.permission(PermissionLevel::Admin)
+			.validator(|v| match v {
+				SettingValue::Int(n) if (1..=1024).contains(n) => Ok(()),
+				_ => Err(Error::ValidationError(
+					"Database cache limit must be an integer between 1 and 1024 megabytes".into(),
+				)),
+			})
+			.build()?,
+	)?;
+	registry.register(
+		SettingDefinition::builder("cache.idle_minutes")
+			.description("Minutes without use after which a document database is closed")
+			.default(SettingValue::Int(60))
+			.scope(SettingScope::Global)
+			.permission(PermissionLevel::Admin)
+			.validator(|v| match v {
+				SettingValue::Int(n) if (1..=1440).contains(n) => Ok(()),
+				_ => Err(Error::ValidationError(
+					"Database idle time must be an integer between 1 and 1440 minutes".into(),
+				)),
+			})
+			.build()?,
+	)?;
+
 	// Wildcard pattern for UI settings - allows storing arbitrary UI preferences
 	registry.register(
 		SettingDefinition::builder("ui.*")
@@ -252,6 +286,50 @@ fn tile_sources_validator(v: &SettingValue) -> ClResult<()> {
 		return Err(Error::ValidationError("map.tile_sources urls must be https".into()));
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn cache_settings_accept_only_their_range() -> ClResult<()> {
+		let mut registry = SettingsRegistry::new();
+		register_settings(&mut registry)?;
+		let registry = registry.freeze();
+		let accepts = |key: &str, n: i64| {
+			registry
+				.get(key)
+				.and_then(|d| d.validator.as_ref())
+				.map(|validate| validate(&SettingValue::Int(n)).is_ok())
+		};
+
+		for (key, max) in [("cache.db_file_mb", 1024), ("cache.idle_minutes", 1440)] {
+			assert_eq!(accepts(key, 0), Some(false), "{key}");
+			assert_eq!(accepts(key, 1), Some(true), "{key}");
+			assert_eq!(accepts(key, 32), Some(true), "{key}");
+			assert_eq!(accepts(key, max), Some(true), "{key}");
+			assert_eq!(accepts(key, max + 1), Some(false), "{key}");
+		}
+		Ok(())
+	}
+
+	#[test]
+	fn cache_setting_defaults_match_the_adapter_defaults() -> ClResult<()> {
+		let mut registry = SettingsRegistry::new();
+		register_settings(&mut registry)?;
+		let registry = registry.freeze();
+		let default = |key: &str| match registry.get(key).and_then(|d| d.default.as_ref()) {
+			Some(SettingValue::Int(n)) => u64::try_from(*n).ok(),
+			_ => None,
+		};
+
+		let limits = cloudillo_types::types::CacheLimits::default();
+		let file_bytes = default("cache.db_file_mb").map(|mb| mb * 1024 * 1024);
+		assert_eq!(file_bytes, Some(limits.db_file_bytes as u64));
+		assert_eq!(default("cache.idle_minutes").map(|m| m * 60), Some(limits.idle_secs));
+		Ok(())
+	}
 }
 
 // vim: ts=4

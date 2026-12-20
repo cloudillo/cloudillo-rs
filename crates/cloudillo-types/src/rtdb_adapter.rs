@@ -21,7 +21,7 @@ use std::fmt::Debug;
 use std::pin::Pin;
 
 use crate::prelude::*;
-use crate::types::CompactReport;
+use crate::types::{CacheLimits, CacheUsage, CompactReport};
 
 /// Lock mode for document locking.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -822,6 +822,19 @@ pub trait RtdbAdapter: Debug + Send + Sync {
 	/// to compact.
 	async fn compact_storage(&self) -> ClResult<CompactReport> {
 		Ok(CompactReport::default())
+	}
+
+	/// Change the cache limits. A new file cache size applies to each file as it is
+	/// next opened; files already open keep theirs.
+	///
+	/// Defaults to ignoring the limits, for a backend without such caches.
+	fn set_cache_limits(&self, _limits: CacheLimits) {}
+
+	/// Cache memory in use, one entry per open database file.
+	///
+	/// Defaults to an empty list, for a backend without such caches.
+	async fn cache_usage(&self) -> ClResult<Vec<CacheUsage>> {
+		Ok(Vec::new())
 	}
 
 	/// Write a consistent online copy of this store into the existing directory `dest`.

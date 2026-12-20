@@ -18,7 +18,7 @@ type IndexedFieldsMap = HashMap<Box<str>, Vec<Box<str>>>;
 pub struct DatabaseInstance {
 	/// redb database file.
 	///
-	/// Swappable, because `compact_storage` must take sole ownership of the
+	/// Swappable, because `compact_storage` and the idle sweep must release the
 	/// underlying handle without destroying the instance: dropping the instance
 	/// would drop `change_tx` with it — the only sender its subscribers will ever
 	/// have — so every live subscriber would see `RecvError::Closed`, end its
@@ -27,10 +27,11 @@ pub struct DatabaseInstance {
 	///
 	/// Sync `RwLock` so the write-transaction actor (which runs on a
 	/// blocking-pool thread) can read it without bouncing through async — the
-	/// same reasoning as `indexed_fields` and `locks` below. `None` only ever
-	/// while a compaction of this file is in flight, which no operation can
-	/// observe: operations hold a read guard on the file's barrier, the
-	/// compaction holds the write guard.
+	/// same reasoning as `indexed_fields` and `locks` below. `None` while
+	/// the file is being compacted, after a compaction that failed to reopen it,
+	/// and while the file is closed for being idle. Operations do not see it:
+	/// `get_or_open_instance` reinstalls a handle first, under the read guard on
+	/// the file's barrier, and handles are only cleared under the write guard.
 	db: std::sync::RwLock<Option<Arc<redb::Database>>>,
 
 	/// Broadcast channel for real-time change events
@@ -66,17 +67,14 @@ impl DatabaseInstance {
 
 	/// The live database handle.
 	///
-	/// `Err` only between [`Self::clear_db`] and [`Self::set_db`], i.e. while
-	/// `compact_storage` is rewriting this instance's file. No operation can
-	/// observe that: it holds a read guard on the file's maintenance barrier and
-	/// the compaction holds the write guard. The error is the honest answer for
-	/// the remaining case — a compaction that failed to reopen the file.
+	/// `Err` between [`Self::clear_db`] and [`Self::set_db`] (see the `db` field);
+	/// `get_or_open_instance` takes it as the cue to reopen the file.
 	pub(crate) fn db(&self) -> ClResult<Arc<redb::Database>> {
 		let db = self.db.read().map_err(|_| Error::Internal("db rwlock poisoned".into()))?;
-		db.clone().ok_or_else(|| Error::Internal("rtdb file is being compacted".into()))
+		db.clone().ok_or_else(|| Error::Internal("rtdb file is not open".into()))
 	}
 
-	/// Install a freshly opened handle after a compaction.
+	/// Install a freshly opened handle after [`Self::clear_db`].
 	pub(crate) fn set_db(&self, db: Arc<redb::Database>) {
 		if let Ok(mut slot) = self.db.write() {
 			*slot = Some(db);
@@ -85,15 +83,15 @@ impl DatabaseInstance {
 		}
 	}
 
-	/// Release this instance's handle so `redb::Database::compact` can take sole
-	/// ownership of the file. The instance itself — and with it `change_tx` and
-	/// every subscriber hanging off it — survives.
+	/// Release this instance's handle so the file can be compacted or closed. The
+	/// instance itself — and with it `change_tx` and every subscriber hanging off
+	/// it — survives. The caller holds the write guard on the file's barrier.
 	///
 	/// On `Err` the handle was **not** released and this instance still holds a
-	/// live `Arc<redb::Database>` for the file. The caller must then skip
-	/// compacting that file entirely: flock is per-process, so nothing else stops
-	/// a bare `Database::open` from producing the second live handle the whole
-	/// maintenance barrier exists to prevent.
+	/// live `Arc<redb::Database>` for the file. The caller must then leave
+	/// that file alone, and its cached handle in place: flock is per-process, so
+	/// nothing else stops a later open from producing the second live handle the
+	/// whole maintenance barrier exists to prevent.
 	pub(crate) fn clear_db(&self) -> ClResult<()> {
 		let mut slot = self.db.write().map_err(|_| Error::Internal("db rwlock poisoned".into()))?;
 		*slot = None;

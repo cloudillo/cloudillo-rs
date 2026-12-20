@@ -73,12 +73,10 @@ impl DirCache {
 		cache.pop(&(tn_id, Box::from(file_id)));
 	}
 
-	#[cfg(test)]
 	pub fn len(&self) -> usize {
 		self.inner.lock().len()
 	}
 
-	#[cfg(test)]
 	pub fn is_empty(&self) -> bool {
 		self.inner.lock().is_empty()
 	}
