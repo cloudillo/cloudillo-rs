@@ -48,11 +48,11 @@
 //! first: only `Y.Text` stores its content as string items, so a genuine array
 //! reads back as empty text and falls through to the sequence rules.
 
-use cloudillo_types::{crdt_adapter::CrdtUpdate, meta_adapter::DOC_SCHEMA_MAX};
+use cloudillo_types::crdt_adapter::CrdtUpdate;
 use serde_json::Value;
 use yrs::{
 	Any, ArrayRef, Doc, GetString, Map, MapRef, OffsetKind, Options, Out, ReadTxn, TextRef,
-	Transact, Update, any::Number, branch::BranchPtr, types::ToJson, updates::decoder::Decode,
+	Transact, any::Number, branch::BranchPtr, types::ToJson,
 };
 
 use crate::prelude::*;
@@ -103,20 +103,9 @@ async fn read_doc<T: Send + 'static>(
 		.map_err(|e| Error::Internal(format!("Worker pool failed reading CRDT doc: {e}")))
 }
 
-/// Mirrors `isValidSchema` in the frontend's `doc-schema.ts`.
+/// [`cloudillo_core::ydoc::read_schema`], 0 if missing or invalid.
 fn schema_of(doc: &Doc) -> i64 {
-	let txn = doc.transact();
-	let value = txn.get_map("m").and_then(|m| m.get(&txn, "schema"));
-	let schema = match value {
-		Some(Out::Any(Any::Number(Number::Int(i)))) => i,
-		// JS numbers may arrive as floats; `try_i64` turns the integral ones into `Int`.
-		Some(Out::Any(Any::Number(Number::Float(f)))) => match Number::try_i64(f) {
-			Number::Int(i) => i,
-			Number::Float(_) => 0,
-		},
-		_ => 0,
-	};
-	if (0..=DOC_SCHEMA_MAX).contains(&schema) { schema } else { 0 }
+	cloudillo_core::ydoc::read_schema(doc).unwrap_or(0)
 }
 
 /// Replay `updates` into a fresh document.
@@ -130,22 +119,7 @@ fn replay(updates: &[CrdtUpdate], doc_id: &str) -> Doc {
 	// document's own two length accountings disagree for any non-ASCII content.
 	// Matching the producer keeps them consistent.
 	let doc = Doc::with_options(Options { offset_kind: OffsetKind::Utf16, ..Default::default() });
-	{
-		let mut txn = doc.transact_mut();
-		for (idx, stored) in updates.iter().enumerate() {
-			match Update::decode_v1(&stored.data) {
-				Ok(update) => {
-					if let Err(e) = txn.apply_update(update) {
-						warn!(doc_id, idx, error = %e, "CRDT update failed to apply while indexing");
-					}
-				}
-				Err(e) => {
-					warn!(doc_id, idx, error = %e, "CRDT update failed to decode while indexing");
-				}
-			}
-		}
-	}
-	doc
+	cloudillo_core::ydoc::replay_into(doc, updates, doc_id)
 }
 
 /// Flatten a replayed document's roots.

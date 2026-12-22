@@ -9,6 +9,7 @@
 //! approach would flatten them into plain `Any` values, losing type information.
 
 use crate::prelude::*;
+use cloudillo_core::ydoc::replay_into;
 use cloudillo_types::crdt_adapter::CrdtUpdate;
 
 /// Duplicate CRDT document content by reconstructing state and deep-copying into a fresh document.
@@ -25,8 +26,7 @@ pub async fn duplicate_crdt_content(
 	use yrs::types::text::{Diff, YChange};
 	use yrs::types::xml::{XmlFragment, XmlIn, XmlOut};
 	use yrs::types::{AsPrelim, Delta};
-	use yrs::updates::decoder::Decode;
-	use yrs::{Array, In, Map, Out, ReadTxn, Text, Transact, Update};
+	use yrs::{Array, In, Map, Out, ReadTxn, Text, Transact};
 
 	let updates = app.crdt_adapter.get_updates(tn_id, src_doc_id).await?;
 
@@ -36,19 +36,10 @@ pub async fn duplicate_crdt_content(
 		return Ok(());
 	}
 
+	let src_id = src_doc_id.to_owned();
 	let new_update = tokio::task::spawn_blocking(move || -> ClResult<Vec<u8>> {
 		// Phase 1: Reconstruct source document state
-		let src_doc = yrs::Doc::new();
-		{
-			let mut txn = src_doc.transact_mut();
-			for update in &updates {
-				if let Ok(decoded) = Update::decode_v1(&update.data)
-					&& let Err(e) = txn.apply_update(decoded)
-				{
-					warn!("Failed to apply update during CRDT duplication: {}", e);
-				}
-			}
-		}
+		let src_doc = replay_into(yrs::Doc::new(), &updates, &src_id);
 
 		// Phase 2: Discover root refs with correct type detection via Out variants.
 		// Note: get_map/get_text/get_array don't validate types in yrs — they return Some

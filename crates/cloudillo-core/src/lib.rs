@@ -45,6 +45,7 @@ pub mod settings;
 pub mod share_access;
 pub mod ws_broadcast;
 pub mod ws_bus;
+pub mod ydoc;
 
 use std::net::IpAddr;
 use std::pin::Pin;

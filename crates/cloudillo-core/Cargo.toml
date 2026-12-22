@@ -43,6 +43,7 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 x509-parser = "0.18"
+yrs = "0.28"
 
 [dev-dependencies]
 cloudillo-meta-adapter-sqlite = { workspace = true }
