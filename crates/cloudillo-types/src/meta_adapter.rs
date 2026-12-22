@@ -1226,6 +1226,23 @@ pub struct FileView {
 	/// document whose schema was not read yet.
 	#[serde(default)]
 	pub doc_schema: Option<i64>,
+	/// Set on the original a document conversion kept: the content id of the converted document.
+	/// It is created with Direct visibility and without the document's own shares; access
+	/// inherited from its folder or embedding document still applies. Only those who may convert
+	/// can publish it, link to it, share it to a file or a link, or move it into a folder or
+	/// another drive. It is read-only for everybody, and also shows the files embedded in that
+	/// document (`root_id` = this id), read-only and only in its own drive. They go with the last
+	/// file of the group: the document and all files kept for it.
+	///
+	/// A restore leaves it set on the converted copy, which stays read-only: see `kept_epoch`.
+	#[serde(default)]
+	pub kept_for: Option<Box<str>>,
+	/// Set with `kept_for` on an original that can be restored: the epoch of the converted content
+	/// it was exchanged for, and during a restore that of the content it is exchanged for. A kept
+	/// file whose stored content has this very epoch holds a converted copy, not the original.
+	/// `None` beside a `kept_for`: the discarded converted copy of a finished restore.
+	#[serde(skip)]
+	pub kept_epoch: Option<Box<str>>,
 	/// Bytes of the current `orig` content; `None` for folders, references, CRDT/RTDB and pending
 	/// uploads.
 	#[serde(default)]
@@ -1473,8 +1490,13 @@ pub struct ListFileOptions {
 	pub starred: Option<bool>,
 	/// `true`: only CRDT documents stored below the current schema of their format, per
 	/// `outdated_formats`. A document whose schema was not read yet is left out: unknown is
-	/// not old. Absent or `false` = no filter.
+	/// not old. Kept originals (`FileView::kept_for`) are left out too. Absent or `false` = no
+	/// filter.
 	pub outdated: Option<bool>,
+	/// `true`: only the originals kept by document conversions, without the discarded copies of
+	/// finished restores (`FileView::kept_for` and `FileView::kept_epoch` set).
+	/// Absent or `false` = no filter.
+	pub kept: Option<bool>,
 	/// `(content_type, doc_schema)` of every format that declares a current schema. Read only
 	/// when `outdated` is `true`; empty then means no rows. Set by handler.
 	#[serde(skip)]
@@ -1622,6 +1644,9 @@ pub struct CreateFile {
 	/// with `parent_id = MANAGED_PARENT_ID` so the file GC can reap them.
 	pub hidden: bool,
 	pub status: Option<FileStatus>, // None defaults to Pending, can set to Active for shared files
+	/// Content id of the document this file is the kept original of (`FileView::kept_for`).
+	/// Applies only when the content row is new.
+	pub kept_for: Option<Box<str>>,
 }
 
 /// Options for updating file metadata
@@ -1695,6 +1720,14 @@ impl UpdateFileOptions {
 			)
 		)
 	}
+}
+
+/// Content [`MetaAdapter::reap_orphan_files`] removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReapedFile {
+	pub file_id: Box<str>,
+	/// `BLOB`, `CRDT` or `RTDB`
+	pub file_tp: Option<Box<str>>,
 }
 
 /// What [`MetaAdapter::delete_file`] removed.
@@ -3168,8 +3201,9 @@ pub trait MetaAdapter: Debug + Send + Sync {
 
 	/// Delete content (`files` rows and their `file_variants`) no entry, `entry_versions` row or
 	/// `pending_replaces` row references and last touched before `before`, plus dedup redirects
-	/// pointing at it. Returns the reaped content ids. The blob sweep reclaims the bytes.
-	async fn reap_orphan_files(&self, tn_id: TnId, before: Timestamp) -> ClResult<Vec<Box<str>>>;
+	/// pointing at it. Returns the reaped content. The blob sweep reclaims the bytes of a BLOB; the
+	/// content of a document is the caller's to delete.
+	async fn reap_orphan_files(&self, tn_id: TnId, before: Timestamp) -> ClResult<Vec<ReapedFile>>;
 
 	/// Hard-delete every tombstoned (`status = 'D'`) entry, as [`Self::hard_delete_file`] does, in
 	/// one transaction. Content they leave unreferenced goes with [`Self::reap_orphan_files`].
@@ -3388,6 +3422,9 @@ pub trait MetaAdapter: Debug + Send + Sync {
 	/// them: [`SHARE_FILE_REF_TYPE`] refs naming any of the ids, and `share_entries` where any of
 	/// the ids is either the resource or the subject.
 	///
+	/// The files embedded in a document stay while a file kept for it (`FileView::kept_for`)
+	/// exists, the trash included: they go with the last file of that group.
+	///
 	/// One transaction, because file ids are content-addressed: re-uploading identical content
 	/// resurrects the row, and a half-run cascade would resurrect stale grants with it. Not soft
 	/// delete — that moves the file to the trash folder and keeps links and grants working.
@@ -3556,8 +3593,23 @@ pub trait MetaAdapter: Debug + Send + Sync {
 		doc_schema: Option<i64>,
 	) -> ClResult<()>;
 
+	/// Set `FileView::kept_epoch` of a kept file; a no-op on any other. `None` turns a kept
+	/// original into a discarded copy, which cannot be restored. Leaves `modified_at` alone.
+	/// `file_id` is resolved like [`read_file`]; an unknown id is a no-op.
+	async fn update_file_kept_epoch(
+		&self,
+		tn_id: TnId,
+		file_id: &str,
+		epoch: Option<&str>,
+	) -> ClResult<()>;
+
+	/// Whether a file kept for the document `doc_id` (`FileView::kept_for`, a content id) still
+	/// has an entry that is not a tombstone. The trash counts.
+	async fn has_kept_files(&self, tn_id: TnId, doc_id: &str) -> ClResult<bool>;
+
 	/// Live CRDT documents of the tenant per content type and stored schema, as
-	/// `(content_type, doc_schema, count)`; `None` = schema not read yet. Trash is excluded.
+	/// `(content_type, doc_schema, count)`; `None` = schema not read yet. Trash and kept
+	/// originals are excluded.
 	async fn count_doc_schemas(&self, tn_id: TnId) -> ClResult<Vec<(Box<str>, Option<i64>, i64)>>;
 
 	/// Move an entry to `parent_id` (`None` = root) and stamp `channel` on it and its whole

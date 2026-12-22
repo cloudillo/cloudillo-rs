@@ -37,6 +37,7 @@ use crate::prelude::*;
 use cloudillo_core::abac::require_tenant_self;
 use cloudillo_core::audit;
 use cloudillo_core::extract::{Auth, IdTag, OptionalAuth};
+use cloudillo_core::file_access::require_can_expose;
 use cloudillo_core::share_access::{
 	ShareStanding, ensure_grant_within, ensure_standing, require_share_manager, share_standing,
 };
@@ -465,6 +466,9 @@ pub async fn create_ref(
 			let authority =
 				require_share_manager(&app, tn_id, resource_id, &auth, &tenant_id_tag).await?;
 
+			let file = &authority.access.file_view;
+			require_can_expose(&app, tn_id, file, &auth, &tenant_id_tag).await?;
+
 			// Manager standing is ownership-derived, so a `Read`-level creator qualifies — cap
 			// the link at their ceiling, or they could mint a `write` link and redeem it.
 			if let Some(c) = access_level_char {
@@ -700,6 +704,9 @@ pub async fn update_ref(
 			// grantee who cannot mint a link must not be able to widen one either.
 			let authority =
 				require_share_manager(&app, tn_id, file_id, &auth, &tenant_id_tag).await?;
+			// As on create: a used-up or lapsed link given a new count or expiry works again.
+			let file = &authority.access.file_view;
+			require_can_expose(&app, tn_id, file, &auth, &tenant_id_tag).await?;
 
 			if matches!(req.access_level, Patch::Null) {
 				return Err(Error::ValidationError(

@@ -217,6 +217,46 @@ mod key_encoding {
 	}
 }
 
+/// Remove every update of a document from the table: how many there were.
+fn remove_doc_updates(
+	table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
+	doc_id: &str,
+) -> ClResult<usize> {
+	let (range_start, range_end) = key_encoding::make_doc_range(doc_id);
+	let mut removed = 0;
+	table
+		.retain_in(range_start.as_slice()..=range_end.as_slice(), |_, _| {
+			removed += 1;
+			false
+		})
+		.map_err(|e| ClError::from(Error::DbError(format!("Failed to delete updates: {}", e))))?;
+	Ok(removed)
+}
+
+/// Remove every update of a document from the table and return them as `(seq, data)`, in order.
+fn take_doc_updates(
+	table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
+	doc_id: &str,
+) -> ClResult<Vec<(u64, Vec<u8>)>> {
+	let mut updates = Vec::new();
+	{
+		let (range_start, range_end) = key_encoding::make_doc_range(doc_id);
+		let range = table
+			.range(range_start.as_slice()..=range_end.as_slice())
+			.map_err(|e| ClError::from(Error::DbError(format!("Failed to read updates: {}", e))))?;
+		for item in range {
+			let (key, value) = item.map_err(|e| {
+				ClError::from(Error::DbError(format!("Failed to iterate updates: {}", e)))
+			})?;
+			let seq = key_encoding::decode_seq(key.value())
+				.ok_or_else(|| ClError::from(Error::DbError("Malformed update key".into())))?;
+			updates.push((seq, value.value().to_vec()));
+		}
+	}
+	remove_doc_updates(table, doc_id)?;
+	Ok(updates)
+}
+
 /// Per-document broadcast channel for changes
 type DocBroadcaster = tokio::sync::broadcast::Sender<CrdtChangeEvent>;
 
@@ -289,6 +329,9 @@ impl std::ops::Deref for DbHandle {
 	}
 }
 
+/// A document in `doc_instances`: its redb file and its id
+type DocKey = (PathBuf, String);
+
 /// CRDT Adapter using redb for storage
 pub struct CrdtAdapterRedb {
 	/// Base storage directory
@@ -313,8 +356,10 @@ pub struct CrdtAdapterRedb {
 	/// Last use (unix seconds) of each redb file, stamped by `get_or_open_db_file`.
 	db_last_used: Arc<DashMap<PathBuf, u64>>,
 
-	/// Cache of document instances (with broadcasters)
-	doc_instances: Arc<DashMap<String, Arc<DocumentInstance>>>,
+	/// Cache of document instances (with broadcasters), by redb file and doc id. Tenants may
+	/// use equal doc ids (`s~<app>`), and a sequence counter belongs to the rows it was seeded
+	/// from: tenants with their own files must not share one, tenants in one file must.
+	doc_instances: Arc<DashMap<DocKey, Arc<DocumentInstance>>>,
 
 	/// One barrier per redb file. Every operation on a path holds a *read* guard
 	/// for its whole duration; `compact_storage` takes the *write* guard, so it
@@ -488,13 +533,19 @@ impl CrdtAdapterRedb {
 		}
 	}
 
+	/// The key of a document in `doc_instances`
+	fn instance_key(&self, tn_id: TnId, doc_id: &str) -> DocKey {
+		(self.get_db_path(tn_id, doc_id), doc_id.to_string())
+	}
+
 	/// Get or create a document instance (with broadcaster)
 	async fn get_or_create_instance(
 		&self,
 		doc_id: &str,
 		tn_id: TnId,
 	) -> ClResult<Arc<DocumentInstance>> {
-		if let Some(instance) = self.doc_instances.get(doc_id) {
+		let key = self.instance_key(tn_id, doc_id);
+		if let Some(instance) = self.doc_instances.get(&key) {
 			instance.touch();
 			return Ok(Arc::clone(&instance));
 		}
@@ -504,8 +555,7 @@ impl CrdtAdapterRedb {
 
 		// Initialize sequence counter from maximum existing sequence number
 		let max_seq = {
-			let db_path = self.get_db_path(tn_id, doc_id);
-			let db = self.get_or_open_db_file(db_path).await?;
+			let db = self.get_or_open_db_file(key.0.clone()).await?;
 
 			let read_tx = db.begin_read().map_err(|e| {
 				ClError::from(Error::DbError(format!("Failed to begin read transaction: {}", e)))
@@ -536,9 +586,9 @@ impl CrdtAdapterRedb {
 
 		let instance = Arc::new(DocumentInstance::new_with_seq(tx, max_seq));
 
-		self.doc_instances.insert(doc_id.to_string(), Arc::clone(&instance));
-
-		Ok(instance)
+		// A concurrent first user may have been faster: two counters would hand out the same
+		// sequence numbers.
+		Ok(Arc::clone(&self.doc_instances.entry(key).or_insert(instance)))
 	}
 }
 
@@ -548,12 +598,12 @@ impl CrdtAdapterRedb {
 /// recreated instance (which re-derives them from the DB) would hand out again. `remove_if`
 /// checks under the shard lock, so no new clone can appear between check and removal.
 fn evict_doc_instances(
-	map: &DashMap<String, Arc<DocumentInstance>>,
+	map: &DashMap<DocKey, Arc<DocumentInstance>>,
 	now: u64,
 	idle: u64,
 	max: usize,
 ) {
-	let mut order: Vec<(u64, String)> = map
+	let mut order: Vec<(u64, DocKey)> = map
 		.iter()
 		.map(|e| (e.last_accessed.load(Ordering::Relaxed), e.key().clone()))
 		.collect();
@@ -817,6 +867,65 @@ impl CrdtAdapter for CrdtAdapterRedb {
 		Ok(())
 	}
 
+	async fn exchange_docs(
+		&self,
+		tn_id: TnId,
+		a: &str,
+		b: &str,
+		extra_a: Option<CrdtUpdate>,
+	) -> ClResult<()> {
+		// Compare the encoded ranges, not the ids: keys hold only the first `DOC_ID_LEN` bytes.
+		if key_encoding::make_doc_range(a) == key_encoding::make_doc_range(b) {
+			return Err(ClError::ValidationError("cannot exchange a document with itself".into()));
+		}
+
+		// Both documents of a tenant share one file, so one handle covers them.
+		let db_path = self.get_db_path(tn_id, a);
+		let db = self.get_or_open_db_file(db_path).await?;
+
+		let (a_owned, b_owned) = (a.to_string(), b.to_string());
+		let result = tokio::task::spawn_blocking(move || -> ClResult<()> {
+			let tx = db.begin_write().map_err(|e| {
+				ClError::from(Error::DbError(format!("Failed to begin write transaction: {}", e)))
+			})?;
+			{
+				let mut updates_table = tx.open_table(TABLE_UPDATES).map_err(|e| {
+					ClError::from(Error::DbError(format!("Failed to open updates table: {}", e)))
+				})?;
+
+				let a_updates = take_doc_updates(&mut updates_table, &a_owned)?;
+				let mut b_updates = take_doc_updates(&mut updates_table, &b_owned)?;
+				if let Some(extra) = extra_a {
+					let seq = b_updates.last().map_or(0, |(seq, _)| seq + 1);
+					b_updates.push((seq, extra.data));
+				}
+
+				for (doc_id, updates) in [(&a_owned, b_updates), (&b_owned, a_updates)] {
+					for (seq, data) in updates {
+						let key = key_encoding::encode_update_key(doc_id, seq);
+						updates_table.insert(key.as_slice(), data.as_slice()).map_err(|e| {
+							ClError::from(Error::DbError(format!("Failed to insert update: {}", e)))
+						})?;
+					}
+				}
+			}
+			tx.commit().map_err(|e| {
+				ClError::from(Error::DbError(format!("Failed to commit exchange: {}", e)))
+			})?;
+			Ok(())
+		})
+		.await
+		.map_err(|e| ClError::Internal(format!("spawn_blocking join error: {}", e)))
+		.flatten();
+
+		// The cached sequence counters belong to the old contents. On an error too, as it may
+		// have come after the commit; the next use reseeds them from the file.
+		self.doc_instances.remove(&self.instance_key(tn_id, a));
+		self.doc_instances.remove(&self.instance_key(tn_id, b));
+
+		result
+	}
+
 	async fn delete_doc(&self, tn_id: TnId, doc_id: &str) -> ClResult<()> {
 		let db_path = self.get_db_path(tn_id, doc_id);
 		let db = self.get_or_open_db_file(db_path).await?;
@@ -832,37 +941,8 @@ impl CrdtAdapter for CrdtAdapterRedb {
 					ClError::from(Error::DbError(format!("Failed to open updates table: {}", e)))
 				})?;
 
-				// Collect keys in a first pass so the range iterator's borrow
-				// of `updates_table` is released before we call `.remove()`.
-				let mut keys_to_delete = Vec::new();
-				{
-					let (range_start, range_end) = key_encoding::make_doc_range(&doc_id_owned);
-					let range = updates_table
-						.range(range_start.as_slice()..=range_end.as_slice())
-						.map_err(|e| {
-							ClError::from(Error::DbError(format!("Failed to read updates: {}", e)))
-						})?;
-					for item in range {
-						let (key, _) = item.map_err(|e| {
-							ClError::from(Error::DbError(format!(
-								"Failed to iterate updates: {}",
-								e
-							)))
-						})?;
-						keys_to_delete.push(key.value().to_vec());
-					}
-				}
-
-				info!("Deleting {} updates for doc {}", keys_to_delete.len(), doc_id_owned);
-
-				for key in &keys_to_delete {
-					trace!("Deleting key for doc {}", doc_id_owned);
-					updates_table.remove(key.as_slice()).map_err(|e| {
-						ClError::from(Error::DbError(format!("Failed to delete update: {}", e)))
-					})?;
-				}
-
-				info!("Deleted {} keys for doc {}", keys_to_delete.len(), doc_id_owned);
+				let removed = remove_doc_updates(&mut updates_table, &doc_id_owned)?;
+				info!("Deleted {} updates of doc {}", removed, doc_id_owned);
 			}
 			tx.commit().map_err(|e| {
 				ClError::from(Error::DbError(format!("Failed to commit deletion: {}", e)))
@@ -873,7 +953,7 @@ impl CrdtAdapter for CrdtAdapterRedb {
 		.map_err(|e| ClError::Internal(format!("spawn_blocking join error: {}", e)))??;
 
 		// Remove from instance cache
-		self.doc_instances.remove(doc_id);
+		self.doc_instances.remove(&self.instance_key(tn_id, doc_id));
 
 		Ok(())
 	}
@@ -1194,24 +1274,25 @@ mod eviction_tests {
 
 	#[test]
 	fn evicts_only_idle_unheld_unsubscribed_instances() {
+		let key = |id: &str| (PathBuf::from("crdt.db"), id.to_string());
 		let map = DashMap::new();
-		map.insert("idle".to_string(), instance(0));
-		map.insert("fresh".to_string(), instance(1000));
+		map.insert(key("idle"), instance(0));
+		map.insert(key("fresh"), instance(1000));
 		let subscribed = instance(0);
 		let _rx = subscribed.broadcaster.subscribe();
-		map.insert("subscribed".to_string(), subscribed);
+		map.insert(key("subscribed"), subscribed);
 		let held = instance(0);
-		map.insert("held".to_string(), Arc::clone(&held));
+		map.insert(key("held"), Arc::clone(&held));
 
 		evict_doc_instances(&map, 1000, 300, 100);
-		let mut left: Vec<String> = map.iter().map(|e| e.key().clone()).collect();
+		let mut left: Vec<String> = map.iter().map(|e| e.key().1.clone()).collect();
 		left.sort();
 		assert_eq!(left, ["fresh", "held", "subscribed"]);
 
 		// Over the cap, the least recently used evictable instance goes even if not idle.
-		map.insert("fresh2".to_string(), instance(999));
+		map.insert(key("fresh2"), instance(999));
 		evict_doc_instances(&map, 1000, 300, 3);
-		assert!(!map.contains_key("fresh2"));
+		assert!(!map.contains_key(&key("fresh2")));
 		assert_eq!(map.len(), 3);
 	}
 

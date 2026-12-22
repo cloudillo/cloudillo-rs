@@ -19,11 +19,14 @@ use p384::elliptic_curve::Generate;
 use p384::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, oneshot};
 use tower::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
 use cloudillo::bootstrap::{CreateCompleteTenantOptions, create_complete_tenant};
+use cloudillo::crdt_adapter::{
+	CrdtAdapter, CrdtChangeEvent, CrdtDocStats, CrdtSubscriptionOptions, CrdtUpdate,
+};
 use cloudillo::error::ClResult;
 use cloudillo::identity_provider_adapter::{
 	AddressType, ApiKey, CreateApiKeyOptions, CreateIdentityOptions, CreatedApiKey, Identity,
@@ -34,7 +37,7 @@ use cloudillo::meta_adapter::{
 	Channel, ProfileConnectionStatus, ProfileType, UpdateTenantData, UpsertProfileFields,
 };
 use cloudillo::settings::{DEFAULT_RELATION_SETTING, SettingValue};
-use cloudillo::types::{Patch, Timestamp, TnId};
+use cloudillo::types::{CacheLimits, CacheUsage, CompactReport, Patch, Timestamp, TnId};
 use cloudillo::websocket::{
 	AccessQuery, WsKind, ws_bus_admission, ws_file_access, ws_file_changes_admission,
 	ws_prepare_store,
@@ -205,6 +208,147 @@ impl IdentityProviderAdapter for StubIdp {
 		_: IdentityStatus,
 	) -> ClResult<RegistrarQuota> {
 		Err(stub())
+	}
+}
+
+/// What [`FaultyCrdt`] does to the next `exchange_docs`. Set it under `FIXTURE_LOCK.write()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrdtFault {
+	Off,
+	/// Fail without exchanging.
+	Before,
+	/// Exchange, then fail.
+	After,
+	/// Exchange, then fail; `get_updates` fails from then on, until the switch is set again.
+	Unreadable,
+	/// What `Unreadable` leaves behind.
+	NoReads,
+}
+
+static CRDT_FAULT: std::sync::Mutex<CrdtFault> = std::sync::Mutex::new(CrdtFault::Off);
+
+/// Set the switch and return what it was: `Off` or `NoReads` once an exchange met the fault.
+pub fn set_crdt_fault(fault: CrdtFault) -> CrdtFault {
+	std::mem::replace(&mut *CRDT_FAULT.lock().unwrap(), fault)
+}
+
+static CRDT_STORE_FAULT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Fail every `store_update` and `compact_updates` of `content`, until called with `None`. Set it
+/// under `FIXTURE_LOCK.write()`.
+pub fn fail_crdt_stores(content: Option<&str>) {
+	*CRDT_STORE_FAULT.lock().unwrap() = content.map(str::to_owned);
+}
+
+fn check_store_fault(content: &str) -> ClResult<()> {
+	let faulty = CRDT_STORE_FAULT.lock().unwrap().as_deref() == Some(content);
+	if faulty { Err(stub()) } else { Ok(()) }
+}
+
+type ReadGate = (String, oneshot::Sender<()>, oneshot::Receiver<()>);
+static CRDT_READ_GATE: std::sync::Mutex<Option<ReadGate>> = std::sync::Mutex::new(None);
+
+/// Stop the next `get_updates` of `content`. The first channel signals that it got there; it goes
+/// on once the second is sent to or dropped. Set it under `FIXTURE_LOCK.write()`.
+///
+/// Stopped while a document is loaded, it holds the registry of open documents: call nothing that
+/// reads that (`doc_is_open`, `holds_lock`, opening a socket) until it is released.
+pub fn gate_crdt_read(content: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+	let (reached_tx, reached) = oneshot::channel();
+	let (release, release_rx) = oneshot::channel();
+	*CRDT_READ_GATE.lock().unwrap() = Some((content.to_owned(), reached_tx, release_rx));
+	(reached, release)
+}
+
+/// The real adapter, whose exchange can be made to fail with [`set_crdt_fault`], whose stores with
+/// [`fail_crdt_stores`], and whose reads can be stopped with [`gate_crdt_read`].
+#[derive(Debug)]
+struct FaultyCrdt(CrdtAdapterRedb);
+
+#[async_trait::async_trait]
+impl CrdtAdapter for FaultyCrdt {
+	async fn get_updates(&self, tn_id: TnId, doc_id: &str) -> ClResult<Vec<CrdtUpdate>> {
+		if *CRDT_FAULT.lock().unwrap() == CrdtFault::NoReads {
+			return Err(stub());
+		}
+		let gate = CRDT_READ_GATE.lock().unwrap().take_if(|(content, ..)| content == doc_id);
+		if let Some((_, reached, release)) = gate {
+			let _ = reached.send(());
+			let _ = release.await;
+		}
+		self.0.get_updates(tn_id, doc_id).await
+	}
+	async fn exchange_docs(
+		&self,
+		tn_id: TnId,
+		a: &str,
+		b: &str,
+		extra_a: Option<CrdtUpdate>,
+	) -> ClResult<()> {
+		let fault = set_crdt_fault(CrdtFault::Off);
+		if fault == CrdtFault::Before {
+			return Err(stub());
+		}
+		self.0.exchange_docs(tn_id, a, b, extra_a).await?;
+		match fault {
+			CrdtFault::After => Err(stub()),
+			CrdtFault::Unreadable => {
+				set_crdt_fault(CrdtFault::NoReads);
+				Err(stub())
+			}
+			_ => Ok(()),
+		}
+	}
+	async fn store_update(&self, tn_id: TnId, doc_id: &str, update: CrdtUpdate) -> ClResult<()> {
+		check_store_fault(doc_id)?;
+		self.0.store_update(tn_id, doc_id, update).await
+	}
+	async fn subscribe(
+		&self,
+		tn_id: TnId,
+		opts: CrdtSubscriptionOptions,
+	) -> ClResult<std::pin::Pin<Box<dyn futures::Stream<Item = CrdtChangeEvent> + Send>>> {
+		self.0.subscribe(tn_id, opts).await
+	}
+	async fn stats(&self, tn_id: TnId, doc_id: &str) -> ClResult<CrdtDocStats> {
+		self.0.stats(tn_id, doc_id).await
+	}
+	async fn compact_updates(
+		&self,
+		tn_id: TnId,
+		doc_id: &str,
+		remove_seqs: &[u64],
+		replacement: CrdtUpdate,
+	) -> ClResult<()> {
+		check_store_fault(doc_id)?;
+		self.0.compact_updates(tn_id, doc_id, remove_seqs, replacement).await
+	}
+	async fn delete_doc(&self, tn_id: TnId, doc_id: &str) -> ClResult<()> {
+		self.0.delete_doc(tn_id, doc_id).await
+	}
+	async fn close_doc(&self, tn_id: TnId, doc_id: &str) -> ClResult<()> {
+		self.0.close_doc(tn_id, doc_id).await
+	}
+	async fn list_docs(&self, tn_id: TnId) -> ClResult<Vec<Box<str>>> {
+		self.0.list_docs(tn_id).await
+	}
+	async fn delete_tenant_documents(&self, tn_id: TnId) -> ClResult<()> {
+		self.0.delete_tenant_documents(tn_id).await
+	}
+	async fn compact_storage(&self) -> ClResult<CompactReport> {
+		self.0.compact_storage().await
+	}
+	fn set_cache_limits(&self, limits: CacheLimits) {
+		self.0.set_cache_limits(limits);
+	}
+	async fn cache_usage(&self) -> ClResult<Vec<CacheUsage>> {
+		self.0.cache_usage().await
+	}
+	async fn snapshot(
+		&self,
+		dest: &std::path::Path,
+	) -> ClResult<cloudillo_types::snapshot::SnapshotPart> {
+		self.0.snapshot(dest).await
 	}
 }
 
@@ -389,6 +533,7 @@ async fn build() -> Fixture {
 	let crdt = Arc::new(
 		CrdtAdapterRedb::new(dir.join("crdt"), true, CrdtConfig::default())
 			.await
+			.map(FaultyCrdt)
 			.unwrap(),
 	);
 	let rtdb = Arc::new(
@@ -759,7 +904,7 @@ async fn ws_probe_handler(
 		return (StatusCode::OK, Json(json!({ "deny": deny.to_string() })));
 	}
 	match ws_file_access(&app, tn_id, &id_tag, auth.as_ref(), &id, &query, kind).await {
-		Ok((level, _)) => (StatusCode::OK, Json(json!({ "ok": level }))),
+		Ok((level, ..)) => (StatusCode::OK, Json(json!({ "ok": level }))),
 		Err(deny) => (StatusCode::OK, Json(json!({ "deny": deny.to_string() }))),
 	}
 }

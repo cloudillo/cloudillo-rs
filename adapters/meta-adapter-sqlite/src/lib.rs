@@ -57,11 +57,11 @@ use cloudillo_types::{
 		ListTaskOptions, ListTenantsMetaOptions, MetaAdapter, NewNotification, Notification,
 		NotificationCounts, PartnerEdge, PatchReaderState, Profile, ProfileBadgeRow, ProfileData,
 		ProfileRelation, PublicProfileRow, PublishSiteDoc, PushSubscription, PushSubscriptionData,
-		ReaderState, RefData, SearchObject, SearchOptions, SearchPart, SearchRow, ShareEntry, Site,
-		SiteDoc, SpaceReport, Task, TaskPatch, Tenant, TenantListMeta, UpdateActionDataOptions,
-		UpdateAddressBookData, UpdateCalendarData, UpdateChannelData, UpdateFileOptions,
-		UpdateRefOptions, UpdateShareEntryOptions, UpdateTenantData, UpsertDocFormat,
-		UpsertProfileFields, UpsertResult, UpsertSite,
+		ReaderState, ReapedFile, RefData, SearchObject, SearchOptions, SearchPart, SearchRow,
+		ShareEntry, Site, SiteDoc, SpaceReport, Task, TaskPatch, Tenant, TenantListMeta,
+		UpdateActionDataOptions, UpdateAddressBookData, UpdateCalendarData, UpdateChannelData,
+		UpdateFileOptions, UpdateRefOptions, UpdateShareEntryOptions, UpdateTenantData,
+		UpsertDocFormat, UpsertProfileFields, UpsertResult, UpsertSite,
 	},
 	prelude::*,
 	secret_box::SecretBox,
@@ -561,7 +561,7 @@ impl MetaAdapter for MetaAdapterSqlite {
 		file::hard_delete_file(&self.db, tn_id, e_id).await
 	}
 
-	async fn reap_orphan_files(&self, tn_id: TnId, before: Timestamp) -> ClResult<Vec<Box<str>>> {
+	async fn reap_orphan_files(&self, tn_id: TnId, before: Timestamp) -> ClResult<Vec<ReapedFile>> {
 		file::reap_orphan_files(&self.db, tn_id, before).await
 	}
 
@@ -961,6 +961,19 @@ impl MetaAdapter for MetaAdapterSqlite {
 		doc_schema: Option<i64>,
 	) -> ClResult<()> {
 		file::update_doc_schema(&self.db, tn_id, file_id, doc_schema).await
+	}
+
+	async fn update_file_kept_epoch(
+		&self,
+		tn_id: TnId,
+		file_id: &str,
+		epoch: Option<&str>,
+	) -> ClResult<()> {
+		file::update_kept_epoch(&self.db, tn_id, file_id, epoch).await
+	}
+
+	async fn has_kept_files(&self, tn_id: TnId, doc_id: &str) -> ClResult<bool> {
+		file::has_kept_files(&self.dbr, tn_id, doc_id).await
 	}
 
 	async fn count_doc_schemas(&self, tn_id: TnId) -> ClResult<Vec<(Box<str>, Option<i64>, i64)>> {

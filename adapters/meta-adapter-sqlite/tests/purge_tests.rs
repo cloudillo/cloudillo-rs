@@ -488,9 +488,9 @@ async fn a_purged_tree_frees_its_content_for_the_reaper() {
 
 	let reaped = adapter.reap_orphan_files(tn_id, Timestamp(i64::MAX)).await.expect("reap");
 	for id in ["f1~p-root", "f1~p-part"] {
-		assert!(reaped.iter().any(|r| **r == *id), "{id} not reaped: {reaped:?}");
+		assert!(reaped.iter().any(|r| *r.file_id == *id), "{id} not reaped: {reaped:?}");
 	}
-	assert!(!reaped.iter().any(|r| &**r == "f1~p-shared"), "shared content reaped");
+	assert!(!reaped.iter().any(|r| &*r.file_id == "f1~p-shared"), "shared content reaped");
 	assert!(is_active(&adapter, tn_id, "f1~p-shared").await);
 }
 

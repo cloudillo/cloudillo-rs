@@ -154,6 +154,23 @@ pub trait CrdtAdapter: Debug + Send + Sync {
 		replacement: CrdtUpdate,
 	) -> ClResult<()>;
 
+	/// Atomically swap the stored updates of `a` and `b`, then append `extra_a` to `a`.
+	///
+	/// Each side keeps its update order; either may be empty. Ids that name the same stored
+	/// document are refused with `ValidationError`.
+	///
+	/// An error does not prove that nothing was committed: re-read the document to find out.
+	///
+	/// **Important:** This method does not broadcast a change event. It may only be called
+	/// while no connection can store to either document.
+	async fn exchange_docs(
+		&self,
+		tn_id: TnId,
+		a: &str,
+		b: &str,
+		extra_a: Option<CrdtUpdate>,
+	) -> ClResult<()>;
+
 	/// Delete a document and all its updates.
 	///
 	/// This removes all stored data for the document. Use with caution.

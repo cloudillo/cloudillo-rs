@@ -93,9 +93,10 @@ pub const INDEX_REV: u32 = 7;
 /// scheduler-run `IndexDocumentTask`s, which run concurrently.
 ///
 /// Held across the export → prune → `build_parts` span only, never across the
-/// `replace_search_object` that follows. The one database write made under it is the
-/// single-row `files.doc_schema` update, so that overlapping runs of one document
-/// cannot store an older schema over a newer one.
+/// `replace_search_object` that follows. The only database writes made under it are
+/// updates of `files.doc_schema`, so that overlapping runs of one document cannot store
+/// an older schema over a newer one: one row by an index run, two by a conversion or a
+/// restore (`set_exchanged_schemas` in `crates/cloudillo/src/convert.rs`).
 pub static MATERIALIZE_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /// Whether this tenant keeps the extracted plain text alongside its index.

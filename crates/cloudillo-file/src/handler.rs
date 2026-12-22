@@ -885,7 +885,11 @@ pub async fn get_file_list(
 	};
 
 	// Trashed rows, however reached (trash view or `?fileId`): only those the caller may
-	// manage (lifecycle ruling).
+	// manage (lifecycle ruling). Files embedded in a document follow it, as in a direct read: with
+	// the document trashed or gone, only who manages them or holds a token scoped to a file kept
+	// for it sees them.
+	// Up to a few lookups per embedded row, capped by the page size of 200; cache by
+	// `root_id` if it shows up.
 	// ponytail: filtered after the SQL page, so a trash page can come back short or empty; the
 	// cursor above is built from the unfiltered page, so clients must page on the presence of
 	// `next`, not on an empty page. An owner filter in SQL would drop Admin-level grantees' rows.
@@ -895,7 +899,7 @@ pub async fn get_file_list(
 	// a root listing over several drives): only rows in a scoped drive (any entry). Same
 	// short-page caveat; push a channel set into the adapter if that matters.
 	let mut kept = Vec::with_capacity(filtered.len());
-	for f in filtered {
+	for mut f in filtered {
 		if drives.is_some_and(|set| {
 			file_access::drive_level(set, f.channel.as_deref(), &tenant_id_tag).is_none()
 		}) {
@@ -904,18 +908,23 @@ pub async fn get_file_list(
 		if opts.recursive && f.access_level == Some(AccessLevel::None) {
 			continue;
 		}
-		if f.parent_id.as_deref() != Some(TRASH_PARENT_ID)
-			|| file_access::can_manage_lifecycle(
+		if f.parent_id.as_deref() == Some(TRASH_PARENT_ID) || f.root_id.is_some() {
+			let checked = file_access::check_lifecycle(
 				&app,
 				tn_id,
+				&f,
 				&file_access::FileRef::from_view(&f, &tenant_id_tag),
 				&access_ctx,
 				f.access_level.unwrap_or(AccessLevel::None),
 			)
-			.await
-		{
-			kept.push(f);
+			.await;
+			match checked {
+				Ok(level) => f.access_level = Some(level),
+				Err(Error::NotFound) => continue,
+				Err(e) => return Err(e),
+			}
 		}
+		kept.push(f);
 	}
 	let filtered = kept;
 
@@ -1863,7 +1872,8 @@ async fn resolve_child_channel_in(
 
 /// A new document-tree part under `root_id`: the root must be a top-level file the caller may
 /// write. Returns the root entry's drive, which the part joins — tree scopes reach only parts in
-/// the root's drive. Missing and unreadable answer the same 404; readable but not writable is 403.
+/// the root's drive. Missing and unreadable answer the same 404; readable but not writable is 403,
+/// and so is a file kept by a conversion, even for its owner.
 async fn check_tree_root(
 	app: &App,
 	tn_id: TnId,
@@ -1878,7 +1888,7 @@ async fn check_tree_root(
 			e => Error::from(e),
 		},
 	)?;
-	if !root.access_level.can_write() {
+	if !root.access_level.can_write() || root.file_view.kept_for.is_some() {
 		return Err(Error::PermissionDenied);
 	}
 	if root.file_view.root_id.is_some() {

@@ -21,6 +21,7 @@
 //! | `/api/files/{id}/content/{*path}`     | `list_public()` ᴳ | | | | |
 //! | `/api/files/{id}/duplicate`           | | `create()` ᶜ | | | |
 //! | `/api/files/{id}/restore`             | | `write()` ᶜ | | | |
+//! | `/api/files/{id}/restore-original`    | | `write()` ᶜ | | | |
 //! | `/api/files/{id}/versions`            | `write()` ᶜ | | | | |
 //! | `/api/files/{id}/version-policy`      | `write()` ᶜ | | | | |
 //! | `/api/files/{id}/versions/{fileId}`   | `write()` ᶜ | | | | `write()` ᶜ |
@@ -30,6 +31,7 @@
 //! | `/api/files/{id}/user-data`           | | | | `user_data()` ᴱ | |
 //! | `/api/files/{id}/refresh`             | | `user_data()` ᴱ | | | |
 //! | `/api/files/{id}/crdt-update`         | | `user_data()` ᴱ ᴮ | | | |
+//! | `/api/files/{id}/convert`             | | `user_data()` ᴱ ᴮ | | | |
 //! | `/api/files/{id}/shares`              | `shares()` ᴱ | `shares()` ᴱ | | | |
 //! | `/api/files/{id}/shares/{shareId}`    | | | | `shares()` ᴱ | `shares()` ᴱ |
 //! | `/api/shares`                         | `shares()` ᴱ | | | | |
@@ -100,6 +102,11 @@ pub(crate) fn write() -> Router<App> {
 			put(handler::put_file_content).layer(DefaultBodyLimit::disable()),
 		)
 		.route("/api/files/{id}/restore", post(management::restore_file))
+		// The handler also checks the document the original is restored to.
+		.route(
+			"/api/files/{id}/restore-original",
+			post(crate::convert::post_restore_original),
+		)
 		// Version history needs write access even to read: it may hold removed content.
 		.route("/api/files/{id}/versions", get(version::list_versions))
 		.route("/api/files/{id}/version-policy", get(version::version_policy))
@@ -131,7 +138,8 @@ pub(crate) fn app_management() -> Router<App> {
 ///
 /// Users can pin/star any file they have read access to. The refresh endpoint
 /// also lives here: it checks read-access on the destination row internally
-/// rather than going through the file-write ABAC layer, as does `crdt-update`.
+/// rather than going through the file-write ABAC layer, as do `crdt-update` and
+/// `convert`.
 pub(crate) fn user_data() -> Router<App> {
 	Router::new()
 		.route("/api/files/{id}/user-data", patch(management::patch_file_user_data))
@@ -142,6 +150,11 @@ pub(crate) fn user_data() -> Router<App> {
 		.route(
 			"/api/files/{id}/crdt-update",
 			post(crate::websocket::post_crdt_update).layer(DefaultBodyLimit::disable()),
+		)
+		// Same body rules as `crdt-update`, but the handler's access check is stricter.
+		.route(
+			"/api/files/{id}/convert",
+			post(crate::convert::post_convert).layer(DefaultBodyLimit::disable()),
 		)
 }
 

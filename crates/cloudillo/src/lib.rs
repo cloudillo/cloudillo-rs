@@ -59,6 +59,7 @@ pub use cloudillo_site as site;
 // Local modules
 pub mod app;
 pub mod bootstrap;
+pub mod convert;
 pub mod memory;
 pub mod prelude;
 pub mod proxy_protocol;

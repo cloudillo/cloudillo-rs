@@ -18,8 +18,11 @@
 //! Close codes, sent by the upgrade handlers in `cloudillo::websocket` for every WS
 //! endpoint (`/ws/bus`, `/ws/rtdb`, `/ws/crdt`): 4401 unauthenticated, 4403 forbidden
 //! (no access, or write requested without write access), 4404 file not found. The file
-//! endpoints also use 4400 (invalid store id), 4409 (store type mismatch) and 4500
-//! (internal error).
+//! endpoints also use 4400 (invalid store id, or on `/ws/crdt` an invalid `convert` nonce),
+//! 4409 (store type mismatch, or a `~meta` database opened as CRDT) and 4500 (internal
+//! error). `/ws/crdt` closes with 4410 (document replaced), 4423 / 4424 / 4425 (a conversion
+//! lock: document in use, another conversion holds it, timed out) and 4503 (being converted,
+//! reconnect).
 
 use crate::prelude::*;
 use axum::extract::ws::{Message, WebSocket};

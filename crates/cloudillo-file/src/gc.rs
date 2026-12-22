@@ -21,7 +21,8 @@
 //!      dropped (their processing never finished).
 //!   3. orphan-content sweep — deletes content no entry, history row or pending replace
 //!      references, older than the safety window, with its `file_variants`, so the blob sweep
-//!      can reap the blobs.
+//!      can reap the blobs. The stored updates of a CRDT document go here too, except those of an
+//!      app store (`s~…`). RTDB content is not deleted.
 //!   4. blob sweep — iterates the blob store and deletes blobs that no longer
 //!      have a corresponding `file_variants` row (including `SHARED_TN`, the
 //!      shared store used for deduplicated federated public/verified content).
@@ -305,15 +306,9 @@ async fn sweep_tenant(
 	// 3. Orphan-content sweep — content no entry references any more (its last entry was
 	// removed) outlives it by the safety window, so a superseding action can re-attach it;
 	// then its `file_variants` go and the blob sweep below takes the bytes.
-	match app.meta_adapter.reap_orphan_files(tn_id, Timestamp(cutoff)).await {
-		Ok(reaped) => {
-			for file_id in &reaped {
-				cloudillo_core::search_index_file(app, tn_id, file_id);
-			}
-			if !reaped.is_empty() {
-				info!("gc: tenant {} reaped {} orphan files", tn_id, reaped.len());
-			}
-		}
+	match reap_orphans(app, tn_id, Timestamp(cutoff)).await {
+		Ok(n) if n > 0 => info!("gc: tenant {} reaped {} orphan files", tn_id, n),
+		Ok(_) => {}
 		Err(e) => warn!("gc: tenant {} orphan-content sweep failed: {}", tn_id, e),
 	}
 
@@ -326,6 +321,28 @@ async fn sweep_tenant(
 		});
 
 	(files_scanned, files_deleted, blobs_scanned, blobs_deleted)
+}
+
+/// Delete content nothing references, last touched before `before`: its rows, and the stored
+/// updates of a CRDT document. Returns how many.
+///
+/// An app store (`s~{app_id}`) keeps its updates: it is created again under the same id, and the
+/// store's keys hold only the first 24 bytes of an id, so deleting one could take another's.
+// A crash between the reap and the delete leaks that document's updates for good. A sweep
+// over `CrdtAdapter::list_docs` cannot find them: it cuts ids off and may list other tenants'.
+pub async fn reap_orphans(app: &App, tn_id: TnId, before: Timestamp) -> ClResult<usize> {
+	let reaped = app.meta_adapter.reap_orphan_files(tn_id, before).await?;
+	for file in &reaped {
+		let file_id = &*file.file_id;
+		cloudillo_core::search_index_file(app, tn_id, file_id);
+		if file.file_tp.as_deref() == Some("CRDT")
+			&& !file_id.starts_with("s~")
+			&& let Err(e) = app.crdt_adapter.delete_doc(tn_id, file_id).await
+		{
+			warn!("gc: tenant {} failed to delete document {}: {}", tn_id, file_id, e);
+		}
+	}
+	Ok(reaped.len())
 }
 
 /// Remove scratch files under `opts.tmp_dir` last modified at or before `cutoff`.

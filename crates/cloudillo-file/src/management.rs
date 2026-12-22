@@ -34,11 +34,16 @@ pub(crate) fn invalidate_dir_cache(app: &App, tn_id: TnId, file_id: &str) {
 /// Special folder ID for trash
 const TRASH_FOLDER_ID: &str = cloudillo_types::meta_adapter::TRASH_PARENT_ID;
 
+/// Tag of the original a document conversion kept; a restore removes it. People filter by it, and
+/// the web client offers "Restore original" by it. Server code never decides by it, as editors can
+/// change tags: see `FileView::kept_for` and `kept_epoch`.
+pub const PRE_UPGRADE_TAG: &str = "pre-upgrade";
+
 /// Permanently delete one trash entry: the meta cascade (files, their `share.file` refs and
 /// `share_entries`), then evict every removed entry from the folder cache and search index.
-/// Shared by `delete_file?permanent`, `empty_trash` and the trash-retention purge. Blobs are
-/// left for `GcTask`.
-pub(crate) async fn purge_entry(
+/// Shared by `delete_file?permanent`, `empty_trash` and the trash-retention purge. Blobs and the
+/// content of CRDT documents are left for `GcTask`.
+pub async fn purge_entry(
 	app: &App,
 	tn_id: TnId,
 	entry_id: &str,
@@ -306,6 +311,10 @@ async fn check_cross_drive_move(
 
 /// Move `file` to `(parent, channel)`: another drive → [`check_cross_drive_move`] and re-stamp
 /// the subtree; same drive → [`check_move_target`] and a `parent_id` write.
+///
+/// Moving the original of a converted document into a folder or another drive may show it to
+/// more people: see [`file_access::require_can_expose`]. The folder it was created in is
+/// accepted, and a folder that contains one moves freely.
 async fn relocate(
 	app: &App,
 	auth: &cloudillo_types::auth_adapter::AuthCtx,
@@ -314,6 +323,9 @@ async fn relocate(
 	parent: Option<&str>,
 	channel: Option<&str>,
 ) -> ClResult<()> {
+	if parent.is_some() || channel != file.channel.as_deref() {
+		file_access::require_can_expose(app, auth.tn_id, file, auth, tenant_id_tag).await?;
+	}
 	if channel != file.channel.as_deref() {
 		check_cross_drive_move(app, auth, tenant_id_tag, file, parent, channel).await?;
 		return app
@@ -359,6 +371,9 @@ pub async fn patch_file(
 			"Refused visibility/status write on a mirrored row the caller did not place"
 		);
 		return Err(Error::PermissionDenied);
+	}
+	if matches!(opts.visibility, Patch::Value(_)) {
+		file_access::require_can_expose(&app, auth.tn_id, &file, &auth, &tenant_id_tag).await?;
 	}
 	if let Patch::Value(status) = &opts.status {
 		if *status != 'A' {
@@ -466,6 +481,41 @@ async fn require_lifecycle(
 	}
 }
 
+/// Soft delete: move `file` to the trash folder, renamed if `file_name` says so. Checks no
+/// permission: that is up to the caller.
+///
+/// No cascade to document tree children: they follow the root implicitly via root_id.
+/// Restoring the root restores the whole tree.
+pub async fn move_to_trash(
+	app: &App,
+	tn_id: TnId,
+	file: &meta_adapter::FileView,
+	file_name: Patch<String>,
+) -> ClResult<()> {
+	let entry_id = &*file.entry_id;
+	app.meta_adapter
+		.update_file_data(
+			tn_id,
+			entry_id,
+			&UpdateFileOptions {
+				file_name,
+				parent_id: Patch::Value(TRASH_FOLDER_ID.to_string()),
+				..Default::default()
+			},
+		)
+		.await?;
+	invalidate_dir_cache(app, tn_id, entry_id);
+	// Trashing must take the file and its deep document parts out of the index
+	// here — nothing else would, since the sweep never pages the trash.
+	cloudillo_core::search_index_file(app, tn_id, entry_id);
+
+	// The previous parent too: the entry now sits in the trash, outside every scope.
+	let entries: Vec<&str> =
+		[Some(entry_id), file.parent_id.as_deref()].into_iter().flatten().collect();
+	crate::notify_files_changed(app, tn_id, &entries).await;
+	Ok(())
+}
+
 pub async fn delete_file(
 	State(app): State<App>,
 	IdTag(tenant_id_tag): IdTag,
@@ -512,28 +562,7 @@ pub async fn delete_file(
 
 		Ok(StatusCode::NO_CONTENT)
 	} else {
-		// Soft delete - move to trash folder
-		// No cascade to document tree children: they follow the root implicitly
-		// via root_id. Restoring the root restores the whole tree.
-		app.meta_adapter
-			.update_file_data(
-				auth.tn_id,
-				&entry_id,
-				&UpdateFileOptions {
-					parent_id: Patch::Value(TRASH_FOLDER_ID.to_string()),
-					..Default::default()
-				},
-			)
-			.await?;
-		invalidate_dir_cache(&app, auth.tn_id, &entry_id);
-		// Trashing must take the file and its deep document parts out of the index
-		// here — nothing else would, since the sweep never pages the trash.
-		cloudillo_core::search_index_file(&app, auth.tn_id, &entry_id);
-
-		// The previous parent too: the entry now sits in the trash, outside every scope.
-		let entries: Vec<&str> =
-			[Some(&*entry_id), file.parent_id.as_deref()].into_iter().flatten().collect();
-		crate::notify_files_changed(&app, auth.tn_id, &entries).await;
+		move_to_trash(&app, auth.tn_id, &file, Patch::Undefined).await?;
 		info!("User {} moved file {} to trash", auth.id_tag, entry_id);
 
 		Ok(StatusCode::NO_CONTENT)
@@ -550,7 +579,7 @@ pub struct RestoreFileRequest {
 }
 
 /// The updated entry, re-read with the caller's user data, for a 200 PATCH/PUT/restore body.
-pub(crate) async fn read_updated(
+pub async fn read_updated(
 	app: &App,
 	tn_id: TnId,
 	entry_id: &str,
@@ -963,6 +992,13 @@ pub async fn duplicate_file(
 	}
 
 	let is_crdt = file_tp == "CRDT";
+	// A copy of a kept original is an ordinary document.
+	let mut tags = file.tags;
+	if file.kept_for.is_some() {
+		tags = tags
+			.map(|t| t.into_iter().filter(|t| **t != *PRE_UPGRADE_TAG).collect::<Vec<_>>())
+			.filter(|t| !t.is_empty());
+	}
 	let created = app
 		.meta_adapter
 		.create_file(
@@ -978,7 +1014,7 @@ pub async fn duplicate_file(
 				content_type: file.content_type.unwrap_or_else(|| "application/json".into()),
 				file_name: new_file_name.into(),
 				file_tp: file.file_tp,
-				tags: file.tags,
+				tags,
 				x: file.x,
 				visibility: file.visibility,
 				channel,

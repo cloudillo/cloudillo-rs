@@ -514,6 +514,10 @@ async fn migrate_v58_entries(tx: &mut Transaction<'_, Sqlite>) -> Result<(), sql
 	Ok(())
 }
 
+/// Files kept by document conversions, by document: fresh-DB block and migration 80.
+const KEPT_INDEX_DDL: &str = "CREATE INDEX IF NOT EXISTS idx_files_kept_for \
+	 ON files(tn_id, kept_for) WHERE kept_for IS NOT NULL";
+
 /// Partial index backing the cross-tenant due-alarm sweep (migration 70).
 const CALENDAR_ALARM_INDEX_DDL: &str = "CREATE INDEX IF NOT EXISTS idx_cobj_next_alarm \
 	 ON calendar_objects(next_alarm_at) WHERE next_alarm_at IS NOT NULL AND deleted_at IS NULL";
@@ -521,7 +525,7 @@ const CALENDAR_ALARM_INDEX_DDL: &str = "CREATE INDEX IF NOT EXISTS idx_cobj_next
 /// Initialize the database schema with all required tables and indexes
 pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 	// Current schema version - update this when adding new migrations
-	const CURRENT_DB_VERSION: i64 = 79;
+	const CURRENT_DB_VERSION: i64 = 80;
 
 	let mut tx = db.begin().await?;
 
@@ -703,6 +707,8 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 			accessed_at INTEGER,		-- Global: when anyone last accessed this file
 			modified_at INTEGER,		-- Global: when anyone last modified this file
 			doc_schema integer,			-- CRDT only: the document's `m.schema`, NULL = not read yet
+			kept_for text,				-- Kept by a conversion of this document (file_id); shows its embedded files
+			kept_epoch text,			-- Epoch of the converted content it was exchanged for; NULL = no original
 			updated_at INTEGER DEFAULT (unixepoch()),
 			PRIMARY KEY(f_id)
 		)",
@@ -1997,6 +2003,8 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 		)
 		.execute(&mut *tx)
 		.await?;
+		// Kept originals of document conversions (migration 80).
+		sqlx::query(KEPT_INDEX_DDL).execute(&mut *tx).await?;
 		sqlx::query(
 			"CREATE INDEX IF NOT EXISTS idx_profiles_follower \
 			 ON profiles(tn_id, id_tag) WHERE follower = 1",
@@ -3684,6 +3692,16 @@ pub(crate) async fn init_db(db: &SqlitePool) -> Result<(), sqlx::Error> {
 		set_db_version(&mut tx, 79).await?;
 	}
 
+	// Migration v80: the original a document conversion kept names the converted document and the
+	// epoch of the content it was exchanged for.
+	if version < 80 {
+		for column in ["kept_for", "kept_epoch"] {
+			add_column_if_missing(&mut tx, "files", column, "text").await?;
+		}
+		sqlx::query(KEPT_INDEX_DDL).execute(&mut *tx).await?;
+		set_db_version(&mut tx, 80).await?;
+	}
+
 	// Unversioned and idempotent: a DB that reached v58 on a pre-rename build still has
 	// `f_id`. e_id = old f_id, so the rename is the whole rekey; SQLite rewrites the PK and
 	// the `file_user_data_*_at` trigger bodies along with it.
@@ -3723,6 +3741,42 @@ mod tests {
 			.expect("stamp");
 		let err = super::init_db(&db).await.err().map(|e| e.to_string()).unwrap_or_default();
 		assert!(err.contains("newer than this binary"), "got {err:?}");
+	}
+
+	// v80 on a v79 DB ends with the same columns and indexes as a fresh one.
+	#[tokio::test]
+	async fn v80_kept_originals() {
+		let db = SqlitePoolOptions::new()
+			.max_connections(1)
+			.connect("sqlite::memory:")
+			.await
+			.expect("connect");
+		let found = async || -> (i64, i64, String) {
+			sqlx::query_as(
+				"SELECT (SELECT COUNT(*) FROM pragma_table_info('files') \
+				 WHERE name IN ('kept_for', 'kept_epoch')), \
+				 (SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
+				 AND name = 'idx_files_kept_for'), \
+				 (SELECT CAST(value AS TEXT) FROM vars WHERE key = 'db_version')",
+			)
+			.fetch_one(&db)
+			.await
+			.expect("schema")
+		};
+		let want = (2, 1, "80".to_owned());
+		super::init_db(&db).await.expect("init");
+		assert_eq!(found().await, want, "fresh");
+		for sql in [
+			"DROP INDEX idx_files_kept_for",
+			"ALTER TABLE files DROP COLUMN kept_for",
+			"ALTER TABLE files DROP COLUMN kept_epoch",
+			"UPDATE vars SET value = '79' WHERE key = 'db_version'",
+		] {
+			sqlx::query(sql).execute(&db).await.expect("rewind");
+		}
+		assert_eq!(found().await, (0, 0, "79".to_owned()), "rewound");
+		super::init_db(&db).await.expect("migrate");
+		assert_eq!(found().await, want, "migrated");
 	}
 
 	// v76 creates `action_user_data` on a v75 DB; stars set/clear `starred_at`, may name an

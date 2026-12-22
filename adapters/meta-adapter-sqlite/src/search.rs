@@ -1319,6 +1319,19 @@ fn push_search_filters(
 	}
 	query.push(")");
 
+	// The deep parts of a file embedded in a document go with that document: hidden from everybody
+	// while it is trashed or purged, like `file_access::in_trash` does for reads. A file kept for
+	// the document may still keep the embedded file itself alive. `status<>'D'`, not `LIVE_ENTRY`:
+	// `in_trash` counts a pending root as there. A root below a trashed *folder* still passes:
+	// search looks at no file's ancestors, see `push_gated_entries`.
+	query.push(
+		" AND (d.obj_tp<>'D' OR d.root_id IS NULL OR d.root_id=d.obj_id OR EXISTS (\
+		 SELECT 1 FROM entries e WHERE e.tn_id=d.tn_id \
+		 AND e.status<>'D' AND e.parent_id IS NOT '__trash__' \
+		 AND (e.f_id=(SELECT f.f_id FROM files f WHERE f.tn_id=d.tn_id AND f.file_id=d.root_id) \
+		 OR (e.f_id IS NULL AND e.ref_file_id IS NULL AND e.entry_id=d.root_id))))",
+	);
+
 	// A delegated token: only rows its grants cover ([`push_gated_entries`] applies the scope
 	// per entry), plus the deep parts of a covered document.
 	if let Some(scope) = &opts.scope {

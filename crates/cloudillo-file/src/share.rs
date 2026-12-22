@@ -114,6 +114,21 @@ fn share_page(entries: &mut Vec<ShareEntry>, limit: u32) -> Option<String> {
 	entries.last().map(|e| CursorData::int("share", e.id))
 }
 
+/// The share entry `share_id` of the file `entry_id`; `NotFound` if it belongs to another
+/// resource.
+async fn share_entry_of(
+	app: &App,
+	tn_id: TnId,
+	share_id: i64,
+	entry_id: &str,
+) -> ClResult<ShareEntry> {
+	app.meta_adapter
+		.read_share_entry(tn_id, share_id)
+		.await?
+		.filter(|e| e.resource_type == 'F' && &*e.resource_id == entry_id)
+		.ok_or(Error::NotFound)
+}
+
 /// GET /api/files/{file_id}/shares — List share entries for a file
 pub async fn list_shares(
 	State(app): State<App>,
@@ -149,6 +164,37 @@ pub struct CreateShareRequest {
 	pub entry: CreateShareEntry,
 }
 
+/// Create a share entry of the file `entry_id` and audit it. The caller has checked that `actor`
+/// may.
+pub async fn create_entry_audited(
+	app: &App,
+	tn_id: TnId,
+	entry_id: &str,
+	actor: &str,
+	addr: &SocketAddr,
+	input: &CreateShareEntry,
+) -> ClResult<ShareEntry> {
+	let entry = app.meta_adapter.create_share_entry(tn_id, 'F', entry_id, actor, input).await?;
+	record_audit(
+		app,
+		AuditCategory::Sharing,
+		"sharing.share.create",
+		tn_id,
+		Some(actor),
+		addr,
+		json!({
+			"shareId": entry.id,
+			"fileId": entry_id,
+			"subjectType": entry.subject_type,
+			"subjectId": audit_subject(entry.subject_type, &entry.subject_id),
+			"permission": entry.permission,
+			"expiresAt": entry.expires_at,
+		}),
+	)
+	.await;
+	Ok(entry)
+}
+
 /// POST /api/files/{file_id}/shares — Create a share entry
 pub async fn create_share(
 	State(app): State<App>,
@@ -163,7 +209,11 @@ pub async fn create_share(
 	// Authorization before body validation, per the ordering convention in
 	// `cloudillo_core::share_access`.
 	let authority = require_share_manager(&app, tn_id, &file_id, &auth, &tenant_id_tag).await?;
-	file_access::require_entry_or_content_id(&authority.access.file_view, &file_id)?;
+	let file = &authority.access.file_view;
+	file_access::require_entry_or_content_id(file, &file_id)?;
+	if matches!(input.subject_type, 'F' | 'L') {
+		file_access::require_can_expose(&app, tn_id, file, &auth, &tenant_id_tag).await?;
+	}
 
 	// Validate input
 	if !matches!(input.subject_type, 'U' | 'L' | 'F') {
@@ -227,27 +277,7 @@ pub async fn create_share(
 	)?;
 
 	// Create share entry
-	let entry = app
-		.meta_adapter
-		.create_share_entry(tn_id, 'F', entry_id, &auth.id_tag, &input)
-		.await?;
-	record_audit(
-		&app,
-		AuditCategory::Sharing,
-		"sharing.share.create",
-		tn_id,
-		Some(&auth.id_tag),
-		&addr,
-		json!({
-			"shareId": entry.id,
-			"fileId": entry_id,
-			"subjectType": entry.subject_type,
-			"subjectId": audit_subject(entry.subject_type, &entry.subject_id),
-			"permission": entry.permission,
-			"expiresAt": entry.expires_at,
-		}),
-	)
-	.await;
+	let entry = create_entry_audited(&app, tn_id, entry_id, &auth.id_tag, &addr, &input).await?;
 
 	// For user shares, also create FSHR action for federation (best-effort)
 	if input.subject_type == 'U' {
@@ -305,53 +335,39 @@ pub async fn delete_share(
 	let file_view = &authority.access.file_view;
 
 	// Load share entry before deleting (need subject info for FSHR revocation)
-	let maybe_entry = app.meta_adapter.read_share_entry(tn_id, share_id).await?;
-
-	// Verify the share entry belongs to this file (prevent cross-file deletion)
-	if let Some(ref entry) = maybe_entry {
-		if entry.resource_type != 'F' || entry.resource_id != file_view.entry_id {
-			return Err(Error::NotFound);
-		}
-	} else {
-		return Err(Error::NotFound);
-	}
+	let entry = share_entry_of(&app, tn_id, share_id, &file_view.entry_id).await?;
 
 	// Delete the share entry
 	app.meta_adapter.delete_share_entry(tn_id, share_id).await?;
-	if let Some(entry) = &maybe_entry {
-		record_audit(
-			&app,
-			AuditCategory::Sharing,
-			"sharing.share.delete",
-			tn_id,
-			Some(&auth.id_tag),
-			&addr,
-			json!({
-				"shareId": entry.id,
-				"fileId": entry.resource_id,
-				"subjectType": entry.subject_type,
-				"subjectId": audit_subject(entry.subject_type, &entry.subject_id),
-				"permission": entry.permission,
-			}),
-		)
-		.await;
-	}
+	record_audit(
+		&app,
+		AuditCategory::Sharing,
+		"sharing.share.delete",
+		tn_id,
+		Some(&auth.id_tag),
+		&addr,
+		json!({
+			"shareId": entry.id,
+			"fileId": entry.resource_id,
+			"subjectType": entry.subject_type,
+			"subjectId": audit_subject(entry.subject_type, &entry.subject_id),
+			"permission": entry.permission,
+		}),
+	)
+	.await;
 
 	// For user shares, also create FSHR DEL action (best-effort). The FSHR is keyed by content, so
 	// while a sibling entry still shares it to the same user, a DEL would overwrite that grant's
 	// row: skip it, and the last revocation federates.
-	let sibling_grant = match (&maybe_entry, file_view.file_id.as_deref()) {
-		(Some(entry), Some(content)) if entry.subject_type == 'U' => !app
+	let sibling_grant = match file_view.file_id.as_deref() {
+		Some(content) if entry.subject_type == 'U' => !app
 			.meta_adapter
 			.check_content_share_access(tn_id, content, &entry.subject_id)
 			.await?
 			.is_empty(),
 		_ => false,
 	};
-	if let Some(entry) = maybe_entry
-		&& entry.subject_type == 'U'
-		&& !sibling_grant
-	{
+	if entry.subject_type == 'U' && !sibling_grant {
 		let action = CreateAction {
 			typ: "FSHR".into(),
 			sub_typ: Some("DEL".into()),
@@ -405,7 +421,14 @@ pub async fn update_share(
 	JsonBody(req): JsonBody<UpdateShareRequest>,
 ) -> ClResult<(StatusCode, Json<ApiResponse<ShareEntry>>)> {
 	let authority = require_share_manager(&app, tn_id, &file_id, &auth, &tenant_id_tag).await?;
-	file_access::require_entry_or_content_id(&authority.access.file_view, &file_id)?;
+	let file = &authority.access.file_view;
+	file_access::require_entry_or_content_id(file, &file_id)?;
+	// Only the stored row says which subject kind this entry targets.
+	let entry = share_entry_of(&app, tn_id, share_id, &file.entry_id).await?;
+	// As on create: a lapsed entry given a new expiry works again.
+	if matches!(entry.subject_type, 'F' | 'L') {
+		file_access::require_can_expose(&app, tn_id, file, &auth, &tenant_id_tag).await?;
+	}
 
 	// Reject empty PATCH at the handler boundary.
 	if req.permission.is_undefined() && req.expires_at.is_undefined() {
@@ -421,21 +444,8 @@ pub async fn update_share(
 		}
 		Patch::Value(c) => {
 			validate_share_permission(c)?;
-			// `'A'` on a link or an embed is as meaningless here as on create, and only the stored
-			// row says which subject kind this entry targets.
-			if c == 'A' {
-				let entry = app
-					.meta_adapter
-					.read_share_entry(tn_id, share_id)
-					.await?
-					.ok_or(Error::NotFound)?;
-				if entry.resource_type != 'F'
-					|| entry.resource_id != authority.access.file_view.entry_id
-				{
-					return Err(Error::NotFound);
-				}
-				validate_admin_subject(c, entry.subject_type)?;
-			}
+			// `'A'` on a link or an embed is as meaningless here as on create.
+			validate_admin_subject(c, entry.subject_type)?;
 			// Same cap as create_share: a manager may not raise an entry past their own ceiling.
 			ensure_grant_within(
 				AccessLevel::from_perm_char(c),

@@ -52,6 +52,24 @@ pub enum FileShape {
 	LinkTarget,
 	/// `preset = apkg`; installed via `install_app` when active.
 	Apkg,
+	/// CRDT kept for the canonical doc root, with a `kept_epoch`: an original that can be
+	/// restored. Shared like `TenantOwned`.
+	Kept,
+	/// The same without a `kept_epoch`: the converted copy a restore leaves.
+	Discarded,
+	/// A converted document that was purged (one per tenant, Direct, tombstoned).
+	GoneRoot,
+	/// Active original kept for the `GoneRoot`.
+	KeptOfGone,
+	/// BLOB embedded in the `GoneRoot` (`root_id`), outliving it through `KeptOfGone`. Shared like
+	/// `TenantOwned`, so each share level meets a missing document.
+	OrphanChild,
+	/// A converted document in the trash (one per tenant, Direct).
+	TrashedRoot,
+	/// Active original kept for the `TrashedRoot`.
+	KeptOfTrashed,
+	/// BLOB embedded in the `TrashedRoot`; shared like `OrphanChild`.
+	ChildOfTrashed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +128,12 @@ pub struct FileObj {
 	pub entry_id: String,
 	pub parent_id: Option<String>,
 	pub root_id: Option<String>,
+	/// Content id of the document this file is kept for; set = read-only.
+	pub kept_for: Option<String>,
+	/// Lifecycle of the document `root_id` names (`None` = not embedded).
+	pub root_life: Option<FileLife>,
+	/// Content ids of the active files kept for that document in this file's drive.
+	pub root_kept: Vec<String>,
 	pub owner_tag: Option<String>,
 	pub upstream_tag: Option<String>,
 	/// `(issuer, audience, sub_typ)` of the seeded FSHR row.
@@ -117,6 +141,8 @@ pub struct FileObj {
 	/// Share entries on this file (not inherited ones).
 	pub shares: Vec<Share>,
 	pub refs: Vec<ShareRef>,
+	/// Id of the seeded `'F'` share entry.
+	pub link_share: Option<i64>,
 	/// Blob variant id (Blob/Apkg kinds).
 	pub blob_id: Option<String>,
 	/// `(app_name, publisher_tag)` when installed.
@@ -342,6 +368,25 @@ fn meaningful(is_club: bool, s: &FileSpec) -> bool {
 	if s.shape == FileShape::MemberOwned && !is_club {
 		return false;
 	}
+	// The groups of converted documents: Direct and public only, the full axis adds nothing.
+	let p_or_direct = matches!(s.vis, Some('P') | None);
+	match s.shape {
+		FileShape::Kept
+		| FileShape::Discarded
+		| FileShape::KeptOfGone
+		| FileShape::KeptOfTrashed => {
+			return s.kind == FileKind::Crdt && s.life == FileLife::Active && p_or_direct;
+		}
+		FileShape::OrphanChild | FileShape::ChildOfTrashed => {
+			return s.kind == FileKind::Blob && s.life == FileLife::Active && p_or_direct;
+		}
+		// One document per tenant: its group names it by id.
+		FileShape::GoneRoot | FileShape::TrashedRoot => {
+			let id = file_id(s.tn, &s.name);
+			return id == gone_root(s.tn) || id == trashed_root(s.tn);
+		}
+		_ => {}
+	}
 	(s.kind == FileKind::Blob && s.life == FileLife::Active)
 		|| CURATED_FILES.contains(&s.name.as_str())
 }
@@ -351,11 +396,11 @@ fn is_curated(name: &str) -> bool {
 	name.starts_with("cur-")
 }
 
-/// Level-layer object: Active Blob file / Active action, not a dedicated `cur-*` object.
+/// Level-layer object: Active Blob or kept file / Active action, not a dedicated `cur-*` object.
 pub fn is_level(o: &Obj) -> bool {
 	match o {
 		Obj::File(f) => {
-			f.spec.kind == FileKind::Blob
+			(f.spec.kind == FileKind::Blob || f.kept_for.is_some())
 				&& f.spec.life == FileLife::Active
 				&& !is_curated(&f.spec.name)
 		}
@@ -382,6 +427,16 @@ pub fn canon_root(tn: &str) -> String {
 	file_id(tn, "tenant-crdt-d-active")
 }
 
+/// The tenant's purged document, which `KeptOfGone` and `OrphanChild` outlive.
+pub fn gone_root(tn: &str) -> String {
+	file_id(tn, "goneroot-crdt-d-tombstoned")
+}
+
+/// The tenant's trashed document, of `KeptOfTrashed` and `ChildOfTrashed`.
+pub fn trashed_root(tn: &str) -> String {
+	file_id(tn, "trashedroot-crdt-d-trashed")
+}
+
 fn specs(t: &Tenants) -> Vec<(FileSpec, TnId)> {
 	use FileShape::*;
 	// Folder and TenantOwned first: FolderChild / DocChild / LinkTarget point at them.
@@ -395,6 +450,14 @@ fn specs(t: &Tenants) -> Vec<(FileSpec, TnId)> {
 		DocChild,
 		LinkTarget,
 		Apkg,
+		Kept,
+		Discarded,
+		GoneRoot,
+		KeptOfGone,
+		OrphanChild,
+		TrashedRoot,
+		KeptOfTrashed,
+		ChildOfTrashed,
 	];
 	let mut out = Vec::new();
 	for (tn, is_club) in [(&t.alice, false), (&t.club, true)] {
@@ -470,22 +533,62 @@ fn specs(t: &Tenants) -> Vec<(FileSpec, TnId)> {
 	let (mut s, tn_id) = cur("cur-room-shared", &t.club, TenantOwned, Some('P'), FileLife::Active);
 	s.channel = Some("closed-w");
 	out.push((s, tn_id));
+	// Kept originals for the rows that show one to more people (`curated::EXPOSE`), one per caller
+	// allowed to move it. `plan_file` gives them their owner, parent, shares and ref by name.
+	for (name, tn, life, channel) in [
+		("cur-kept-main", &t.alice, FileLife::Active, None),
+		("cur-kept-main", &t.club, FileLife::Active, None),
+		("cur-kept-infolder", &t.alice, FileLife::Active, None),
+		("cur-kept-member", &t.club, FileLife::Active, None),
+		("cur-kept-member-t", &t.club, FileLife::Active, None),
+		("cur-kept-open", &t.club, FileLife::Active, Some("open-contrib")),
+		("cur-kept-closed", &t.club, FileLife::Active, Some("closed-w")),
+		("cur-kept-trash", &t.alice, FileLife::Trashed, None),
+		("cur-kept-trash", &t.club, FileLife::Trashed, None),
+		("cur-kept-member-trash", &t.club, FileLife::Trashed, None),
+	] {
+		let (mut s, tn_id) = cur(name, tn, Kept, None, life);
+		s.kind = FileKind::Crdt;
+		s.channel = channel;
+		out.push((s, tn_id));
+	}
+	// Where they are moved to: both grantees may write it.
+	out.push(cur("cur-folder-kept", &t.alice, Folder, None, FileLife::Active));
 	out
 }
 
 /// Seed every meaningful file object plus shares, refs, the FSHR rows and the installed apkg.
 pub async fn seed_files(app: &App, t: &Tenants, r: &Remotes) -> Vec<Obj> {
-	let mut objs = Vec::new();
-	for (spec, tn_id) in specs(t) {
-		let mut obj = plan_file(spec, tn_id, r);
-		obj.entry_id = seed_file(app, &obj).await;
-		seed_extras(app, &obj, &obj.entry_id).await;
-		if obj.spec.life == FileLife::Tombstoned {
-			app.meta_adapter.delete_file(obj.tn_id, &obj.file_id).await.unwrap();
-		}
-		objs.push(Obj::File(obj));
+	let mut files: Vec<_> =
+		specs(t).into_iter().map(|(spec, tn_id)| plan_file(spec, tn_id, r)).collect();
+	link_groups(&mut files);
+	for obj in &mut files {
+		obj.entry_id = seed_file(app, obj).await;
+		obj.link_share = seed_extras(app, obj, &obj.entry_id).await;
 	}
-	objs
+	// Purged last: a document takes its embedded files along unless a file is kept for it by then.
+	for obj in files.iter().filter(|f| f.spec.life == FileLife::Tombstoned) {
+		app.meta_adapter.delete_file(obj.tn_id, &obj.file_id).await.unwrap();
+	}
+	files.into_iter().map(Obj::File).collect()
+}
+
+/// Fill `root_life` and `root_kept` of every embedded file from the planned objects.
+fn link_groups(files: &mut [FileObj]) {
+	for i in 0..files.len() {
+		let f = &files[i];
+		let Some(root_id) = &f.root_id else { continue };
+		let same_tn = || files.iter().filter(|o| o.tn_id == f.tn_id);
+		let life = same_tn().find(|o| o.file_id == *root_id).map(|o| o.spec.life);
+		let kept = same_tn()
+			.filter(|o| o.kept_for.as_ref() == Some(root_id))
+			.filter(|o| o.spec.life == FileLife::Active && o.spec.channel == f.spec.channel)
+			.map(|o| o.file_id.clone())
+			.collect();
+		assert!(life.is_some(), "{} is embedded in a file nobody seeds", f.file_id);
+		files[i].root_life = life;
+		files[i].root_kept = kept;
+	}
 }
 
 /// Seed the API keys on alice (and club's key 6).
@@ -797,16 +900,30 @@ fn plan_file(spec: FileSpec, tn_id: TnId, r: &Remotes) -> FileObj {
 	let tn = spec.tn;
 	let id = file_id(tn, &spec.name);
 	let upstream = r.connected.id_tag.clone();
-	let owner_tag = (spec.shape == MemberOwned).then(|| r.m_contributor.id_tag.clone());
+	let cur_kept = spec.name.starts_with("cur-kept-");
+	let owner_tag = (spec.shape == MemberOwned || spec.name.starts_with("cur-kept-member"))
+		.then(|| r.m_contributor.id_tag.clone());
 	let upstream_tag = matches!(spec.shape, MirroredFshr | MirroredPlacer).then_some(upstream);
 	let fshr =
 		(spec.shape == MirroredFshr).then(|| (r.connected.id_tag.clone(), tn.to_string(), "WRITE"));
 	let parent_id = match (spec.life, spec.shape) {
 		(FileLife::Trashed, _) => Some(TRASH_PARENT_ID.to_string()),
 		(_, FolderChild) => Some(canon_folder(tn)),
+		_ if spec.name == "cur-kept-infolder" => Some(canon_folder(tn)),
 		_ => None,
 	};
-	let root_id = (spec.shape == DocChild).then(|| canon_root(tn));
+	let root_id = match spec.shape {
+		DocChild => Some(canon_root(tn)),
+		OrphanChild => Some(gone_root(tn)),
+		ChildOfTrashed => Some(trashed_root(tn)),
+		_ => None,
+	};
+	let kept_for = match spec.shape {
+		Kept | Discarded => Some(canon_root(tn)),
+		KeptOfGone => Some(gone_root(tn)),
+		KeptOfTrashed => Some(trashed_root(tn)),
+		_ => None,
+	};
 
 	let u = |id: &crate::fixture::RemoteId, perm, expired| Share {
 		subject_type: 'U',
@@ -814,7 +931,7 @@ fn plan_file(spec: FileSpec, tn_id: TnId, r: &Remotes) -> FileObj {
 		perm,
 		expired,
 	};
-	let shares = match spec.shape {
+	let mut shares = match spec.shape {
 		_ if spec.name == "cur-room-shared" => {
 			vec![
 				u(&r.m_leader, 'R', false),
@@ -822,13 +939,16 @@ fn plan_file(spec: FileSpec, tn_id: TnId, r: &Remotes) -> FileObj {
 				u(&r.g_write, 'W', false),
 			]
 		}
-		TenantOwned | MemberOwned => vec![
+		TenantOwned | MemberOwned | Kept | Discarded | OrphanChild | ChildOfTrashed => vec![
 			u(&r.g_read, 'R', false),
 			u(&r.g_comment, 'C', false),
 			u(&r.g_write, 'W', false),
 			u(&r.g_admin, 'A', false),
 			u(&r.g_expired, 'W', true),
 		],
+		Folder if spec.name == "cur-folder-kept" => {
+			vec![u(&r.g_write, 'W', false), u(&r.g_admin, 'W', false)]
+		}
 		Folder => vec![u(&r.g_folder, 'W', false)],
 		LinkTarget => {
 			// `cur-linktarget-expired`: the same link, lapsed; `cur-linktarget-w`: a `W` link.
@@ -838,6 +958,20 @@ fn plan_file(spec: FileSpec, tn_id: TnId, r: &Remotes) -> FileObj {
 		}
 		_ => Vec::new(),
 	};
+	if cur_kept {
+		// A lapsed link, for the rows that revive it.
+		shares.push(Share {
+			subject_type: 'F',
+			subject_id: file_id(tn, "tenant-rtdb-d-active"),
+			perm: 'R',
+			expired: true,
+		});
+	}
+	if spec.name == "cur-kept-closed" {
+		// A leader off the room's roster who manages the file's shares: only the rule on kept
+		// files refuses.
+		shares.push(u(&r.m_leader, 'A', false));
+	}
 	// Share-link refs on the canonical doc root only (R/C/W + the bypass-seeded 'A').
 	// Plus `zqref-{tn}-del` and `zqref-{tn}-patch` (R), which curated rows revoke and edit.
 	let refs = if id == canon_root(tn) {
@@ -855,6 +989,15 @@ fn plan_file(spec: FileSpec, tn_id: TnId, r: &Remotes) -> FileObj {
 	} else if id == canon_folder(tn) {
 		let short = tn.trim_end_matches(".test");
 		vec![ShareRef { ref_id: format!("zqref-{short}-folder"), access: 'R' }]
+	} else if cur_kept {
+		let short = tn.trim_end_matches(".test");
+		// The first is the one `{ref}` names; the second mints `keptlink-w@alice`.
+		let mut refs =
+			vec![ShareRef { ref_id: format!("zqref-{short}-{}", spec.name), access: 'R' }];
+		if spec.name == "cur-kept-main" {
+			refs.push(ShareRef { ref_id: format!("zqref-{short}-kept-w"), access: 'W' });
+		}
+		refs
 	} else {
 		Vec::new()
 	};
@@ -871,11 +1014,15 @@ fn plan_file(spec: FileSpec, tn_id: TnId, r: &Remotes) -> FileObj {
 		entry_id: String::new(),
 		parent_id,
 		root_id,
+		kept_for,
+		root_life: None,
+		root_kept: Vec::new(),
 		owner_tag,
 		upstream_tag,
 		fshr,
 		shares,
 		refs,
+		link_share: None,
 		blob_id,
 		installed,
 	}
@@ -927,11 +1074,19 @@ async fn seed_file(app: &App, o: &FileObj) -> String {
 						FileStatus::Pending
 					},
 				),
+				kept_for: o.kept_for.clone().map(Into::into),
 				..Default::default()
 			},
 		)
 		.await
 		.unwrap();
+	// Without an epoch, a kept file is a discarded copy.
+	if o.kept_for.is_some() && s.shape != FileShape::Discarded {
+		app.meta_adapter
+			.update_file_kept_epoch(o.tn_id, &created.entry_id, Some("zqm-epoch"))
+			.await
+			.unwrap();
+	}
 	// A folder is an entry without content, a reference (upstream set) one whose content lives
 	// upstream: nothing to attach or finalize.
 	if s.shape == FileShape::Folder || o.upstream_tag.is_some() {
@@ -972,10 +1127,12 @@ async fn seed_file(app: &App, o: &FileObj) -> String {
 }
 
 /// Shares, refs, the FSHR row and the app install — everything beside the file row.
-/// Share entries and `share.file` refs name the entry, not the content.
-async fn seed_extras(app: &App, o: &FileObj, entry_id: &str) {
+/// Share entries and `share.file` refs name the entry, not the content. Returns
+/// [`FileObj::link_share`].
+async fn seed_extras(app: &App, o: &FileObj, entry_id: &str) -> Option<i64> {
 	let meta = &app.meta_adapter;
 	let now = Timestamp::now();
+	let mut link_share = None;
 	for sh in &o.shares {
 		let expires_at = sh.expired.then(|| Timestamp(now.0 - 3600));
 		let subject_id = if sh.subject_type == 'F' {
@@ -983,20 +1140,24 @@ async fn seed_extras(app: &App, o: &FileObj, entry_id: &str) {
 		} else {
 			sh.subject_id.clone()
 		};
-		meta.create_share_entry(
-			o.tn_id,
-			'F',
-			entry_id,
-			o.spec.tn,
-			&CreateShareEntry {
-				subject_type: sh.subject_type,
-				subject_id,
-				permission: sh.perm,
-				expires_at,
-			},
-		)
-		.await
-		.unwrap();
+		let entry = meta
+			.create_share_entry(
+				o.tn_id,
+				'F',
+				entry_id,
+				o.spec.tn,
+				&CreateShareEntry {
+					subject_type: sh.subject_type,
+					subject_id,
+					permission: sh.perm,
+					expires_at,
+				},
+			)
+			.await
+			.unwrap();
+		if sh.subject_type == 'F' {
+			link_share = Some(entry.id);
+		}
 	}
 	// The adapter does not validate `access_level`; only the ref route refuses 'A' — so the
 	// 'A' ref is seeded by calling the adapter directly, like the others.
@@ -1066,6 +1227,7 @@ async fn seed_extras(app: &App, o: &FileObj, entry_id: &str) {
 		.await
 		.unwrap();
 	}
+	link_share
 }
 
 // Actions

@@ -16,6 +16,12 @@ async fn create_test_adapter() -> (CrdtAdapterRedb, TempDir) {
 	let temp_dir = TempDir::new().expect("Failed to create temp directory");
 	let storage_path = temp_dir.path();
 
+	let adapter = open_adapter(storage_path).await;
+
+	(adapter, temp_dir)
+}
+
+async fn open_adapter(storage_path: &std::path::Path) -> CrdtAdapterRedb {
 	let config = AdapterConfig {
 		max_instances: 10,
 		idle_timeout_secs: 60,
@@ -23,11 +29,9 @@ async fn create_test_adapter() -> (CrdtAdapterRedb, TempDir) {
 		auto_evict: false,
 	};
 
-	let adapter = CrdtAdapterRedb::new(storage_path, true, config)
+	CrdtAdapterRedb::new(storage_path, true, config)
 		.await
-		.expect("Failed to create adapter");
-
-	(adapter, temp_dir)
+		.expect("Failed to create adapter")
 }
 
 #[tokio::test]
@@ -126,6 +130,34 @@ async fn test_per_tenant_isolation() {
 	assert_eq!(result_tn2.len(), 1);
 	assert_eq!(result_tn1[0].data[0], 0x11);
 	assert_eq!(result_tn2[0].data[0], 0x22);
+}
+
+async fn store_for(adapter: &CrdtAdapterRedb, tn: u32, doc_id: &str, byte: u8) {
+	let update = CrdtUpdate { data: vec![byte], client_id: None, seq: None };
+	adapter.store_update(TnId(tn), doc_id, update).await.expect("store");
+}
+
+async fn stored_for(adapter: &CrdtAdapterRedb, tn: u32, doc_id: &str) -> Vec<u8> {
+	let updates = adapter.get_updates(TnId(tn), doc_id).await.expect("read");
+	updates.into_iter().flat_map(|u| u.data).collect()
+}
+
+/// `s~<app>` ids are equal in all tenants: each tenant's file needs its own sequence counter.
+#[tokio::test]
+async fn test_same_doc_id_keeps_a_counter_per_tenant() {
+	let (adapter, temp) = create_test_adapter().await;
+	store_for(&adapter, 1, "s~app", 11).await;
+	for byte in 1..=5 {
+		store_for(&adapter, 2, "s~app", byte).await;
+	}
+	drop(adapter);
+
+	// Counters are seeded from the files again, the shorter log first.
+	let adapter = open_adapter(temp.path()).await;
+	store_for(&adapter, 1, "s~app", 12).await;
+	store_for(&adapter, 2, "s~app", 6).await;
+	assert_eq!(stored_for(&adapter, 2, "s~app").await, [1, 2, 3, 4, 5, 6]);
+	assert_eq!(stored_for(&adapter, 1, "s~app").await, [11, 12]);
 }
 
 #[tokio::test]
@@ -366,4 +398,75 @@ fn table_names(path: &std::path::Path) -> Vec<String> {
 		.collect();
 	names.sort();
 	names
+}
+
+async fn store(adapter: &CrdtAdapterRedb, doc_id: &str, bytes: &[u8]) {
+	for b in bytes {
+		store_for(adapter, 1, doc_id, *b).await;
+	}
+}
+
+async fn stored(adapter: &CrdtAdapterRedb, doc_id: &str) -> Vec<u8> {
+	stored_for(adapter, 1, doc_id).await
+}
+
+#[tokio::test]
+async fn test_exchange_docs() {
+	let (adapter, _temp) = create_test_adapter().await;
+	store(&adapter, "a", &[1, 2, 3]).await;
+	store(&adapter, "b", &[10]).await;
+	store(&adapter, "other", &[99]).await;
+
+	adapter.exchange_docs(TnId(1), "a", "b", None).await.expect("exchange");
+	assert_eq!(stored(&adapter, "a").await, [10]);
+	assert_eq!(stored(&adapter, "b").await, [1, 2, 3]);
+	assert_eq!(stored(&adapter, "other").await, [99]);
+
+	// A stale sequence counter would overwrite a row of `b` or leave a gap in `a`.
+	store(&adapter, "a", &[11]).await;
+	store(&adapter, "b", &[4]).await;
+	assert_eq!(stored(&adapter, "a").await, [10, 11]);
+	assert_eq!(stored(&adapter, "b").await, [1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn test_exchange_docs_with_empty() {
+	let (adapter, _temp) = create_test_adapter().await;
+	store(&adapter, "a", &[1, 2]).await;
+
+	adapter.exchange_docs(TnId(1), "a", "b", None).await.expect("exchange");
+	assert!(stored(&adapter, "a").await.is_empty());
+	assert_eq!(stored(&adapter, "b").await, [1, 2]);
+
+	let extra = CrdtUpdate { data: vec![7], client_id: None, seq: None };
+	adapter.exchange_docs(TnId(1), "b", "a", Some(extra)).await.expect("exchange");
+	assert_eq!(stored(&adapter, "a").await, [1, 2]);
+	assert_eq!(stored(&adapter, "b").await, [7]);
+}
+
+#[tokio::test]
+async fn test_exchange_docs_with_extra() {
+	let (adapter, _temp) = create_test_adapter().await;
+	store(&adapter, "a", &[1]).await;
+	store(&adapter, "b", &[10, 11]).await;
+
+	let extra = CrdtUpdate { data: vec![12], client_id: None, seq: None };
+	adapter.exchange_docs(TnId(1), "a", "b", Some(extra)).await.expect("exchange");
+	assert_eq!(stored(&adapter, "a").await, [10, 11, 12]);
+	assert_eq!(stored(&adapter, "b").await, [1]);
+
+	store(&adapter, "a", &[13]).await;
+	assert_eq!(stored(&adapter, "a").await, [10, 11, 12, 13]);
+}
+
+#[tokio::test]
+async fn test_exchange_docs_refuses_same_doc() {
+	let (adapter, _temp) = create_test_adapter().await;
+	// Keys hold only the first 24 bytes of an id.
+	let (a, b) = ("abcdefghijklmnopqrstuvwx1", "abcdefghijklmnopqrstuvwx2");
+	store(&adapter, a, &[1, 2]).await;
+
+	assert!(adapter.exchange_docs(TnId(1), a, a, None).await.is_err());
+	assert!(adapter.exchange_docs(TnId(1), a, b, None).await.is_err());
+	assert_eq!(stored(&adapter, a).await, [1, 2]);
 }

@@ -9,10 +9,11 @@
 //! Precondition: the object lives on the subject's host (`obj_host(o) == subject.host`).
 
 use cloudillo::types::AccessLevel;
+use cloudillo::websocket::WsKind;
 
 use crate::objects::{
 	ActionLife, ActionObj, ActionShape, FileKind, FileLife, FileObj, FileShape, Obj, canon_folder,
-	canon_root,
+	canon_root, file_id,
 };
 use crate::ops::{ActionOp, FileOp, InboxCell, Op};
 use crate::subjects::{CredKind, Grant, Hostile, MintCell, Relation, SubjectFacts};
@@ -190,9 +191,27 @@ fn vis_need(v: Option<char>) -> Option<u8> {
 // Files
 //*******
 
+/// Embedded in a document that is in the trash or gone: a file kept for that document is all
+/// that keeps this one alive.
+fn orphan(f: &FileObj) -> bool {
+	f.root_life.is_some_and(|l| l != FileLife::Active)
+}
+
+/// A scope root that is a live file kept for `f`'s document, in `f`'s drive (`root_kept`): it
+/// shows the embedded file, read-only whatever the token's level.
+fn kept_scope(scope: &str, f: &FileObj) -> Option<AccessLevel> {
+	scope_entries(scope)
+		.find(|(id, _)| f.root_kept.iter().any(|k| k == id))
+		.map(|(_, l)| l.min(AccessLevel::Read))
+}
+
 /// Scope rung, most specific root wins (`file_access::scope_match`): a root naming the file or
-/// its doc tree, else the best `F` link (capped by `.min`), else a root that is its folder.
-fn scope_level(scope: &str, f: &FileObj) -> Option<AccessLevel> {
+/// its doc tree, else a file kept for its document, else the best `F` link (capped by `.min`),
+/// else a root that is its folder. An orphan is reached through a kept file only.
+fn scope_level(scope: &str, f: &FileObj) -> Option<(AccessLevel, &'static str)> {
+	if orphan(f) {
+		return kept_scope(scope, f).map(|l| (l, "file.embed.orphan.kept-scope"));
+	}
 	let naming = |(id, l): (&str, AccessLevel)| {
 		(f.file_id == id || f.root_id.as_deref() == Some(id)).then_some(l)
 	};
@@ -203,10 +222,17 @@ fn scope_level(scope: &str, f: &FileObj) -> Option<AccessLevel> {
 			.map(|s| l.min(perm_level(s.perm)))
 	};
 	let folder = |(id, l): (&str, AccessLevel)| (f.parent_id.as_deref() == Some(id)).then_some(l);
+	if let Some(l) = scope_entries(scope).find_map(naming) {
+		return Some((l, "file.scope"));
+	}
+	if let Some(l) = kept_scope(scope, f) {
+		return Some((l, "file.embed.kept-scope"));
+	}
 	scope_entries(scope)
-		.find_map(naming)
-		.or_else(|| scope_entries(scope).filter_map(link).max())
+		.filter_map(link)
+		.max()
 		.or_else(|| scope_entries(scope).find_map(folder))
+		.map(|l| (l, "file.scope"))
 }
 
 /// The access ladder: scope, ownership, FSHR, roles, visibility. Mirrored rows (`upstream_tag`)
@@ -263,22 +289,31 @@ fn file_ladder(w: &Who, f: &FileObj) -> (AccessLevel, &'static str) {
 	(AccessLevel::None, "file.none")
 }
 
-/// Lifecycle gate, `Some(rule)` = the row does not exist for `w` (`level` = its ladder level).
-/// Pending: its real owner only. Trashed: unscoped record authority, or on a local row Admin
-/// level or a moderator. Tombstoned: nobody.
-fn file_lifecycle(w: &Who, f: &FileObj, level: AccessLevel) -> Option<&'static str> {
+/// Who manages a row (`level` = their ladder level): unscoped record authority, or on a local
+/// row Admin level or a moderator.
+fn manages(w: &Who, f: &FileObj, level: AccessLevel) -> bool {
 	let owner = f.owner_tag.as_deref().unwrap_or(f.spec.tn);
 	let mirrored = f.upstream_tag.is_some();
+	w.scope.is_none()
+		&& (w.id == Some(owner)
+			|| (!mirrored && (level == AccessLevel::Admin || w.role >= MODERATOR)))
+}
+
+/// Lifecycle gate, `Some(rule)` = the row does not exist for `w` (`level` = its ladder level).
+/// Pending: its real owner only. Trashed: who [`manages`] it. Tombstoned: nobody. An active
+/// orphan: who manages it, or a token for a file kept for its document; its own visibility,
+/// shares below Admin and lower roles do not count.
+fn file_lifecycle(w: &Who, f: &FileObj, level: AccessLevel) -> Option<&'static str> {
+	let owner = f.owner_tag.as_deref().unwrap_or(f.spec.tn);
 	match f.spec.life {
+		FileLife::Active if orphan(f) => {
+			let kept = w.scope.is_some_and(|sc| kept_scope(sc, f).is_some());
+			(!kept && !manages(w, f, level)).then_some("file.embed.orphan")
+		}
 		FileLife::Active => None,
 		FileLife::Tombstoned => Some("file.life.tombstoned"),
 		FileLife::Pending => (w.ident != Some(owner)).then_some("file.life.pending"),
-		FileLife::Trashed => {
-			let may = w.scope.is_none()
-				&& (w.id == Some(owner)
-					|| (!mirrored && (level == AccessLevel::Admin || w.role >= MODERATOR)));
-			(!may).then_some("file.life.trashed")
-		}
+		FileLife::Trashed => (!manages(w, f, level)).then_some("file.life.trashed"),
 	}
 }
 
@@ -287,15 +322,19 @@ fn file_access(w: &Who, f: &FileObj) -> (AccessLevel, &'static str) {
 	let (l, rule) = file_level(w, f);
 	match file_lifecycle(w, f, l) {
 		Some(r) => (AccessLevel::None, r),
+		None if orphan(f) && w.scope.is_none() => (l, "file.embed.orphan.managed"),
 		None => (l, rule),
 	}
 }
 
 /// Scope → ladder → visibility ladder (read only). A scoped caller outside its scope is a
 /// guest: the ladder yields nothing for it, the visibility rung decides.
+///
+/// Not capped for a kept file: what is read-only is its content (the `Ws` arm of [`expected`]).
+/// The reported level is that of any file in its place; the client offers "Restore original" by it.
 fn file_level(w: &Who, f: &FileObj) -> (AccessLevel, &'static str) {
-	if let Some(l) = w.scope.and_then(|sc| scope_level(sc, f)) {
-		return (l, "file.scope");
+	if let Some(hit) = w.scope.and_then(|sc| scope_level(sc, f)) {
+		return hit;
 	}
 	let (l, rule) = file_ladder(w, f);
 	if l >= AccessLevel::Read {
@@ -309,7 +348,7 @@ fn file_level(w: &Who, f: &FileObj) -> (AccessLevel, &'static str) {
 }
 
 /// Listed = readable ∧ default filters (active, not trashed/pending) ∧ scope subtree. Tree
-/// members appear only when the query names their root: a document child lists only under a
+/// members appear only when the query names their root: an embedded file lists only under a
 /// scope (the scope tree names its root) and is never searched; a link target is outside a
 /// scope's tree but an ordinary file to unscoped callers.
 fn file_listed(w: &Who, f: &FileObj, search: bool) -> Expect {
@@ -327,10 +366,10 @@ fn file_targeted(w: &Who, f: &FileObj) -> Expect {
 }
 
 fn file_query(w: &Who, f: &FileObj, search: bool) -> Expect {
-	let tree_member = match f.spec.shape {
-		FileShape::DocChild => search || w.scope.is_none(),
-		FileShape::LinkTarget => w.scope.is_some(),
-		_ => false,
+	let tree_member = if f.root_id.is_some() {
+		search || w.scope.is_none()
+	} else {
+		f.spec.shape == FileShape::LinkTarget && w.scope.is_some()
 	};
 	if tree_member {
 		return absent("list.tree-member");
@@ -461,6 +500,19 @@ pub fn expected(s: &SubjectFacts, o: &Obj, op: &Op) -> Expect {
 			let (l, rule) = file_access(&w, f);
 			if w.leader() || l >= AccessLevel::Write { allow(rule) } else { deny(rule) }
 		}
+		// The socket carries the content, and a kept file's is read-only for everybody, the owner
+		// included. Sockets of other files are curated with literal expectations.
+		(Op::Ws(WsKind::Crdt, mode), Obj::File(f)) if f.kept_for.is_some() => {
+			let (l, rule) = file_access(&w, f);
+			if l < AccessLevel::Read {
+				deny(rule)
+			} else if matches!(mode, None | Some("read")) {
+				let level = Some(AccessLevel::Read);
+				Expect { outcome: Outcome::Allow, rule: "file.kept.read-only", level }
+			} else {
+				deny("file.kept.read-only")
+			}
+		}
 		(Op::Search, _) => searched(&w, o),
 		(Op::Action(ActionOp::Get), Obj::Action(a)) => {
 			action_visible(&w, a).map_or_else(deny, allow)
@@ -477,6 +529,51 @@ pub fn expected(s: &SubjectFacts, o: &Obj, op: &Op) -> Expect {
 		// Every guarded tier refuses a caller with no identity (probed on Direct objects).
 		(Op::Probe(..), _) if w.id.is_none() && w.scope.is_none() => deny("probe.tier-gate"),
 		_ => panic!("{} is not a level-layer op", op.name()),
+	}
+}
+
+/// The people who may convert a document: the tenant, the file's owner, a community leader.
+/// `Err` = the failed gate. Not modelled: a leader who cannot enter the file's room.
+fn converter(s: &SubjectFacts, f: &FileObj) -> Result<bool, &'static str> {
+	let w = gate(s, &Op::File(FileOp::Patch))?;
+	let owner = f.owner_tag.as_deref().unwrap_or(f.spec.tn);
+	Ok(w.owner || w.id == Some(owner) || w.leader())
+}
+
+/// Showing the kept file `f` to more people, by whatever route: publish it, link it, share it to
+/// a file or a link, move it into a folder or a drive. An `Admin` share is not enough.
+///
+/// Convert rights go by the token's holder, so a converter's token with write access to `f` is
+/// enough where the route takes scoped tokens at all (`scoped`). A share link names no holder.
+pub fn expected_expose(s: &SubjectFacts, f: &FileObj, scoped: bool) -> Expect {
+	match (converter(s, f), s.scope.as_deref()) {
+		(Err(rule), _) => deny(rule),
+		(Ok(true), _) => allow("file.kept.expose"),
+		(Ok(false), Some(sc)) => {
+			let owner = f.owner_tag.as_deref().unwrap_or(f.spec.tn);
+			let holder = s.id_tag.as_deref().is_some_and(|id| id == f.spec.tn || id == owner);
+			let writes = scope_level(sc, f).is_some_and(|(l, _)| l >= AccessLevel::Write);
+			if scoped && holder && writes {
+				allow("file.kept.expose.scoped")
+			} else {
+				deny("file.kept.expose.scoped")
+			}
+		}
+		(Ok(false), None) => deny("file.kept.expose.authority"),
+	}
+}
+
+/// `POST /api/files/{id}/restore-original` of the kept file `f`: who may convert, unscoped. The
+/// route answers a discarded copy with 400, and a document in the trash or gone with 404.
+pub fn expected_restore_original(s: &SubjectFacts, f: &FileObj) -> Expect {
+	match (converter(s, f), f.spec.shape) {
+		(Err(rule), _) => deny(rule),
+		(Ok(false), _) => deny("file.kept.restore.authority"),
+		(_, FileShape::Discarded) => deny("file.kept.restore.discarded"),
+		(_, FileShape::KeptOfGone | FileShape::KeptOfTrashed) => {
+			deny("file.kept.restore.no-document")
+		}
+		_ => allow("file.kept.restore"),
 	}
 }
 
@@ -540,9 +637,28 @@ pub fn expected_inbox(c: &InboxCell) -> Expect {
 	}
 }
 
+/// `(file name, level)` of a mint scoped to a kept file, or to a document of no group.
+fn kept_mint(n: &str) -> Option<(&'static str, char)> {
+	Some(match n {
+		"scope-kept-cur-w@alice" | "scope-kept-cur-grantee-w@alice" | "ref-keptlink-w@alice" => {
+			("cur-kept-main", 'W')
+		}
+		"scope-kept-scoped-r@alice" => ("kept-crdt-d-active", 'R'),
+		"scope-kept-scoped-w@alice" => ("kept-crdt-d-active", 'W'),
+		"scope-kept-gone-scoped-w@alice" => ("keptofgone-crdt-d-active", 'W'),
+		"scope-kept-trashed-scoped-w@alice" => ("keptoftrashed-crdt-d-active", 'W'),
+		"scope-unrelated-scoped-r@alice" => ("tenant-crdt-p-active", 'R'),
+		_ => return None,
+	})
+}
+
 /// Expected outcome of a token-exchange cell, by its fixture name.
 pub fn expected_mint(c: &MintCell) -> Expect {
 	let n = c.name.as_str();
+	if kept_mint(n).is_some() {
+		// As asked: a write token for a kept file mints, and the routes refuse its writes.
+		return allow("mint.kept.as-asked");
+	}
 	match n {
 		// A hatted session mints only `file:` scopes, and the room gate still applies.
 		"scope-hatted@club" => return allow("mint.hat.scoped"),
@@ -623,7 +739,9 @@ pub fn check_mint_claims(c: &MintCell) -> Result<(), String> {
 	let n = c.name.as_str();
 	let root = canon_root(&c.host);
 	let lvl = |prefix: &str| n.strip_prefix(prefix).and_then(|r| r.chars().next());
-	let want = if let Some(l) = lvl("ref-sharelink-") {
+	let want = if let Some((file, l)) = kept_mint(n) {
+		Some(format!("file:{}:{l}", file_id(&c.host, file)))
+	} else if let Some(l) = lvl("ref-sharelink-") {
 		// An `'A'` ref is capped to `W`: no scope carries share management.
 		Some(format!("file:{root}:{}", if l == 'a' { 'W' } else { l.to_ascii_uppercase() }))
 	} else if let Some(l) = lvl("scope-owner-scoped-").or_else(|| lvl("scope-g-write-scoped-")) {
@@ -658,6 +776,7 @@ pub fn check_mint_claims(c: &MintCell) -> Result<(), String> {
 		"ref-once@alice" => Some("zqref-alice-once".to_owned()),
 		"ref-spent@alice" | "ref-spent-refresh-live@alice" => Some("zqref-alice-spent".to_owned()),
 		"ref-folderlink-r@alice" => Some("zqref-alice-folder".to_owned()),
+		"ref-keptlink-w@alice" => Some("zqref-alice-kept-w".to_owned()),
 		_ => n
 			.strip_prefix("ref-sharelink-")
 			.and_then(|r| r.split_once('@'))

@@ -48,6 +48,11 @@ error_codes! {
 	REF_EXPIRED = "E-REF-EXPIRED",
 	REF_USED = "E-REF-USED",
 	IDP_NOTPENDING = "E-IDP-NOTPENDING",
+	CRDT_INUSE = "E-CRDT-INUSE",
+	CRDT_CONVERTING = "E-CRDT-CONVERTING",
+	CRDT_REPLACED = "E-CRDT-REPLACED",
+	CRDT_NOTLOCKED = "E-CRDT-NOTLOCKED",
+	CRDT_CONVERTED = "E-CRDT-CONVERTED",
 	FILE_PROCESSING = "E-FILE-PROCESSING",
 	FILE_SOURCENOTFOUND = "E-FILE-SOURCENOTFOUND",
 	FILE_SOURCEFORBIDDEN = "E-FILE-SOURCEFORBIDDEN",
@@ -124,6 +129,16 @@ pub enum Error {
 	RefUsed,
 	/// 400 `E-IDP-NOTPENDING` - the identity is not in Pending status (already activated).
 	IdpNotPending,
+	/// 409 `E-CRDT-INUSE` - somebody else has the document open; `force` overrides it.
+	DocInUse,
+	/// 409 `E-CRDT-CONVERTING` - the document is being converted; `force` does not help.
+	DocConverting,
+	/// 409 `E-CRDT-REPLACED` - the client's content is from before a conversion; it must discard it.
+	DocReplaced,
+	/// 409 `E-CRDT-NOTLOCKED` - the conversion lock is not held (any more); lock and convert again.
+	DocNotLocked,
+	/// 409 `E-CRDT-CONVERTED` - the stored schema is already as high; nothing to do.
+	DocConverted,
 
 	/// 404 - settings registry has no entry for the requested key, or the
 	/// registered key has no default value and no override is configured.
@@ -320,6 +335,21 @@ impl Error {
 			Error::RefExpired => (StatusCode::GONE, codes::REF_EXPIRED, "Ref has expired".into()),
 			Error::RefUsed => {
 				(StatusCode::GONE, codes::REF_USED, "Ref has already been used".into())
+			}
+			Error::DocInUse => (StatusCode::CONFLICT, codes::CRDT_INUSE, "in use".into()),
+			Error::DocConverting => {
+				(StatusCode::CONFLICT, codes::CRDT_CONVERTING, "being converted".into())
+			}
+			Error::DocReplaced => {
+				(StatusCode::CONFLICT, codes::CRDT_REPLACED, "document replaced".into())
+			}
+			Error::DocNotLocked => (
+				StatusCode::CONFLICT,
+				codes::CRDT_NOTLOCKED,
+				"the document is not locked for this conversion".into(),
+			),
+			Error::DocConverted => {
+				(StatusCode::CONFLICT, codes::CRDT_CONVERTED, "already converted".into())
 			}
 			Error::IdpNotPending => (
 				StatusCode::BAD_REQUEST,

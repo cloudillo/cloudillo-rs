@@ -11,6 +11,8 @@
 //! - **vis**: every vis on `TenantOwned` / `Post` × anon, follower, connected, stranger.
 //! - **life**: Active / Trashed / Pending / Tombstoned rows × owner, moderator, grantee,
 //!   stranger, a scoped owner × metadata, `?fileId=`, `?parentId=` (+ `?status=` listings).
+//! - **kept**: kept files and the files embedded in their documents (alive, trashed, purged) ×
+//!   share levels, club roles, tokens scoped to a kept file and to an unrelated document.
 //!
 //! Every cell is judged by the oracle. The per-subject list / search / count requests stay
 //! full: one request each, joined locally against every level object.
@@ -71,6 +73,21 @@ const LIFE_SUBJECTS: [&str; 9] = [
 	"m-contributor@club.test",
 	"g-write@club.test",
 	"stranger@club.test",
+];
+/// Beside the shape layer's owner, stranger and `g-read`.
+const KEPT_SUBJECTS: [&str; 12] = [
+	"g-write@alice.test",
+	"g-admin@alice.test",
+	"owner-scoped-w@alice",
+	"kept-scoped-r@alice",
+	"kept-scoped-w@alice",
+	"kept-gone-scoped-w@alice",
+	"kept-trashed-scoped-w@alice",
+	"unrelated-scoped-r@alice",
+	"m-supporter@club.test",
+	"m-contributor@club.test",
+	"m-moderator@club.test",
+	"m-leader@club.test",
 ];
 
 /// Level objects on `host`: files (`file`) or actions.
@@ -158,7 +175,26 @@ pub fn file_layers(fx: &Fixture) -> Vec<(&'static str, Vec<Cell<'_>>)> {
 			}
 		}
 	}
-	vec![("subject", subject_l), ("shape", shape_l), ("vis", vis_l), ("life", life_l)]
+	let mut kept_l = Vec::new();
+	for n in KEPT_SUBJECTS {
+		let s = fx.subject(n);
+		for o in level_objs(fx, &s.host, true) {
+			let Obj::File(f) = o else { continue };
+			if (f.kept_for.is_some() || f.root_id.is_some())
+				&& matches!(f.spec.vis, Some('P') | None)
+			{
+				push_file(&mut kept_l, s, o);
+				kept_l.push((Op::File(FileOp::ById), s, o));
+			}
+		}
+	}
+	vec![
+		("subject", subject_l),
+		("shape", shape_l),
+		("vis", vis_l),
+		("life", life_l),
+		("kept", kept_l),
+	]
 }
 
 /// Action `GET` cells per layer `(name, cells)`.

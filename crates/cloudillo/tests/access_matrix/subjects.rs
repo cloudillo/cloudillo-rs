@@ -22,7 +22,7 @@ use crate::fixture::{
 	ADMIN, ALICE, CLUB, PASSWORD, RemoteId, Remotes, TRASH, Tenants, call, find_str, prof,
 	query_body, remote, req, sign,
 };
-use crate::objects::{ApiKeys, Obj, POST_SCOPE, canon_folder, canon_root};
+use crate::objects::{ApiKeys, Obj, POST_SCOPE, canon_folder, canon_root, file_id};
 
 pub struct Subject {
 	pub name: String,
@@ -545,6 +545,44 @@ pub async fn mint_subjects(
 			},
 		);
 	}
+	// Scoped to a kept original, as an app opens one: of the canonical doc root, of the purged and of
+	// the trashed document. Then to a document of no group.
+	for (name, file, lvl) in [
+		("kept-scoped-r@alice", "kept-crdt-d-active", 'R'),
+		("kept-scoped-w@alice", "kept-crdt-d-active", 'W'),
+		("kept-gone-scoped-w@alice", "keptofgone-crdt-d-active", 'W'),
+		("kept-trashed-scoped-w@alice", "keptoftrashed-crdt-d-active", 'W'),
+		("unrelated-scoped-r@alice", "tenant-crdt-p-active", 'R'),
+	] {
+		let scope = format!("file:{}:{lvl}", file_id(ALICE, file));
+		let uri = format!("/api/auth/access-token?scope={scope}");
+		let tok = m.post(&format!("scope-{name}"), ALICE, &uri, alice_owner.as_deref()).await;
+		let mut facts = owner_facts(ALICE, &[]);
+		facts.scope = Some(scope);
+		m.add(name, ALICE, tok, facts);
+	}
+	// Tokens with `W` on a kept original that curated rows may change: its owner's, an `Admin`
+	// grantee's, and a share link's, which carries the tenant's id_tag. Curated rows only.
+	let scope = format!("file:{}:W", file_id(ALICE, "cur-kept-main"));
+	let uri = format!("/api/auth/access-token?scope={scope}");
+	let tok = m.post("scope-kept-cur-w@alice", ALICE, &uri, alice_owner.as_deref()).await;
+	let mut facts = owner_facts(ALICE, &[]);
+	facts.scope = Some(scope.clone());
+	m.add("kept-cur-w@alice", ALICE, tok, facts);
+	let extra = format!("&scope={scope}");
+	let tok = m.proxy("scope-kept-cur-grantee-w@alice", ALICE, &r.g_admin, &extra).await;
+	let facts = SubjectFacts {
+		id_tag: Some(r.g_admin.id_tag.clone()),
+		kind: CredKind::Proxy,
+		scope: Some(scope.clone()),
+		..Default::default()
+	};
+	m.add("kept-cur-grantee-w@alice", ALICE, tok, facts);
+	let uri = "/api/auth/access-token?refId=zqref-alice-kept-w";
+	let tok = m.post("ref-keptlink-w@alice", ALICE, uri, None).await;
+	let facts =
+		SubjectFacts { kind: CredKind::ShareLink, scope: Some(scope), ..Default::default() };
+	m.add("keptlink-w@alice", ALICE, tok, facts);
 	// A share link on the canonical folder: reaches its descendants only.
 	let uri = "/api/auth/access-token?refId=zqref-alice-folder";
 	let tok = m.post("ref-folderlink-r@alice", ALICE, uri, None).await;
@@ -861,7 +899,7 @@ const UNUSED_SUBJECTS: [&str; 8] = [
 ];
 
 /// Level-layer representatives, one per subject equivalence class.
-pub const LEVEL_SUBJECTS: [&str; 32] = [
+pub const LEVEL_SUBJECTS: [&str; 37] = [
 	"anon@alice.test",
 	"owner@alice",
 	"stranger@alice.test",
@@ -881,6 +919,11 @@ pub const LEVEL_SUBJECTS: [&str; 32] = [
 	"owner-scoped-w@alice",
 	"g-write-scoped-r@alice",
 	"via-embed@alice",
+	"kept-scoped-r@alice",
+	"kept-scoped-w@alice",
+	"kept-gone-scoped-w@alice",
+	"kept-trashed-scoped-w@alice",
+	"unrelated-scoped-r@alice",
 	"anon@club.test",
 	"owner@club",
 	"stranger@club.test",

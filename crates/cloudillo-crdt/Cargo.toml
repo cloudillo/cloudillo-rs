@@ -23,12 +23,13 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tracing = "0.1"
 
-# CRDT (exclusive to this crate)
+# CRDT
 yrs = "0.28"
 
 [dev-dependencies]
 cloudillo-crdt-adapter-redb = { workspace = true }
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 [lints]
 workspace = true

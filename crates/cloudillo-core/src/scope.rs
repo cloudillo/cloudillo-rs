@@ -187,6 +187,8 @@ mod tests {
 		assert!(scope_permits(s, &Method::GET, "/ws/crdt/f1~abc"));
 		// The large-update side channel of `/ws/crdt`.
 		assert!(scope_permits(s, &Method::POST, "/api/files/f1~abc/crdt-update"));
+		// Converting the document by swap; undoing it is refused by the handler.
+		assert!(scope_permits(s, &Method::POST, "/api/files/f1~abc/convert"));
 		assert!(scope_permits(s, &Method::GET, "/ws/file-changes"));
 		// Prefixes, not path stems: the bare collections are not on the file surface.
 		assert!(!scope_permits(s, &Method::POST, "/api/uploads"));

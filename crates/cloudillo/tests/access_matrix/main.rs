@@ -27,13 +27,14 @@ mod ws_real;
 use axum::body::Body;
 use axum::http::{Method, StatusCode};
 
-use cloudillo::meta_adapter::{ProfileConnectionStatus, ProfileStatus, ProfileType};
+use cloudillo::meta_adapter::{FileStatus, ProfileConnectionStatus, ProfileStatus, ProfileType};
 use cloudillo::settings::SettingValue;
 use cloudillo::types::Patch;
 
 use fixture::{
 	ALICE, CLUB, Fixture, PASSWORD, TRASH, call, find_str, fixture, post_q, prof, remote, req,
 };
+use objects::{FileLife, Obj};
 use ops::{Actual, InboxCell, Op, all_ops, bearer, classify_mint};
 use oracle::{check_mint_claims, expected_inbox, expected_mint};
 use report::{Mismatch, Report};
@@ -59,6 +60,8 @@ async fn smoke(fx: &Fixture) {
 			"ref-sharelink-",
 			"scope-owner-scoped-",
 			"scope-g-write-scoped-",
+			"scope-kept-",
+			"scope-unrelated-",
 		]
 		.iter()
 		.any(|p| n.starts_with(p))
@@ -72,6 +75,25 @@ async fn smoke(fx: &Fixture) {
 		.map(|c| format!("{} {} → {}", c.name, c.req_desc, c.status))
 		.collect();
 	assert!(failed.is_empty(), "legit mints without a token:\n{}", failed.join("\n"));
+
+	// The purge of a converted document left its embedded files to the original kept for it.
+	let mut orphans = 0;
+	for o in &fx.objs {
+		let Obj::File(f) = o else { continue };
+		if f.root_life != Some(FileLife::Tombstoned) {
+			continue;
+		}
+		orphans += 1;
+		let status = async |id: &str| {
+			let file = fx.app.meta_adapter.read_file(f.tn_id, id).await.unwrap();
+			file.map(|v| v.status)
+		};
+		let alive = status(&f.entry_id).await;
+		assert!(matches!(alive, Some(FileStatus::Active)), "{}: {alive:?}", f.file_id);
+		let root = status(f.root_id.as_ref().unwrap()).await;
+		assert!(matches!(root, None | Some(FileStatus::Deleted)), "{}: {root:?}", f.file_id);
+	}
+	assert_eq!(orphans, 4, "public and Direct orphans on both tenants");
 }
 
 /// Other layers write into the shared tenants (inbox deliveries, curated POST/DELETE cells);
@@ -5488,7 +5510,7 @@ async fn seed_reference(
 	file_tp: &str,
 	placer: &str,
 ) -> Box<str> {
-	use cloudillo::meta_adapter::{CreateFile, FileStatus};
+	use cloudillo::meta_adapter::CreateFile;
 	let s = fx.subject(placer);
 	let placer_tag = s.facts.id_tag.clone().expect("placer id_tag");
 	fx.app
@@ -5968,6 +5990,79 @@ async fn room_doc_meta_joins_its_drive() {
 	}
 	let gone = meta.read_file(club, &meta_id).await.unwrap();
 	assert!(gone.is_none(), "the meta part outlived its doc: {gone:?}");
+}
+
+/// A BLOB placed twice is an ambiguous root for the files embedded in it. They are still listed
+/// and read through one placement, until every placement is in the trash.
+#[tokio::test]
+async fn embedded_file_of_a_blob_placed_twice() {
+	use cloudillo::meta_adapter::CreateFile;
+	let _g = FIXTURE_LOCK.write().await;
+	let fx = setup().await;
+	let alice = fx.tenants.alice.tn_id;
+	let meta = &fx.app.meta_adapter;
+	let null = serde_json::Value::Null;
+	let content = "f1~zqm-twice";
+	let top = seed_blob(fx, alice, "twice", "zqm-twice-a", None, None, None).await;
+	let mut folders = Vec::new();
+	let mut entries = Vec::new();
+	for i in 0..2 {
+		let folder = owner_creates(fx, "FLDR", &format!("zqm-twice-dir-{i}"), None).await;
+		let opts = CreateFile {
+			file_name: format!("zqm-twice-{i}").into(),
+			parent_id: Some(folder.as_str().into()),
+			..Default::default()
+		};
+		entries.push(meta.create_entry_for_content(alice, content, opts).await.unwrap());
+		folders.push(folder);
+	}
+	let child = seed_part(
+		fx,
+		alice,
+		"b1~zqm-twice-c",
+		Some(content),
+		None,
+		"zqm-twice-c",
+		"f1~zqm-twice-c",
+	)
+	.await;
+	let token = link_token(fx, alice, ALICE, "zqref-twice", &entries[1], 'R').await;
+	let list = async |token: Option<&str>, uri: &str| {
+		let (st, b) = call(&fx.api, req(ALICE, Method::GET, uri, token, Body::empty())).await;
+		assert_eq!(st, StatusCode::OK, "{uri}: {b}");
+		let rows = b["data"].as_array().expect("rows").iter();
+		rows.map(|r| r["id"].as_str().expect("id").to_owned()).collect::<Vec<_>>()
+	};
+	let child_uri = format!("/api/files/{child}/metadata");
+	let reads = async |token: Option<&str>| {
+		call(&fx.api, req(ALICE, Method::GET, &child_uri, token, Body::empty())).await
+	};
+	let by_root = format!("/api/files?rootId={content}");
+	let stranger = bearer(fx.subject("stranger@alice.test"));
+
+	let ids = list(Some(&token), "/api/files").await;
+	for id in [&entries[1], &child] {
+		assert!(ids.iter().any(|i| **i == **id), "{id} is not listed: {ids:?}");
+	}
+	let (st, b) = reads(Some(&token)).await;
+	assert_eq!(st, StatusCode::OK, "the child, directly: {b}");
+	assert!(!list(stranger, &by_root).await.contains(&child.to_string()), "a stranger lists it");
+	assert!(!reads(stranger).await.0.is_success(), "a stranger reads it");
+
+	// The entries in a trashed folder stay active themselves, so the root stays ambiguous.
+	let view = meta.read_file(alice, &child).await.unwrap().expect("child");
+	for (id, trashed) in [(&*top, false), (&*folders[0], false), (&*folders[1], true)] {
+		let uri = format!("/api/files/{id}");
+		let (st, b) = send_as(fx, "owner@alice", Method::DELETE, uri, null.clone()).await;
+		assert!(st.is_success(), "trash {id}: {st} {b}");
+		let in_trash = cloudillo_core::file_access::in_trash(&fx.app, alice, &view).await.unwrap();
+		assert_eq!(in_trash, trashed, "after trashing {id}");
+		for uri in ["/api/files", &by_root] {
+			let ids = list(Some(&token), uri).await;
+			assert_eq!(!ids.contains(&child.to_string()), trashed, "{uri} after {id}: {ids:?}");
+		}
+		assert_eq!(!reads(Some(&token)).await.0.is_success(), trashed, "read after {id}");
+	}
 }
 
 /// Two entries of one BLOB share it with the same remote user. FSHR is keyed by content, so

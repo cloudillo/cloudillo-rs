@@ -432,35 +432,108 @@ async fn manages_lifecycle_unscoped(
 				&& channel_admits(app, tn_id, file.channel, ctx).await))
 }
 
+/// `PermissionDenied` unless the caller may convert the document `file` to a new layout, or
+/// restore its original: the tenant itself, the owner of the file, or a community leader who can
+/// enter its room. Moderators, contributors and share grantees, `Admin` ones included, may not,
+/// and nobody on a mirrored row.
+///
+/// Decides by the holder and ignores the scope, since apps convert with a `file:X:W` token. The
+/// caller also checks write access, which limits such a token to its file. The kept original is
+/// then created outside that scope; acceptable, as the holder could create it anyway.
+pub async fn require_can_convert(
+	app: &App,
+	tn_id: TnId,
+	file: &FileView,
+	ctx: &FileAccessCtx<'_>,
+) -> ClResult<()> {
+	let file = FileRef::from_view(file, ctx.tenant_id_tag);
+	let allowed = ctx.names_holder
+		&& file.upstream_id_tag.is_none()
+		&& (ctx.user_id_tag == ctx.tenant_id_tag
+			|| ctx.user_id_tag == file.owner_id_tag
+			|| (crate::roles::is_leader(ctx.user_roles)
+				&& channel_admits(app, tn_id, file.channel, ctx).await));
+	if allowed { Ok(()) } else { Err(Error::PermissionDenied) }
+}
+
+/// The gate for showing `file` to more people: publishing it, linking to it, sharing it to a file
+/// or a link, editing such a link or share, or moving it into a folder or another drive. Only the
+/// original of a converted document (`FileView::kept_for`) is restricted, to those who may
+/// convert it.
+///
+/// Accepted: access inherited from the original's folder or embedding document still applies, and
+/// shares to a user stay open to every share manager.
+pub async fn require_can_expose(
+	app: &App,
+	tn_id: TnId,
+	file: &FileView,
+	auth: &AuthCtx,
+	tenant_id_tag: &str,
+) -> ClResult<()> {
+	if file.kept_for.is_none() {
+		return Ok(());
+	}
+	let ctx = FileAccessCtx::from_auth(Some(auth), tenant_id_tag);
+	require_can_convert(app, tn_id, file, &ctx).await
+}
+
 /// Whether `view` sits in the trash: trashed itself, a document-tree child of a trashed root, or
 /// a descendant of a trashed folder. Soft delete moves only the root row, so the ancestors decide.
+/// A child whose document is gone, and which only a file kept for that document
+/// (`FileView::kept_for`) still keeps alive, counts as trashed too.
+///
+/// `root_id` is a content id, and the same BLOB can be placed several times, so it may name
+/// several live entries. Then the child is in the trash only if all of them in its own drive are.
+///
+/// Knows no caller: who may read such a child through a kept file is up to [`check_lifecycle`].
 pub async fn in_trash(app: &App, tn_id: TnId, view: &FileView) -> ClResult<bool> {
-	use meta_adapter::TRASH_PARENT_ID;
-	if view.parent_id.as_deref() == Some(TRASH_PARENT_ID) {
+	if view.parent_id.as_deref() == Some(meta_adapter::TRASH_PARENT_ID) {
 		return Ok(true);
 	}
-	// A tree child stands behind its root; the root's own ancestry decides from there.
-	let root;
-	let view = match view.root_id.as_deref() {
-		Some(root_id) => {
-			root = app.meta_adapter.read_file(tn_id, root_id).await?;
-			let Some(root) = root.as_ref() else { return Ok(false) };
-			if root.parent_id.as_deref() == Some(TRASH_PARENT_ID) {
-				return Ok(true);
-			}
-			root
-		}
-		None => view,
+	let Some(root_id) = view.root_id.as_deref() else {
+		return placed_in_trash(app, tn_id, view).await;
 	};
+	// A tree child stands behind its root; the root's own ancestry decides from there.
+	let root = match app.meta_adapter.read_file(tn_id, root_id).await {
+		Err(Error::Conflict(_)) => {
+			let mut roots = app.meta_adapter.list_content_entries(tn_id, root_id).await?;
+			roots.retain(|root| root.channel == view.channel);
+			for root in &roots {
+				if !placed_in_trash(app, tn_id, root).await? {
+					return Ok(false);
+				}
+			}
+			return Ok(!roots.is_empty());
+		}
+		root => root?,
+	};
+	match root {
+		Some(root) if !matches!(root.status, meta_adapter::FileStatus::Deleted) => {
+			placed_in_trash(app, tn_id, &root).await
+		}
+		_ => app.meta_adapter.has_kept_files(tn_id, root_id).await,
+	}
+}
+
+/// Whether `view` is trashed itself or a descendant of a trashed folder, by `parent_id` alone.
+async fn placed_in_trash(app: &App, tn_id: TnId, view: &FileView) -> ClResult<bool> {
+	use meta_adapter::TRASH_PARENT_ID;
 	let Some(parent_id) = view.parent_id.as_deref() else { return Ok(false) };
+	if parent_id == TRASH_PARENT_ID {
+		return Ok(true);
+	}
 	let cache = app.ext::<DirCache>()?;
 	is_descendant_of(&app.meta_adapter, cache, tn_id, parent_id, TRASH_PARENT_ID).await
 }
 
 /// The lifecycle gate every file read and write passes: a tombstone exists for nobody, a trashed
-/// row (see [`in_trash`]) only for those who [`can_manage_lifecycle`], a pending upload only for
-/// its real owner. `names_holder` is [`AuthCtx::names_holder`]: a share-link token's `id_tag` is
-/// the tenant's, so it never owns a pending upload. Everything else is `NotFound`.
+/// row (see [`in_trash`]) only for those who [`can_manage_lifecycle`]. A file embedded in a trashed
+/// or missing document exists also for a token scoped to a live file kept for that document
+/// ([`kept_root`]), unless it was trashed itself; an unscoped role or share does not reach it. A
+/// pending upload exists only for its real owner ([`FileAccessCtx::names_holder`]: a share-link
+/// token's `id_tag` is the tenant's, so it never owns one). Everything else is `NotFound`.
+///
+/// Returns the caller's level on the row: `level`, at most `Read` through a kept file.
 pub async fn check_lifecycle(
 	app: &App,
 	tn_id: TnId,
@@ -468,23 +541,30 @@ pub async fn check_lifecycle(
 	file: &FileRef<'_>,
 	ctx: &FileAccessCtx<'_>,
 	level: AccessLevel,
-	names_holder: bool,
-) -> ClResult<()> {
+) -> ClResult<AccessLevel> {
 	use meta_adapter::FileStatus;
 	if matches!(view.status, FileStatus::Deleted) {
 		return Err(Error::NotFound);
 	}
 	if matches!(view.status, FileStatus::Pending)
-		&& (!names_holder || file.owner_id_tag != ctx.user_id_tag)
+		&& (!ctx.names_holder || file.owner_id_tag != ctx.user_id_tag)
 	{
 		return Err(Error::NotFound);
 	}
-	if !can_manage_lifecycle(app, tn_id, file, ctx, level).await
-		&& in_trash(app, tn_id, view).await?
-	{
-		return Err(Error::NotFound);
+	if can_manage_lifecycle(app, tn_id, file, ctx, level).await {
+		return Ok(level);
 	}
-	Ok(())
+	if !in_trash(app, tn_id, view).await? {
+		return Ok(level);
+	}
+	if view.parent_id.as_deref() != Some(meta_adapter::TRASH_PARENT_ID)
+		&& view.root_id.is_some()
+		&& let Some(set) = ctx.scope.and_then(ScopeSet::parse)
+		&& kept_root(&live_roots(app, tn_id, &set).await?, file).is_some()
+	{
+		return Ok(level.min(AccessLevel::Read));
+	}
+	Err(Error::NotFound)
 }
 
 /// Whether a resolved root is live: active and not in the trash.
@@ -535,18 +615,38 @@ pub async fn resolved_roots(
 }
 
 /// The root that names `file` itself, else the root whose document tree `file` is a child of
-/// (depth-1: `root_id` always points to a top-level file), in that root's own drive — another
-/// drive's placement of a tree part is not under it.
+/// (depth-1: `root_id` always points to a top-level file), else the [`kept_root`] of that
+/// document, at most at `Read`. In this order, so a token for a document and its original has the
+/// document's level. A tree reaches only its root's own drive — another drive's placement of a
+/// tree part is not under it.
 fn naming_root<'r>(
 	roots: &'r [(FileView, AccessLevel)],
 	file: &FileRef<'_>,
-) -> Option<&'r (FileView, AccessLevel)> {
-	roots.iter().find(|(r, _)| *r.entry_id == *file.entry_id).or_else(|| {
+) -> Option<(&'r FileView, AccessLevel)> {
+	let named = roots.iter().find(|(r, _)| *r.entry_id == *file.entry_id).or_else(|| {
 		roots.iter().find(|(r, _)| {
 			file.root_id.is_some_and(|id| Some(id) == r.file_id.as_deref())
 				&& file.channel == r.channel.as_deref()
 		})
-	})
+	});
+	match named {
+		Some((root, level)) => Some((root, *level)),
+		None => kept_root(roots, file).map(|(root, level)| (root, level.min(AccessLevel::Read))),
+	}
+}
+
+/// The root kept for the document `file` is embedded in (`FileView::kept_for`), in `file`'s drive.
+fn kept_root<'r>(
+	roots: &'r [(FileView, AccessLevel)],
+	file: &FileRef<'_>,
+) -> Option<(&'r FileView, AccessLevel)> {
+	let root_id = file.root_id?;
+	roots
+		.iter()
+		.find(|(r, _)| {
+			r.kept_for.as_deref() == Some(root_id) && file.channel == r.channel.as_deref()
+		})
+		.map(|(root, level)| (root, *level))
 }
 
 /// The first `pick` hit walking up `id`'s parent chain (`id` itself first when `or_self`): with a
@@ -599,11 +699,11 @@ pub async fn nearest_folder_root<'r>(
 
 /// The most specific entry of `set` for `file`, over the live file roots ([`live_root`]).
 ///
-/// 1. A file root: one that names `file` itself or whose document tree it is in
-///    ([`naming_root`]); else the higher of a root linking `file` by an `'F'` share entry, capped
-///    at the link (the best link among several), and the folder holding `file` — the deepest,
-///    i.e. the first met walking up from `file` ([`nearest_folder_root`]). A tie goes to the
-///    folder.
+/// 1. A file root: one that names `file` itself or whose document tree it is in, read-only through
+///    a file kept for the document ([`naming_root`]); else the higher of a root linking `file` by
+///    an `'F'` share entry, capped at the link (the best link among several), and the folder
+///    holding `file` — the deepest, i.e. the first met walking up from `file`
+///    ([`nearest_folder_root`]). A tie goes to the folder.
 /// 2. Otherwise the drive entry holding `file`'s drive, a specific drive before `*`.
 pub async fn scope_resolve(
 	app: &App,
@@ -632,8 +732,8 @@ pub async fn scope_match(
 		root: root.clone(),
 		level: *level,
 	};
-	if let Some(root) = naming_root(roots, file) {
-		return Ok(matched(root));
+	if let Some((root, level)) = naming_root(roots, file) {
+		return Ok(ScopeMatch::Root { root: root.clone(), level });
 	}
 	// Cross-document link: an `'F'` share entry with resource = target (`entry_id`) and
 	// subject = the scoped container — the order `share::post_share` writes. A lookup error is
@@ -1223,7 +1323,7 @@ pub async fn admitted(
 		let view = entries.pop().ok_or(Error::NotFound)?;
 		let level = entry_level(app, tn_id, &view, ctx, via_action, None, false).await;
 		let file = FileRef::from_view(&view, ctx.tenant_id_tag);
-		check_lifecycle(app, tn_id, &view, &file, ctx, level, ctx.names_holder).await?;
+		let level = check_lifecycle(app, tn_id, &view, &file, ctx, level).await?;
 		return Ok(vec![(view, level)]);
 	}
 	// A key with a drive entry looks its direct shares up like the unscoped subject it narrows
@@ -1246,11 +1346,13 @@ pub async fn admitted(
 			.map(|(_, perm)| AccessLevel::from_perm_char(*perm));
 		let level = entry_level(app, tn_id, &view, ctx, via_action, inherited, true).await;
 		let file = FileRef::from_view(&view, ctx.tenant_id_tag);
-		match check_lifecycle(app, tn_id, &view, &file, ctx, level, ctx.names_holder).await {
-			Ok(()) => visible = true,
+		let checked = check_lifecycle(app, tn_id, &view, &file, ctx, level);
+		let level = match checked.await {
+			Ok(level) => level,
 			Err(Error::NotFound) => continue,
 			Err(e) => return Err(e),
-		}
+		};
+		visible = true;
 		if level != AccessLevel::None {
 			out.push((view, level));
 		}
@@ -1511,7 +1613,7 @@ pub enum ScopeCheck {
 /// or `ScopeCheck::Denied` when the file is outside scope.
 ///
 /// Each `file:` root names an entry; it is resolved like `read_file` and matched against
-/// `file`'s `entry_id`, or against its `root_id` by the root's content `file_id`
+/// `file`'s `entry_id`, or against its `root_id` by the root's content `file_id` or `kept_for`
 /// ([`naming_root`]; no folder subtree, no links). Otherwise [`drive_level`]: any entry in a
 /// listed drive (the caller's access check narrowed it). `apkg:` and `rfile:` grant nothing here.
 pub async fn check_scope_allows_file(
@@ -1526,7 +1628,7 @@ pub async fn check_scope_allows_file(
 	let Some(set) = ScopeSet::parse(scope_str) else { return ScopeCheck::Denied };
 	let roots = resolved_roots(meta, tn_id, &set).await;
 	if let Some((_, level)) = naming_root(&roots, &FileRef::from_view(file, tenant_id_tag)) {
-		return ScopeCheck::Allowed(*level);
+		return ScopeCheck::Allowed(level);
 	}
 	match drive_level(&set, file.channel.as_deref(), tenant_id_tag) {
 		Some(level) => ScopeCheck::Allowed(level),

@@ -17,7 +17,7 @@ use cloudillo::websocket::WsKind;
 use serde_json::{Value, json};
 
 use crate::fixture::{ALICE, CLUB, Fixture, RemoteId, call, find_str, req, sign};
-use crate::objects::{ActionLife, ActionObj, ActionShape, FileObj, Issuer, Obj};
+use crate::objects::{ActionLife, ActionObj, ActionShape, FileKind, FileObj, Issuer, Obj};
 use crate::subjects::{Cred, MintCell, Relation, Subject};
 
 /// Marker in every seeded object's content; also the search query.
@@ -353,6 +353,16 @@ fn file_req(op: FileOp, f: &FileObj) -> (Method, String, Body) {
 	// Mutations address a placement: entry id only (a content id is refused).
 	let wbase = format!("/api/files/{}", f.entry_id);
 	let post = |uri: String| (Method::POST, uri, j(json!({})));
+	// No sense on a document: it has no stored variant (`Get`, `Variant`: an empty id) and is no
+	// container (`Content`); the creates name the object as a *folder* (an upload into a document
+	// goes by `rootId`); only a reference has an upstream to `Refresh` from. `Descriptor` stays: an
+	// empty one is a valid answer.
+	let senseless = match op {
+		F::Get | F::Variant | F::Content | F::CreateBlob | F::CreateCrdt | F::CreateRtdb => true,
+		F::Refresh => f.upstream_tag.is_none(),
+		_ => false,
+	};
+	assert!(f.spec.kind == FileKind::Blob || !senseless, "{op:?} on document {}", f.spec.name);
 	match op {
 		F::List | F::ByStatus(_) => panic!("{op:?} is a listing op: use list_presence"),
 		F::ById => (Method::GET, format!("/api/files?contentId={}", f.file_id), Body::empty()),

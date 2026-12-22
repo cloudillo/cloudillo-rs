@@ -13,12 +13,12 @@ use serde_json::{Value, json};
 
 use crate::fixture::{Fixture, call, req};
 use crate::levels::{Cell as OracleCell, run_cells};
-use crate::objects::Obj;
+use crate::objects::{FileObj, Obj};
 use crate::ops::{
 	ActionOp, Actual, FileOp, MARK, Op, bearer, classify, count_actions, list_paged, list_presence,
 	obj_key, status_class,
 };
-use crate::oracle::{Outcome, expected};
+use crate::oracle::{Outcome, expected, expected_expose, expected_restore_original};
 use crate::report::{Mismatch, Report};
 use crate::subjects::Subject;
 
@@ -121,7 +121,7 @@ pub enum Route {
 	/// `GET {uri}`: Allow / Deny.
 	Get(&'static str),
 	/// `{method} {uri}` with a JSON body (`""` = none): Allow / Deny. `{obj}` in either is the
-	/// row object's key.
+	/// row object's key; more placeholders in [`request`].
 	Call(&'static str, &'static str, &'static str),
 }
 use Route::*;
@@ -783,6 +783,13 @@ pub const FC: &[Row] = &[
 ];
 /// The large CRDT update side channel; an empty body, as every refusal comes before the read.
 const CRDT_UPDATE: Route = Call("POST", "/api/files/{obj}/crdt-update", "");
+/// Convert a document by swap, by a caller that holds no conversion lock: 409 at best.
+const CONVERT: Route =
+	Call("POST", "/api/files/{obj}/convert?mode=write&convert=zqm-nonce-curated", "");
+/// Undo a conversion. The fixture's kept files have no document content, so nobody who may restore
+/// one does it here: those rows aim at a file that is no kept original (400) or whose document is
+/// not there (404). The successful restore is in `ws_real.rs` (`crdt_convert_*`).
+const RESTORE_ORIGINAL: Route = Call("POST", "/api/files/{entry}/restore-original", "{}");
 const FOLDER_CHILD: &str = "folderchild-blob-d-active@alice";
 /// club's open-room file (`open-contrib`, floor contributor).
 const OPEN_FILE: &str = "cur-chan-open-contrib-file@club";
@@ -1828,8 +1835,8 @@ const FILE_META: Route = Call("GET", "/api/files/{obj}/metadata", "");
 /// Management routes: admin, settings writes, profile writes and settings, tags, doc formats,
 /// the `require_leader` and `require_tenant_self` groups, session helpers, IdP, file shares and
 /// refs. Allow rows run in table order, so a write precedes the delete that clears it.
-/// Ids are grouped by topic, not number. Next free id: MG-1132 (bump when adding; the
-/// [`GRIDS`] route tables such as `OWNER_CRED_ROUTES` draw from the same sequence).
+/// Ids are grouped by topic, not number. Next free id: MG-1222 (bump when adding; the
+/// [`GRIDS`] and [`EXPOSE`] route tables such as `OWNER_CRED_ROUTES` draw from the same sequence).
 pub const MG: &[Row] = &[
 	// `/api/admin/*`: SADM only.
 	("MG-01", "owner-sadm@admin", "", ADMIN_TENANTS, "Allow"),
@@ -2909,6 +2916,90 @@ pub const MG: &[Row] = &[
 	("MG-916", "g_comment@alice", "tenant-crdt-d-active@alice", CRDT_UPDATE, "Deny"),
 	// The fixture has no write-scoped `file:` API key (only `apikey-file@alice`,
 	// `file:<alice root>:R`): MG-911 (read key) plus MG-910 (write-scoped token) cover it.
+	// `POST /api/files/{id}/convert`: the tenant, the file's owner and a leader, with a token
+	// scoped to the doc too, get as far as the missing lock (409). Other writers may not convert.
+	("MG-1132", "owner@alice", "tenant-crdt-d-active@alice", CONVERT, "409"),
+	("MG-1133", "g_write@alice", "tenant-crdt-d-active@alice", CONVERT, "Deny"),
+	("MG-1134", "m_contributor@club", "tenant-crdt-d-active@club", CONVERT, "Deny"),
+	("MG-1135", "owner-scoped-w@alice", "tenant-crdt-d-active@alice", CONVERT, "409"),
+	("MG-1136", "stranger@alice", "tenant-crdt-d-active@alice", CONVERT, "Deny"),
+	("MG-1137", "follower@alice", "tenant-crdt-d-active@alice", CONVERT, "Deny"),
+	("MG-1140", "sharelink-w@alice", "root@alice", CONVERT, "Deny"),
+	("MG-1141", "idp-ident@alice", "tenant-crdt-d-active@alice", CONVERT, "Deny"),
+	("MG-1142", "apikey-dav@alice", "tenant-crdt-d-active@alice", CONVERT, "Deny"),
+	("MG-1143", "anon@alice", "tenant-crdt-d-active@alice", CONVERT, "Deny"),
+	("MG-1156", "g_admin@alice", "tenant-crdt-d-active@alice", CONVERT, "Deny"),
+	("MG-1157", "m_moderator@club", "tenant-crdt-d-active@club", CONVERT, "Deny"),
+	("MG-1160", "g-write-scoped-w@alice", "tenant-crdt-d-active@alice", CONVERT, "Deny"),
+	("MG-1161", "owner@alice", "tenant-crdt-d-active@club", CONVERT, "Deny"),
+	("MG-1162", "m_leader@club", "tenant-crdt-d-active@club", CONVERT, "409"),
+	("MG-1163", "owner-scoped-w@alice", "tenant-crdt-p-active@alice", CONVERT, "Deny"),
+	// The owner's keys scoped to a folder or a drive: only inside it. No row for a read-only drive
+	// key: both have `W`.
+	("MG-1207", "device@alice", "tenant-crdt-d-active@alice", CONVERT, "Deny"),
+	("MG-1208", "drive-main@alice", "tenant-crdt-d-active@alice", CONVERT, "409"),
+	("MG-1209", "drive-main@alice", CF_CRDT, CONVERT, "Deny"),
+	("MG-1210", "drive-room@alice", "tenant-crdt-d-active@alice", CONVERT, "Deny"),
+	("MG-1211", "drive-room@alice", CF_CRDT, CONVERT, "409"),
+	// No CRDT document.
+	("MG-1176", "owner@alice", "tenant-blob-d-active@alice", CONVERT, "400"),
+	// A leader off the room's roster, and the recipient of a mirrored row. A placed row has no
+	// CRDT object here: `ws_real::crdt_convert_mirrored_row`.
+	("MG-1172", "m_leader@club", CW_CRDT, CONVERT, "Deny"),
+	("MG-1173", "owner@alice", "mirroredfshr-crdt-p-active@alice", CONVERT, "Deny"),
+	// `POST /api/files/{id}/restore-original`: the same people, unscoped only; the file is no kept
+	// original (400).
+	("MG-1144", "owner@alice", "tenant-crdt-d-active@alice", RESTORE_ORIGINAL, "400"),
+	("MG-1145", "g_write@alice", "tenant-crdt-d-active@alice", RESTORE_ORIGINAL, "Deny"),
+	("MG-1146", "m_contributor@club", "tenant-crdt-d-active@club", RESTORE_ORIGINAL, "Deny"),
+	("MG-1147", "owner-scoped-w@alice", "tenant-crdt-d-active@alice", RESTORE_ORIGINAL, "Deny"),
+	("MG-1148", "stranger@alice", "tenant-crdt-d-active@alice", RESTORE_ORIGINAL, "Deny"),
+	("MG-1149", "follower@alice", "tenant-crdt-d-active@alice", RESTORE_ORIGINAL, "Deny"),
+	("MG-1152", "sharelink-w@alice", "root@alice", RESTORE_ORIGINAL, "Deny"),
+	("MG-1153", "idp-ident@alice", "tenant-crdt-d-active@alice", RESTORE_ORIGINAL, "Deny"),
+	("MG-1154", "apikey-dav@alice", "tenant-crdt-d-active@alice", RESTORE_ORIGINAL, "Deny"),
+	("MG-1155", "anon@alice", "tenant-crdt-d-active@alice", RESTORE_ORIGINAL, "Deny"),
+	("MG-1164", "g_admin@alice", "tenant-crdt-d-active@alice", RESTORE_ORIGINAL, "Deny"),
+	("MG-1165", "m_moderator@club", "tenant-crdt-d-active@club", RESTORE_ORIGINAL, "Deny"),
+	("MG-1168", "g-write-scoped-w@alice", "tenant-crdt-d-active@alice", RESTORE_ORIGINAL, "Deny"),
+	("MG-1169", "owner@alice", "tenant-crdt-d-active@club", RESTORE_ORIGINAL, "Deny"),
+	("MG-1170", "m_leader@club", "tenant-crdt-d-active@club", RESTORE_ORIGINAL, "400"),
+	("MG-1174", "m_leader@club", CW_CRDT, RESTORE_ORIGINAL, "Deny"),
+	("MG-1175", "owner@alice", "mirroredfshr-crdt-p-active@alice", RESTORE_ORIGINAL, "Deny"),
+	("MG-1213", "drive-main@alice", "tenant-crdt-d-active@alice", RESTORE_ORIGINAL, "Deny"),
+	// "Show originals" keeps the gates of every listing. Here and not among the FC rows: an
+	// allowed row of `EXPOSE` publishes this file, and it runs after these.
+	("MG-1217", "owner@alice", KEPT_ALICE, FileListQ("kept=true"), "Present"),
+	("MG-1218", "stranger@alice", KEPT_ALICE, FileListQ("kept=true"), "Absent"),
+	("MG-1219", "follower@alice", KEPT_ALICE, FileListQ("kept=true"), "Absent"),
+	("MG-1220", "sharelink-r@alice", KEPT_ALICE, FileListQ("kept=true"), "Absent"),
+	// A grantee, but not on this file.
+	("MG-1221", "g_folder@alice", KEPT_ALICE, FileListQ("kept=true"), "Absent"),
+	// A kept original and the routes that could show it to more people: those the rule on kept
+	// files decides are in `EXPOSE`. A share to a user stays open to every share manager.
+	("MG-1191", "g_admin@alice", KEPT_ALICE, Call("POST", SHARES_OBJ, SHARE_U), "Allow"),
+	("MG-1192", "m_leader@club", KEPT_CLUB, Call("POST", SHARES_OBJ, SHARE_U), "Allow"),
+	("MG-1193", "g_write@alice", KEPT_ALICE, Call("POST", SHARES_OBJ, SHARE_U), "Deny"),
+	("MG-1194", "m_moderator@club", KEPT_CLUB, Call("POST", SHARES_OBJ, SHARE_U), "Deny"),
+	// A token scoped to the kept file itself. It aims at a level object, so no row publishes it:
+	// a wrongly allowed one would change what the level layers see.
+	("MG-1195", "kept-scoped-w@alice", KEPT_LEVEL, REF_SHARE_OBJ, "Deny"),
+	("MG-1196", "kept-scoped-w@alice", KEPT_LEVEL, KEPT_SHARE_FILE, "Deny"),
+	("MG-1197", "kept-scoped-w@alice", KEPT_LEVEL, MOVE_TO_FOLDER, "Deny"),
+	// Signed by the server only (AC-71, AC-72).
+	("MG-1198", "owner@alice", KEPT_ALICE, FSHR_ALICE, "Deny"),
+	// Only a BLOB attaches to an action, and an attachment gets the action's audience.
+	("MG-1199", "owner@alice", KEPT_ALICE, ATTACH_OBJ, "400"),
+	("MG-1200", "m_contributor@club", KEPT_CLUB, ATTACH_OBJ, "400"),
+	// No second placement of the tenant's own content.
+	("MG-1201", "owner@alice", KEPT_ALICE, PIN_OWN, "Deny"),
+	// A site is the leaders' alone. A mount serves a container published apart, not the document,
+	// so a leader's mount shows nothing of it.
+	("MG-1202", "m_moderator@club", KEPT_CLUB, SITE_MOUNT_OBJ, "Deny"),
+	("MG-1203", "g_admin@alice", KEPT_ALICE, SITE_MOUNT_OBJ, "Deny"),
+	// Uploads into a kept file, its owner's too.
+	("MG-1204", "owner@alice", KEPT_ALICE, PART_UNDER_OBJ, "Deny"),
+	("MG-1205", "m_leader@club", KEPT_CLUB, PART_UNDER_OBJ, "Deny"),
 	// Audit and TOTP: the account reads its own; SADM reads all through the admin routes;
 	// a community leader is not the account (MG-496..506 deny the rest).
 	("MG-507", "owner@alice", "", Get("/api/auth/audit"), "Allow"),
@@ -4253,7 +4344,236 @@ const AB_DENIED: &[&str] = &[
 	"anon@alice",
 ];
 
-/// `(id, route)` rows of a Deny grid.
+const KEPT_ALICE: &str = "cur-kept-main@alice";
+const KEPT_CLUB: &str = "cur-kept-main@club";
+/// Owned by `m_contributor`, as the `-t` twin (the tenant's to move) and the `-trash` one.
+const KEPT_MEMBER: &str = "cur-kept-member@club";
+const KEPT_MEMBER_T: &str = "cur-kept-member-t@club";
+const KEPT_OPEN: &str = "cur-kept-open@club";
+/// In the closed room; `m_leader`, off its roster, holds an `A` share on it.
+const KEPT_CLOSED: &str = "cur-kept-closed@club";
+const KEPT_LEVEL: &str = "kept-crdt-d-active@alice";
+
+/// Share to the document the file is kept for: everybody here reads it.
+const KEPT_SHARE_FILE: Route = Call(
+	"POST",
+	SHARES_OBJ,
+	r#"{"subjectType":"file","subjectId":"{kept_for}","permission":"read"}"#,
+);
+const ATTACH_OBJ: Route = Call(
+	"POST",
+	"/api/actions",
+	r#"{"type":"POST","subType":"IMG","content":"zqm","attachments":["{obj}"]}"#,
+);
+const PIN_OWN: Route = Call(
+	"POST",
+	"/api/files",
+	r#"{"fileType":"CRDT","sourceFileId":"{obj}","sourceIdTag":"alice.test"}"#,
+);
+const SITE_MOUNT_OBJ: Route =
+	Call("POST", "/api/site/mounts", r#"{"docFileId":"{obj}","mountPath":"/zqm-kept"}"#);
+
+/// The `want` of a row the oracle decides: [`kept_want`].
+const ORACLE: &str = "Oracle";
+
+/// Routes that show a file to more people where it is: publish it, link it, share it to a file or
+/// a link, and widen a link it has (a used-up or lapsed one works again).
+const EXPOSE_ROUTES: GridRoutes = &[
+	("MG-1177", Call("PATCH", "/api/files/{entry}", r#"{"visibility":"public"}"#)),
+	("MG-1178", REF_SHARE_OBJ),
+	("MG-1179", KEPT_SHARE_FILE),
+	(
+		"MG-1180",
+		Call(
+			"POST",
+			SHARES_OBJ,
+			r#"{"subjectType":"link","subjectId":"zqm-kept-link","permission":"read"}"#,
+		),
+	),
+	("MG-1181", Call("PATCH", "/api/refs/{ref}", r#"{"count":null,"expiresAt":null}"#)),
+	("MG-1182", Call("PATCH", "/api/files/{entry}/shares/{share}", r#"{"expiresAt":null}"#)),
+];
+
+/// `(subject, object, want)` columns of [`EXPOSE`].
+type ExposeCols = &'static [(&'static str, &'static str, &'static str)];
+
+/// `(routes, (subject, kept file, want))`: every route that can show a kept file to more people,
+/// by everybody who might try. Found in `routes/tables/`, not among the callers of
+/// `require_can_expose`. Left out, as they show no kept file to more people:
+/// - `POST …/duplicate`: who reads an original may copy it, and the copy is a document of its own;
+/// - publishing, sharing or moving a folder that contains one: accepted;
+/// - a restore from the trash without `parentId`: back to the top level, `crdt_convert_grantee`;
+/// - `/api/export`: the tenant's own data, for itself;
+/// - `/dav`: address books and calendars only.
+///
+/// Refusals run before every allowed row; the allowed ones in table order, so each move finds
+/// the file elsewhere (a move to where it is would not reach the rule).
+const EXPOSE: &[(GridRoutes, ExposeCols)] = &[
+	(
+		EXPOSE_ROUTES,
+		&[
+			("owner@alice", KEPT_ALICE, ORACLE),
+			("g_admin@alice", KEPT_ALICE, ORACLE),
+			("g_write@alice", KEPT_ALICE, ORACLE),
+			("stranger@alice", KEPT_ALICE, ORACLE),
+			("follower@alice", KEPT_ALICE, ORACLE),
+			("anon@alice", KEPT_ALICE, ORACLE),
+			("sharelink-w@alice", KEPT_ALICE, ORACLE),
+			("idp-ident@alice", KEPT_ALICE, ORACLE),
+			("kept-cur-w@alice", KEPT_ALICE, ORACLE),
+			("kept-cur-grantee-w@alice", KEPT_ALICE, ORACLE),
+			("keptlink-w@alice", KEPT_ALICE, ORACLE),
+			// The owner's key scoped to the folder the file is in, with `W`.
+			("device@alice", "cur-kept-infolder@alice", ORACLE),
+			("m_leader@club", KEPT_CLUB, ORACLE),
+			("m_moderator@club", KEPT_CLUB, ORACLE),
+			("m_contributor@club", KEPT_CLUB, ORACLE),
+			("m_follower@club", KEPT_CLUB, ORACLE),
+			("m_contributor@club", KEPT_MEMBER, ORACLE),
+			("m_moderator@club", KEPT_MEMBER, ORACLE),
+			("owner@club", KEPT_MEMBER_T, ORACLE),
+			// The oracle does not model a leader who cannot enter the room.
+			("m_leader@club", KEPT_CLOSED, "Deny"),
+		],
+	),
+	// Into a folder: every subject but the stranger and the key writes it.
+	(
+		&[(
+			"MG-1183",
+			Call("PATCH", "/api/files/{entry}", r#"{"parentId":"f1~zqm-alice-cur-folder-kept"}"#),
+		)],
+		&[
+			("owner@alice", KEPT_ALICE, ORACLE),
+			("g_admin@alice", KEPT_ALICE, ORACLE),
+			("g_write@alice", KEPT_ALICE, ORACLE),
+			("stranger@alice", KEPT_ALICE, ORACLE),
+			("device@alice", "cur-kept-infolder@alice", ORACLE),
+		],
+	),
+	(
+		&[(
+			"MG-1184",
+			Call(
+				"PATCH",
+				"/api/files/{entry}",
+				r#"{"parentId":"f1~zqm-club-folder-blob-d-active"}"#,
+			),
+		)],
+		&[
+			("m_leader@club", KEPT_CLUB, ORACLE),
+			("m_moderator@club", KEPT_CLUB, ORACLE),
+			("m_contributor@club", KEPT_CLUB, ORACLE),
+			("m_contributor@club", KEPT_MEMBER, ORACLE),
+			("m_moderator@club", KEPT_MEMBER, ORACLE),
+			("owner@club", KEPT_MEMBER_T, ORACLE),
+			("m_leader@club", KEPT_CLOSED, "Deny"),
+		],
+	),
+	// Into another drive. Out of the open room, only the rule stops the moderator.
+	(
+		&[("MG-1185", MOVE_TO_CF)],
+		&[
+			("owner@alice", KEPT_ALICE, ORACLE),
+			("g_admin@alice", KEPT_ALICE, ORACLE),
+			("g_write@alice", KEPT_ALICE, ORACLE),
+		],
+	),
+	(
+		&[(
+			"MG-1186",
+			Call(
+				"PATCH",
+				"/api/files/{entry}",
+				r#"{"parentId":null,"channel":"@club.test~open-contrib"}"#,
+			),
+		)],
+		&[
+			("m_contributor@club", KEPT_MEMBER, ORACLE),
+			("m_moderator@club", KEPT_MEMBER, ORACLE),
+			("owner@club", KEPT_MEMBER_T, ORACLE),
+		],
+	),
+	(
+		&[("MG-1187", Call("PATCH", "/api/files/{entry}", r#"{"parentId":null,"channel":null}"#))],
+		&[
+			("m_leader@club", KEPT_OPEN, ORACLE),
+			("m_moderator@club", KEPT_OPEN, ORACLE),
+			("m_contributor@club", KEPT_OPEN, ORACLE),
+		],
+	),
+	// Out of the trash into a folder.
+	(
+		&[(
+			"MG-1188",
+			Call(
+				"POST",
+				"/api/files/{entry}/restore",
+				r#"{"parentId":"f1~zqm-alice-cur-folder-kept"}"#,
+			),
+		)],
+		&[
+			("owner@alice", "cur-kept-trash@alice", ORACLE),
+			("g_admin@alice", "cur-kept-trash@alice", ORACLE),
+			("g_write@alice", "cur-kept-trash@alice", ORACLE),
+		],
+	),
+	(
+		&[(
+			"MG-1189",
+			Call(
+				"POST",
+				"/api/files/{entry}/restore",
+				r#"{"parentId":"f1~zqm-club-folder-blob-d-active"}"#,
+			),
+		)],
+		&[
+			("m_leader@club", "cur-kept-trash@club", ORACLE),
+			("m_moderator@club", "cur-kept-trash@club", ORACLE),
+			("m_contributor@club", "cur-kept-trash@club", ORACLE),
+			("m_contributor@club", "cur-kept-member-trash@club", ORACLE),
+		],
+	),
+	// Not an exposing route, but the same people: the oracle's answers for a discarded copy
+	// (400) and for a document in the trash or gone (404).
+	(
+		&[("MG-1190", RESTORE_ORIGINAL)],
+		&[
+			("owner@alice", "discarded-crdt-d-active@alice", ORACLE),
+			("g_admin@alice", "discarded-crdt-d-active@alice", ORACLE),
+			("owner@alice", "keptofgone-crdt-d-active@alice", ORACLE),
+			("owner@alice", "keptoftrashed-crdt-d-active@alice", ORACLE),
+			("g_admin@alice", KEPT_LEVEL, ORACLE),
+			("g_write@alice", KEPT_LEVEL, ORACLE),
+			("stranger@alice", KEPT_LEVEL, ORACLE),
+			("kept-scoped-w@alice", KEPT_LEVEL, ORACLE),
+			("m_leader@club", "discarded-crdt-d-active@club", ORACLE),
+			("m_leader@club", "keptofgone-crdt-d-active@club", ORACLE),
+			("m_leader@club", "keptoftrashed-crdt-d-active@club", ORACLE),
+			("m_moderator@club", "kept-crdt-d-active@club", ORACLE),
+			("m_contributor@club", "kept-crdt-d-active@club", ORACLE),
+			("m_leader@club", KEPT_CLOSED, "Deny"),
+		],
+	),
+];
+
+/// The oracle's expectation of `route` by `s` on the kept file `f`, as a row's `want`.
+fn kept_want(route: Route, s: &Subject, f: &FileObj) -> &'static str {
+	let e = if route == RESTORE_ORIGINAL {
+		expected_restore_original(&s.facts, f)
+	} else {
+		// Links and shares refuse scoped tokens; a move by one leaves its subtree.
+		let scoped = matches!(route, Call("PATCH", _, b) if b.contains("visibility"));
+		expected_expose(&s.facts, f, scoped)
+	};
+	match e.rule {
+		"file.kept.restore.discarded" => "400",
+		"file.kept.restore.no-document" => "404",
+		_ if e.outcome == Outcome::Allow => "Allow",
+		_ => "Deny",
+	}
+}
+
+/// `(id, route)` rows of a grid.
 type GridRoutes = &'static [(&'static str, Route)];
 
 /// `(routes, denied subjects, object)`: every cell is a Deny.
@@ -4277,7 +4597,7 @@ const GRIDS: &[(GridRoutes, &[&str], &str)] = &[
 	(CHAN_WRITE_ALICE, CHAN_WRITE_ALICE_DENIED, ""),
 ];
 
-/// [`MG`] plus the [`GRIDS`].
+/// [`MG`] plus the [`GRIDS`] and [`EXPOSE`].
 pub fn management_cells() -> Vec<Cell> {
 	let mut out = cells(MG);
 	for &(routes, subjects, object) in GRIDS {
@@ -4288,10 +4608,18 @@ pub fn management_cells() -> Vec<Cell> {
 			}
 		}
 	}
+	for &(routes, who) in EXPOSE {
+		for &(id, route) in routes {
+			for &(subject, object, want) in who {
+				let op = format!("{route:?}");
+				out.push(Cell { id, op, subject, object, route, want });
+			}
+		}
+	}
 	out
 }
 
-/// MG ids are unique across [`MG`] and every [`GRIDS`] route table.
+/// MG ids are unique across [`MG`] and every [`GRIDS`] and [`EXPOSE`] route table.
 #[test]
 fn management_ids_unique() {
 	let mut seen = std::collections::HashSet::new();
@@ -4302,7 +4630,8 @@ fn management_ids_unique() {
 		}
 	}
 	let grid_ids = tables.iter().flat_map(|t| t.iter().map(|&(id, _)| id));
-	for id in MG.iter().map(|r| r.0).chain(grid_ids) {
+	let expose_ids = EXPOSE.iter().flat_map(|(t, _)| t.iter().map(|&(id, _)| id));
+	for id in MG.iter().map(|r| r.0).chain(grid_ids).chain(expose_ids) {
 		assert!(seen.insert(id), "duplicate curated id {id}");
 	}
 }
@@ -4332,6 +4661,7 @@ const GONE_POST: &str = "cur-chan-gone-post@club";
 const GONE_FILE: &str = "cur-chan-gone-file@club";
 const CF_POST: &str = "cur-chan-close-friends-post@alice";
 const CF_FILE: &str = "cur-chan-close-friends-file@alice";
+const CF_CRDT: &str = "cur-chan-close-friends-crdt@alice";
 const ROOM_SHARED: &str = "cur-room-shared@club";
 
 /// Channel rooms. club: `open-contrib` (contributor+), `mods` (moderator+), `closed-w`
@@ -4684,6 +5014,9 @@ const CONN_REQ: &str = "/api/profiles?connection=pending";
 const CONNECTED: &[&str] = &["connected"];
 const EVERY_STATUS: &str = "status=active,confirmation,deleted,rejected,verifying,failed";
 
+/// The files embedded in the document of the row's object.
+const IN_ROOT: Route = FileListQ("rootId={root}");
+
 /// List visibility: relationship-revealing filters and fields, explicit action statuses,
 /// settings reads and an `idp_` management key. alice keeps the default
 /// `profile.connection_visibility` (`connected`); the layer sets club's `.person` override to
@@ -4836,6 +5169,17 @@ pub const LV: &[Row] = &[
 		FileListQ("rootId={root}"),
 		"Present",
 	),
+	// Embedded in a document that is purged or in the trash: for who manages the file, or through
+	// a file kept for the document (at most Read). Neither `P` nor a role is enough.
+	("LV-204", "stranger@alice", "orphanchild-blob-p-active@alice", IN_ROOT, "Absent"),
+	("LV-205", "g_read@alice", "orphanchild-blob-p-active@alice", IN_ROOT, "Absent"),
+	("LV-206", "owner@alice", "orphanchild-blob-p-active@alice", IN_ROOT, "Present"),
+	("LV-207", "stranger@alice", "childoftrashed-blob-p-active@alice", IN_ROOT, "Absent"),
+	("LV-208", "owner@alice", "childoftrashed-blob-p-active@alice", IN_ROOT, "Present"),
+	("LV-209", "m_contributor@club", "orphanchild-blob-p-active@club", IN_ROOT, "Absent"),
+	("LV-210", "m_moderator@club", "orphanchild-blob-p-active@club", IN_ROOT, "Present"),
+	("LV-211", "kept-gone-scoped-w@alice", "orphanchild-blob-d-active@alice", IN_ROOT, "Present"),
+	("LV-212", "unrelated-scoped-r@alice", "orphanchild-blob-p-active@alice", IN_ROOT, "Absent"),
 	// Listing refs is the tenant's.
 	("LV-194", "stranger@alice", "", Get("/api/refs?status=all"), "Deny"),
 	("LV-195", "sharelink-r@alice", "", Get("/api/refs?status=all"), "Deny"),
@@ -4945,8 +5289,11 @@ pub const LV_VERIFIED: &[Row] = &[
 /// oracle decides. Boundary cells of rules the level layers cannot reach.
 pub type OracleRow = (&'static str, &'static str, &'static str, Op);
 
-/// Files: a scoped owner's own pending upload; `POST /api/trash/empty` authority (allow cells on
-/// the disposable `trash` community, each with its own trashed row).
+const KEPT_WS: Op = Op::Ws(WsKind::Crdt, None);
+const KEPT_WS_W: Op = Op::Ws(WsKind::Crdt, Some("write"));
+
+/// Files: a scoped owner's own pending upload; the socket of kept files; `POST /api/trash/empty`
+/// authority (allow cells on the disposable `trash` community, each with its own trashed row).
 pub const FO: &[OracleRow] = &[
 	("FO-01", "owner-scoped-r@alice", "docchild-blob-d-pending@alice", Op::File(FileOp::Metadata)),
 	("FO-02", "owner-scoped-r@alice", "docchild-blob-d-pending@alice", Op::File(FileOp::ById)),
@@ -4957,6 +5304,23 @@ pub const FO: &[OracleRow] = &[
 	("FO-06", "m_moderator@trash", "cur-emptytrash-mod@trash", Op::File(FileOp::EmptyTrash)),
 	("FO-07", "m_contributor@trash", "cur-emptytrash-mod@trash", Op::File(FileOp::EmptyTrash)),
 	("FO-08", "owner-scoped-w@alice", "tenant-blob-p-trashed@alice", Op::File(FileOp::EmptyTrash)),
+	// The content of a kept file is read-only, its owner's and a leader's too.
+	("FO-09", "owner@alice", "kept-crdt-d-active@alice", KEPT_WS),
+	("FO-10", "owner@alice", "kept-crdt-d-active@alice", KEPT_WS_W),
+	("FO-11", "g_admin@alice", "kept-crdt-d-active@alice", KEPT_WS_W),
+	("FO-12", "g_write@alice", "kept-crdt-d-active@alice", KEPT_WS),
+	("FO-13", "g_write@alice", "kept-crdt-d-active@alice", KEPT_WS_W),
+	("FO-14", "kept-scoped-w@alice", "kept-crdt-d-active@alice", KEPT_WS),
+	("FO-15", "kept-scoped-w@alice", "kept-crdt-d-active@alice", KEPT_WS_W),
+	("FO-16", "stranger@alice", "kept-crdt-d-active@alice", KEPT_WS),
+	("FO-17", "stranger@alice", "kept-crdt-p-active@alice", KEPT_WS),
+	("FO-18", "unrelated-scoped-r@alice", "kept-crdt-d-active@alice", KEPT_WS),
+	("FO-19", "owner@alice", "discarded-crdt-d-active@alice", KEPT_WS),
+	("FO-20", "owner@alice", "discarded-crdt-d-active@alice", KEPT_WS_W),
+	("FO-21", "m_leader@club", "kept-crdt-d-active@club", KEPT_WS),
+	("FO-22", "m_leader@club", "kept-crdt-d-active@club", KEPT_WS_W),
+	("FO-23", "m_contributor@club", "discarded-crdt-d-active@club", KEPT_WS_W),
+	("FO-24", "owner@alice", "keptofgone-crdt-d-active@alice", KEPT_WS_W),
 ];
 
 /// Actions: creating and scheduling a draft.
@@ -5020,6 +5384,7 @@ pub const TIERS: &[(&str, &[&str])] = &[
 			"PATCH /api/files/{id}",
 			"DELETE /api/files/{id}",
 			"POST /api/files/{id}/restore",
+			"POST /api/files/{id}/restore-original",
 			"PUT /api/files/{id}/tags/{tag}",
 			"DELETE /api/files/{id}/tags/{tag}",
 		],
@@ -5154,6 +5519,9 @@ fn tok(s: &Subject) -> &str {
 	bearer(s).unwrap_or_default()
 }
 
+/// The request of `route`. A [`Call`] fills in `{obj}`, `{entry}`, `{variant}`, `{ref:<code>}`,
+/// and of the target file `{ref}` (its first share link), `{share}` (its seeded `'F'` share) and
+/// `{kept_for}`.
 fn request(s: &Subject, route: Route, tgt: &Tgt) -> Request<Body> {
 	let key = match tgt {
 		Tgt::Obj(o) => obj_key(o),
@@ -5206,6 +5574,20 @@ fn request(s: &Subject, route: Route, tgt: &Tgt) -> Request<Body> {
 		(Call(m, uri, body), _) => {
 			let uri = uri.replace("{obj}", &key).replace("{entry}", &entry);
 			let uri = uri.replace("{variant}", &variant);
+			let file = match tgt {
+				Tgt::Obj(Obj::File(f)) => Some(f),
+				_ => None,
+			};
+			let uri = match file.and_then(|f| f.refs.first()) {
+				Some(r) => uri.replace("{ref}", &cloudillo::hasher::ref_hash(&r.ref_id)),
+				None => uri,
+			};
+			let uri = match file.and_then(|f| f.link_share) {
+				Some(id) => uri.replace("{share}", &id.to_string()),
+				None => uri,
+			};
+			// Left in, a placeholder would pass for a denial (404).
+			assert!(!uri.contains("{ref}") && !uri.contains("{share}"), "{uri}: nothing seeded");
 			// `{ref:<code>}`: PATCH/DELETE /api/refs/{id} take the stored id, `ref_hash(code)`.
 			let uri = match uri
 				.split_once("{ref:")
@@ -5217,6 +5599,10 @@ fn request(s: &Subject, route: Route, tgt: &Tgt) -> Request<Body> {
 				None => uri,
 			};
 			let body = body.replace("{obj}", &key).replace("{entry}", &entry);
+			let body = match file.and_then(|f| f.kept_for.as_deref()) {
+				Some(id) => body.replace("{kept_for}", id),
+				None => body,
+			};
 			let body = if body.is_empty() { Body::empty() } else { Body::from(body) };
 			raw(Method::from_bytes(m.as_bytes()).expect("method"), &uri, body)
 		}
@@ -5550,6 +5936,14 @@ async fn partners(fx: &Fixture, s: &Subject) -> Result<String, String> {
 /// delete) never precedes a Deny row on the same object.
 pub async fn run(fx: &Fixture, layer: &'static str, mut cells: Vec<Cell>) -> Report {
 	let mut rep = Report::new(layer);
+	for c in cells.iter_mut().filter(|c| c.want == ORACLE) {
+		// An unresolved name stays as it is and is reported below.
+		if let (Some(s), Some(Tgt::Obj(Obj::File(f)))) =
+			(subject(fx, c.subject), target(fx, c.object))
+		{
+			c.want = kept_want(c.route, s, f);
+		}
+	}
 	cells.sort_by_key(|c| c.want.starts_with("Allow"));
 	for c in cells {
 		rep.cell();

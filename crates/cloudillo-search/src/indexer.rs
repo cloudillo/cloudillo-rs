@@ -260,8 +260,10 @@ fn tracks_schema(file: &FileView) -> bool {
 }
 
 /// Whether the schema has to be read again: never read, or still below what the format writes.
-/// Schemas only go up, so a document that reached `current` is settled. With no format in
-/// effect there is nothing to compare with, and one read is enough until there is.
+/// A document that reached `current` counts as settled, as apps only raise the schema; a client
+/// that lowers it anyway goes unnoticed here. Restoring the original of a conversion lowers it
+/// too, and stores the new value itself. With no format in effect there is nothing to compare
+/// with, and one read is enough until there is.
 fn needs_schema_read(stored: Option<i64>, current: Option<i64>) -> bool {
 	stored.is_none_or(|s| current.is_some_and(|c| s < c))
 }

@@ -30,7 +30,7 @@ use cloudillo_core::file_access::{self, FileAccessError};
 use cloudillo_core::middleware::{WsLiveness, WsRecheck, ws_auth_live};
 use cloudillo_core::ws_bus::{self, BusMessage};
 use cloudillo_types::auth_adapter::{AuditCategory, AuditEvent, AuthCtx};
-use cloudillo_types::meta_adapter::{CreateFile, FileStatus};
+use cloudillo_types::meta_adapter::{CreateFile, FileStatus, FileView};
 use cloudillo_types::types::{AccessLevel, ScopeSet, TokenScope};
 use cloudillo_types::utils::{normalize_id_tag, random_id};
 
@@ -117,6 +117,15 @@ pub struct AccessQuery {
 	/// always on there.
 	#[serde(default, deserialize_with = "de_flag")]
 	pub presence: bool,
+	/// CRDT only: the epoch of the content the client holds, `new` if it holds nothing, `none`
+	/// if its content has no epoch. Clients that predate epochs send nothing.
+	pub epoch: Option<String>,
+	/// CRDT only: lock the document for a conversion. The value is a nonce chosen by the client
+	/// (see [`crdt::valid_nonce`]), which it repeats in the convert request.
+	pub convert: Option<String>,
+	/// With `convert`: close other people's connections too (`force=1`).
+	#[serde(default, deserialize_with = "de_flag")]
+	pub force: bool,
 }
 
 impl AccessQuery {
@@ -339,7 +348,8 @@ pub enum WsDeny {
 	Access(FileAccessError),
 	/// `?mode=` asked for more than the subject has
 	WriteDenied,
-	/// An `s~` store file exists with the other endpoint's type
+	/// An `s~` store file exists with the other endpoint's type, or a meta database (`~meta`,
+	/// always RTDB) was asked for as CRDT
 	TypeMismatch,
 	/// An `s~` id with an invalid app id
 	InvalidStore,
@@ -421,7 +431,7 @@ fn ws_recheck(
 			}
 			ws_file_access(app, tn_id, tenant, auth.as_ref(), file_id, query, kind)
 				.await
-				.map(|(level, _)| level)
+				.map(|(level, ..)| level)
 				.map_err(|deny| match deny {
 					// An explicit `access=write` connect lost write: reconnect at the lower level
 					WsDeny::WriteDenied => (4401, "Write access revoked"),
@@ -465,10 +475,13 @@ pub async fn ws_prepare_store(
 ///
 /// Pure with respect to the connection: no store/meta auto-creation (the handlers do
 /// that first). A `{parent}~meta` RTDB file is checked against its parent. Guests
-/// (`auth: None`) get Read; RTDB downgrades Comment to Read outside meta databases.
+/// (`auth: None`) get Read; RTDB downgrades Comment to Read outside meta databases. The kept
+/// original of a converted document (`kept_for`) is read-only for everybody. Meta databases are
+/// refused for [`WsKind::Crdt`], by content id or entry id.
 ///
 /// Returns the level and the resolved content id (`{content}~meta` for a meta id): an entry id
-/// in the path must open the content's document, not a new one named after the entry.
+/// in the path must open the content's document, not a new one named after the entry. Also the
+/// row that granted the level (the parent's for a meta id).
 pub async fn ws_file_access(
 	app: &crate::app::App,
 	tn_id: crate::types::TnId,
@@ -477,7 +490,7 @@ pub async fn ws_file_access(
 	file_id: &str,
 	query: &AccessQuery,
 	kind: WsKind,
-) -> Result<(AccessLevel, String), WsDeny> {
+) -> Result<(AccessLevel, String, FileView), WsDeny> {
 	let (store_tp, meta_parent) = match kind {
 		WsKind::Crdt => ("CRDT", None),
 		WsKind::Rtdb => ("RTDB", validate_meta_id(file_id)),
@@ -508,21 +521,30 @@ pub async fn ws_file_access(
 	let Some(file_id) = result.file_view.file_id.as_deref() else {
 		return Err(WsDeny::Access(FileAccessError::NotFound));
 	};
+	// The CRDT store keys documents by the first 24 bytes of an id, so `{id}~meta` would open
+	// `{id}`'s own content, past its conversion lock and `kept_for`.
+	if kind == WsKind::Crdt && validate_meta_id(file_id).is_some() {
+		return Err(WsDeny::TypeMismatch);
+	}
 	let content_id = match meta_parent {
 		Some(_) => format!("{file_id}~meta"),
 		None => file_id.to_string(),
 	};
 	// Guests are always read-only
 	if auth.is_none() {
-		return Ok((AccessLevel::Read, content_id));
+		return Ok((AccessLevel::Read, content_id, result.file_view));
 	}
-	let al = resolve_access(query, result.access_level).map_err(|()| WsDeny::WriteDenied)?;
+	let computed = match &result.file_view.kept_for {
+		Some(_) => result.access_level.min(AccessLevel::Read),
+		None => result.access_level,
+	};
+	let al = resolve_access(query, computed).map_err(|()| WsDeny::WriteDenied)?;
 	// For non-meta RTDB, downgrade Comment to Read (comment users can only write to
 	// meta databases, not the main document RTDB)
 	if kind == WsKind::Rtdb && meta_parent.is_none() && al == AccessLevel::Comment {
-		return Ok((AccessLevel::Read, content_id));
+		return Ok((AccessLevel::Read, content_id, result.file_view));
 	}
-	Ok((al, content_id))
+	Ok((al, content_id, result.file_view))
 }
 
 /// Who may open the tenant bus: the tenant account's own session, nobody else. The bus carries
@@ -797,7 +819,7 @@ pub async fn get_ws_rtdb(
 		return ws_close_for_deny(ws, &deny);
 	}
 
-	let (access_level, content_id) = match ws_file_access(
+	let (access_level, content_id, _) = match ws_file_access(
 		&app,
 		crate::types::TnId(tn_id),
 		&tenant_id_tag,
@@ -880,6 +902,9 @@ pub async fn get_ws_rtdb(
 /// Supports authenticated and guest (unauthenticated) access.
 /// Guest access is read-only and only allowed for public files.
 /// Checks file access level and passes read_only flag to connection handler.
+/// `convert=<nonce>[&force=1]` locks the document for a conversion while the socket is open; it
+/// needs a document that the caller may convert (4403, see `convert::check_convertible`), and a
+/// valid nonce (4400).
 #[expect(clippy::too_many_arguments, reason = "axum extractors")]
 pub async fn get_ws_crdt(
 	ws: WebSocketUpgrade,
@@ -924,7 +949,7 @@ pub async fn get_ws_crdt(
 		return ws_close_for_deny(ws, &deny);
 	}
 
-	let (access_level, content_id) = match ws_file_access(
+	let (access_level, content_id, view) = match ws_file_access(
 		&app,
 		crate::types::TnId(tn_id),
 		&tenant_id_tag,
@@ -956,6 +981,35 @@ pub async fn get_ws_crdt(
 	};
 	// CRDT: only Write-or-better can edit; Comment (and a guest's Read) is read-only
 	let read_only = !access_level.can_write();
+	// `holder_tag`, not `awareness_id_tag`: an owner session has no `sub` but is a person.
+	let holder_tag = auth
+		.as_ref()
+		.and_then(AuthCtx::holder_tag)
+		.map(|tag| normalize_id_tag(tag).into_owned());
+	if let Some(nonce) = &query.convert {
+		let allowed = match auth.as_ref().filter(|_| holder_tag.is_some()) {
+			Some(auth) => {
+				let tn_id = crate::types::TnId(tn_id);
+				crate::convert::check_convertible(
+					&app,
+					tn_id,
+					&tenant_id_tag,
+					auth,
+					access_level,
+					&view,
+				)
+				.await
+			}
+			None => Err(cloudillo_types::error::Error::PermissionDenied),
+		};
+		if let Err(e) = allowed {
+			warn!("CRDT conversion rejected ({}): user={}, doc={}", e, user_id, doc_id);
+			return ws_close_for_deny(ws, &WsDeny::WriteDenied);
+		}
+		if !crdt::valid_nonce(nonce) {
+			return ws.on_upgrade(|socket| close_with_error(socket, 4400, "Invalid convert nonce"));
+		}
+	}
 	info!(
 		"CRDT WebSocket ({}): user={}, doc={}",
 		if read_only { "read-only" } else { "read-write" },
@@ -976,27 +1030,32 @@ pub async fn get_ws_crdt(
 		crdt::handle_crdt_connection(
 			socket,
 			awareness_id_tag,
+			holder_tag,
 			content_id,
 			app,
 			// The request tenant: the middleware refuses tokens issued for another one.
 			crate::types::TnId(tn_id),
 			read_only,
+			query.epoch,
+			query.convert.map(|nonce| crdt::LockRequest { nonce, force: query.force }),
 			liveness,
 		)
 	})
 }
 
 /// A side-channel update body: in memory (small) or spooled to `tmp_dir` (large).
-enum UpdateBody {
+pub(crate) enum UpdateBody {
 	Memory(axum::body::Bytes),
 	Spooled(crate::file::TempFileGuard),
 }
 
-/// Read a `crdt-update` body against its `Content-Length`: 411 without one, 413 over
+/// Read a `crdt-update` or `convert` body against its `Content-Length`: 411 without one, 413 over
 /// `LARGE_HTTP_MAX`, 400 if the body is shorter or longer. Over `LARGE_UPDATE_BYTES` it is
-/// spooled to `tmp_dir` with no permit, so a slow upload holds only its own user's slot.
+/// spooled to `tmp_dir` without a large-apply permit, so a slow upload holds only the caller's own
+/// slots: the user's for `crdt-update`; the document's and one of the user's `CONVERTS_PER_USER`
+/// for `convert`, which bounds it by `crdt::CONVERT_MAX`.
 #[allow(clippy::result_large_err)] // axum early-return `Response`, error path only
-async fn read_update_body(
+pub(crate) async fn read_update_body(
 	app: &crate::app::App,
 	headers: &HeaderMap,
 	body: axum::body::Body,
@@ -1040,7 +1099,7 @@ async fn read_update_body(
 /// Bring an [`UpdateBody`] into memory. A spooled one first waits (without bound) for a
 /// large-apply permit, which bounds how many large updates sit in memory at once.
 #[allow(clippy::result_large_err)] // axum early-return `Response`, error path only
-async fn load_update_body(
+pub(crate) async fn load_update_body(
 	body: UpdateBody,
 ) -> Result<(axum::body::Bytes, Option<tokio::sync::SemaphorePermit<'static>>), Response> {
 	use axum::response::IntoResponse;
@@ -1062,6 +1121,10 @@ async fn load_update_body(
 /// `POST /api/files/{id}/crdt-update` — the side channel for a Yjs update too large for a
 /// `/ws/crdt` frame. The body is a y-sync message (Update or SyncStep2); the doc must be open
 /// on this node.
+///
+/// `?epoch=` is the epoch of the content the client holds, as on `/ws/crdt`. 409
+/// `E-CRDT-REPLACED` if it does not match the document's, 409 `E-CORE-CONFLICT` if the doc is not
+/// open here; 503 while the doc is being converted.
 ///
 /// Signed-in writers only (anonymous share-link writers keep the WS path). One request per
 /// user at a time (429). See [`read_update_body`] for the `Content-Length` contract; a large
@@ -1094,7 +1157,7 @@ pub async fn post_crdt_update(
 		tracing::warn!("CRDT update rejected ({}): user={}, doc={}", deny, auth.id_tag, doc_id);
 		Error::from(deny).into_response()
 	};
-	let (level, content_id) = match ws_file_access(
+	let (level, content_id, _) = match ws_file_access(
 		&app,
 		tn_id,
 		&tenant_id_tag,
@@ -1105,13 +1168,13 @@ pub async fn post_crdt_update(
 	)
 	.await
 	{
-		Ok((level, _)) if !level.can_write() => return deny(WsDeny::WriteDenied),
+		Ok((level, ..)) if !level.can_write() => return deny(WsDeny::WriteDenied),
 		Ok(res) => res,
 		Err(d) => return deny(d),
 	};
 	let id_tag = normalize_id_tag(&auth.id_tag).into_owned();
 	// Held until the apply finishes.
-	let Some(slot) = crdt::http_update_slot((tn_id, id_tag.clone())) else {
+	let Some(slot) = crdt::http_update_slot(tn_id, crdt::HttpSlot::User(id_tag.clone())) else {
 		return StatusCode::TOO_MANY_REQUESTS.into_response();
 	};
 	// Refuse before reading a body that could only be refused.
@@ -1138,7 +1201,8 @@ pub async fn post_crdt_update(
 	};
 	let applied = tokio::spawn(async move {
 		let _held = (permit, slot);
-		crdt::apply_http_update(&app, tn_id, &content_id, id_tag, data).await
+		let epoch = query.epoch.as_deref();
+		crdt::apply_http_update(&app, tn_id, &content_id, id_tag, epoch, data).await
 	})
 	.await;
 	match applied {
@@ -1226,6 +1290,12 @@ mod tests {
 		let q = query("token=x");
 		assert_eq!(q.mode(), None);
 		assert!(!q.presence);
+		assert_eq!(q.epoch, None);
+		assert_eq!(query("mode=write&epoch=none").epoch.as_deref(), Some("none"));
+		assert!(q.convert.is_none() && !q.force);
+		let q = query("mode=write&convert=nonce-aaaa&force=1");
+		assert_eq!(q.convert.as_deref(), Some("nonce-aaaa"));
+		assert!(q.force);
 	}
 }
 

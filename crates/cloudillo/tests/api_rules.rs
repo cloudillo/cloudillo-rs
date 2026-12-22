@@ -741,7 +741,7 @@ const SECRET_LOG_ALLOW: &[(&str, &str)] = &[
 	),
 	(
 		"crates/cloudillo-crdt/src/websocket.rs",
-		r#"info!("CRDT connection revoked ({}: {}): {}", code, reason, conn.user_id());"#,
+		r#"info!("CRDT connection closed ({ended:?}, {code}: {reason}): {}", conn.user_id());"#,
 	),
 	(
 		"crates/cloudillo-rtdb/src/websocket.rs",

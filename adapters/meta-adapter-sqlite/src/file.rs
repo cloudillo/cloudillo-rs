@@ -12,7 +12,8 @@ use cloudillo_types::meta_adapter::{
 	BrokenReason, ContentInfo, CreateFile, CreatedFile, DeleteFileResult, EntryChange,
 	EntryChanges, EntryVersion, FileId, FileResolution, FileStatus, FileUserData, FileVariant,
 	FileView, ListFileOptions, MANAGED_PARENT_ID, MAX_PARENT_DEPTH, ProfileRef, ProfileType,
-	ROOT_PARENT_ID, SHARE_FILE_REF_TYPE, SHARED_PARENT_ID, TRASH_PARENT_ID, UpdateFileOptions,
+	ROOT_PARENT_ID, ReapedFile, SHARE_FILE_REF_TYPE, SHARED_PARENT_ID, TRASH_PARENT_ID,
+	UpdateFileOptions,
 };
 use cloudillo_types::types::AccessLevel;
 use cloudillo_types::utils::normalize_id_tag;
@@ -134,7 +135,8 @@ const FILE_VIEW_COLS: &str = concat!(
 	e.parent_id, f.root_id, e.file_name, ",
 	file_tp_expr!(),
 	" AS file_tp, \
-	e.created_at, f.accessed_at, f.modified_at, f.doc_schema, e.status, e.tags, e.upstream_tag, \
+	e.created_at, f.accessed_at, f.modified_at, f.doc_schema, f.kept_for, f.kept_epoch, \
+	e.status, e.tags, e.upstream_tag, \
 	e.owner_tag, e.action_id, COALESCE(f.preset, e.ref_preset) AS preset, \
 	CASE WHEN e.f_id IS NULL AND e.ref_file_id IS NULL THEN 'cloudillo/folder' \
 	ELSE COALESCE(f.content_type, e.ref_content_type) END AS content_type, e.visibility, \
@@ -674,7 +676,7 @@ pub(crate) async fn list(
 				 WHERE se.tn_id=e.tn_id AND se.entry_id=",
 			)
 			.push_bind(scope_eid.as_str())
-			.push(" AND f.root_id=sf.file_id AND e.channel IS se.channel))");
+			.push(" AND f.root_id IN (sf.file_id, sf.kept_for) AND e.channel IS se.channel))");
 	} else if let Some(root_id) = &opts.root_id {
 		// Filter by document tree root
 		query.push(" AND f.root_id=").push_bind(root_id.as_str());
@@ -871,7 +873,7 @@ pub(crate) async fn list(
 		if opts.outdated_formats.is_empty() {
 			query.push(" AND 1=0");
 		} else {
-			query.push(" AND f.file_tp='CRDT' AND (");
+			query.push(" AND f.file_tp='CRDT' AND f.kept_for IS NULL AND (");
 			for (i, (content_type, doc_schema)) in opts.outdated_formats.iter().enumerate() {
 				if i > 0 {
 					query.push(" OR ");
@@ -885,6 +887,10 @@ pub(crate) async fn list(
 			}
 			query.push(")");
 		}
+	}
+
+	if opts.kept == Some(true) {
+		query.push(" AND f.kept_for IS NOT NULL AND f.kept_epoch IS NOT NULL");
 	}
 
 	// Determine sort order
@@ -1538,8 +1544,8 @@ pub(crate) async fn create(
 	let f_id: i64 = match existing {
 		Some(f_id) => f_id,
 		None => sqlx::query_scalar(
-			"INSERT INTO files (tn_id, file_id, root_id, preset, content_type, file_tp, x) \
-			 VALUES(?, ?, ?, ?, ?, ?, ?) RETURNING f_id",
+			"INSERT INTO files (tn_id, file_id, root_id, preset, content_type, file_tp, x, \
+			 kept_for) VALUES(?, ?, ?, ?, ?, ?, ?, ?) RETURNING f_id",
 		)
 		.bind(tn_id.0)
 		.bind(opts.file_id.as_deref())
@@ -1548,6 +1554,7 @@ pub(crate) async fn create(
 		.bind(opts.content_type.as_ref())
 		.bind(file_tp)
 		.bind(opts.x.clone())
+		.bind(opts.kept_for.as_deref())
 		.fetch_one(&mut *tx)
 		.await
 		.db()?,
@@ -2486,7 +2493,47 @@ pub(crate) async fn update_doc_schema(
 	Ok(())
 }
 
-/// Live CRDT documents per `(content_type, doc_schema)`; `None` = schema not read yet.
+/// See `MetaAdapter::update_file_kept_epoch`.
+pub(crate) async fn update_kept_epoch(
+	db: &SqlitePool,
+	tn_id: TnId,
+	file_id: &str,
+	epoch: Option<&str>,
+) -> ClResult<()> {
+	let Some(e_id) = resolve_entry(db, tn_id, file_id).await? else {
+		return Ok(());
+	};
+	sqlx::query(
+		"UPDATE files SET kept_epoch=? \
+		 WHERE f_id=(SELECT f_id FROM entries WHERE e_id=?) AND kept_for IS NOT NULL",
+	)
+	.bind(epoch)
+	.bind(e_id)
+	.execute(db)
+	.await
+	.db()?;
+	Ok(())
+}
+
+/// See `MetaAdapter::has_kept_files`.
+pub(crate) async fn has_kept_files<'e>(
+	db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+	tn_id: TnId,
+	doc_id: &str,
+) -> ClResult<bool> {
+	sqlx::query_scalar(
+		"SELECT EXISTS (SELECT 1 FROM files f JOIN entries e ON e.f_id = f.f_id \
+		 WHERE f.tn_id = ? AND f.kept_for = ? AND e.status <> 'D')",
+	)
+	.bind(tn_id.0)
+	.bind(doc_id)
+	.fetch_one(db)
+	.await
+	.db()
+}
+
+/// Live CRDT documents per `(content_type, doc_schema)`; `None` = schema not read yet. Kept
+/// files are left out.
 pub(crate) async fn count_doc_schemas(
 	db: &SqlitePool,
 	tn_id: TnId,
@@ -2494,7 +2541,8 @@ pub(crate) async fn count_doc_schemas(
 	let mut q = sqlx::QueryBuilder::new(
 		"SELECT f.content_type, f.doc_schema, COUNT(*) \
 		 FROM entries e JOIN files f ON f.f_id=e.f_id \
-		 WHERE f.file_tp='CRDT' AND f.content_type IS NOT NULL AND e.status='A' AND e.tn_id=",
+		 WHERE f.file_tp='CRDT' AND f.content_type IS NOT NULL AND f.kept_for IS NULL \
+		 AND e.status='A' AND e.tn_id=",
 	);
 	q.push_bind(tn_id.0);
 	push_not_under_trash_or_managed(&mut q, tn_id);
@@ -2779,6 +2827,8 @@ fn row_to_file_view(row: &SqliteRow, user_data: Option<FileUserData>) -> ClResul
 		file_name: row.try_get("file_name").db()?,
 		file_tp: row.try_get("file_tp").ok().flatten(),
 		doc_schema: row.try_get("doc_schema").ok().flatten(),
+		kept_for: row.try_get("kept_for").ok().flatten(),
+		kept_epoch: row.try_get("kept_epoch").ok().flatten(),
 		size: row.try_get::<Option<i64>, _>("size").ok().flatten().map(i64::cast_unsigned),
 		created_at: row.try_get::<i64, _>("created_at").map(ApiTime).db()?,
 		accessed_at: accessed_at.map(ApiTime),
@@ -3233,20 +3283,20 @@ async fn delete_entry_rows(
 }
 
 /// Delete content no entry, history row or pending replace references, last touched before
-/// `before`, with its `file_variants`
-/// (the blob sweep then reclaims the bytes) and any dedup redirect pointing at it. A redirect row
-/// itself (`merged_into` set) is kept while its target lives. Returns the reaped content ids.
+/// `before`, with its `file_variants` (the blob sweep then reclaims the bytes) and any dedup
+/// redirect pointing at it. A redirect row itself (`merged_into` set) is kept while its target
+/// lives. Returns the reaped content.
 pub(crate) async fn reap_orphan_files(
 	db: &SqlitePool,
 	tn_id: TnId,
 	before: Timestamp,
-) -> ClResult<Vec<Box<str>>> {
+) -> ClResult<Vec<ReapedFile>> {
 	let mut tx = begin_write(db).await?;
 	// A name left behind by a future bug keeps its content forever (a leak) rather
 	// than naming deleted content; add a name sweep if that ever shows up.
-	let orphans: Vec<(i64, OptStr)> = sqlx::query_as(
-		"SELECT f.f_id, f.file_id FROM files f WHERE f.tn_id = ? AND f.merged_into IS NULL \
-		 AND f.updated_at < ? \
+	let orphans: Vec<(i64, OptStr, OptStr)> = sqlx::query_as(
+		"SELECT f.f_id, f.file_id, f.file_tp FROM files f \
+		 WHERE f.tn_id = ? AND f.merged_into IS NULL AND f.updated_at < ? \
 		 AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.f_id = f.f_id) \
 		 AND NOT EXISTS (SELECT 1 FROM entry_versions v WHERE v.f_id = f.f_id) \
 		 AND NOT EXISTS (SELECT 1 FROM pending_replaces p WHERE p.f_id = f.f_id) \
@@ -3264,14 +3314,14 @@ pub(crate) async fn reap_orphan_files(
 	.await
 	.db()?;
 	let mut reaped = Vec::new();
-	for (f_id, file_id) in orphans {
+	for (f_id, file_id, file_tp) in orphans {
 		for sql in [
 			"DELETE FROM file_variants WHERE tn_id = ?1 AND f_id = ?2",
 			"DELETE FROM files WHERE tn_id = ?1 AND (f_id = ?2 OR merged_into = ?2)",
 		] {
 			sqlx::query(sql).bind(tn_id.0).bind(f_id).execute(&mut *tx).await.db()?;
 		}
-		reaped.extend(file_id);
+		reaped.extend(file_id.map(|file_id| ReapedFile { file_id, file_tp }));
 	}
 	tx.commit().await.db()?;
 	Ok(reaped)
@@ -3417,7 +3467,9 @@ pub(crate) async fn create_managed_entry(
 /// so a restore keeps them working. This path is terminal, so it clears them.
 ///
 /// Only the resolved entry and the entries of its document tree (files whose `root_id` is its
-/// content id) are tombstoned — never sibling entries of the same content elsewhere.
+/// content id) are tombstoned — never sibling entries of the same content elsewhere. A document
+/// and the files kept for it (`files.kept_for`) share the document's children: those go with the
+/// last of them, and the trash counts as alive.
 ///
 /// `share_entries` is swept on both sides: as the *resource*, and as the *subject* (the
 /// file-to-file embed rows `list_share_entries_by_subject` serves).
@@ -3426,15 +3478,17 @@ pub(crate) async fn delete(
 	tn_id: TnId,
 	file_id: &str,
 ) -> ClResult<DeleteFileResult> {
+	type Root = (Box<str>, Option<i64>, OptStr, OptStr, OptStr);
+
 	let root_e_id = resolve_entry(db, tn_id, file_id).await?.ok_or(Error::NotFound)?;
 	let mut tx = begin_write(db).await?;
 
 	// Content id of the root: a folder's is its entry_id, a pending upload has none, and a
 	// reference roots no local tree.
-	let root: Option<(Box<str>, Option<i64>, OptStr, OptStr)> = sqlx::query_as(
+	let root: Option<Root> = sqlx::query_as(
 		"SELECT e.entry_id, e.f_id, \
 		 CASE WHEN e.ref_file_id IS NOT NULL THEN NULL \
-		 WHEN e.f_id IS NULL THEN e.entry_id ELSE f.file_id END, e.channel \
+		 WHEN e.f_id IS NULL THEN e.entry_id ELSE f.file_id END, e.channel, f.kept_for \
 		 FROM entries e LEFT JOIN files f ON f.f_id = e.f_id WHERE e.tn_id = ? AND e.e_id = ?",
 	)
 	.bind(tn_id.0)
@@ -3442,7 +3496,7 @@ pub(crate) async fn delete(
 	.fetch_optional(&mut *tx)
 	.await
 	.db()?;
-	let Some((root_entry_id, root_f_id, root_content_id, root_channel)) = root else {
+	let Some((root_entry_id, root_f_id, root_content_id, root_channel, kept_for)) = root else {
 		return Err(Error::NotFound);
 	};
 
@@ -3455,14 +3509,15 @@ pub(crate) async fn delete(
 			.db()?
 			.rows_affected();
 
-	let mut entry_ids: Vec<Box<str>> = vec![root_entry_id];
-
-	if let Some(root_id) = root_content_id {
+	let mut children: Vec<(i64, Box<str>)> = Vec::new();
+	if let Some(root_id) = root_content_id
+		&& !has_kept_files(&mut *tx, tn_id, &root_id).await?
+	{
 		// Read inside the transaction so the tree cannot grow underneath the cascade. No `status`
 		// filter: a child soft-deleted on its own still owns links and grants this path must sweep.
 		// `f.f_id IS NOT ?` keeps a self-rooted root's sibling entries out of the tree; the
 		// channel keeps out another drive's placement of a part.
-		let children: Vec<(i64, Box<str>)> = sqlx::query_as(
+		children = sqlx::query_as(
 			"SELECT e.e_id, e.entry_id FROM entries e JOIN files f ON f.f_id = e.f_id \
 			 WHERE f.tn_id = ? AND f.root_id = ? AND f.f_id IS NOT ? AND e.channel IS ?",
 		)
@@ -3473,19 +3528,38 @@ pub(crate) async fn delete(
 		.fetch_all(&mut *tx)
 		.await
 		.db()?;
+	}
+	if let Some(doc_id) = kept_for
+		&& !has_kept_files(&mut *tx, tn_id, &doc_id).await?
+	{
+		// The last kept file (its own row is tombstoned already): unless the document is still
+		// there, its children go too. In any drive: the document's is unknown by now, and a part
+		// of a missing document is listed nowhere.
+		let orphans: Vec<(i64, Box<str>)> = sqlx::query_as(
+			"SELECT e.e_id, e.entry_id FROM entries e JOIN files f ON f.f_id = e.f_id \
+			 WHERE f.tn_id = ?1 AND f.root_id = ?2 AND e.status <> 'D' \
+			 AND NOT EXISTS (SELECT 1 FROM entries r JOIN files rf ON rf.f_id = r.f_id \
+			   WHERE rf.tn_id = ?1 AND rf.file_id = ?2 AND r.status <> 'D')",
+		)
+		.bind(tn_id.0)
+		.bind(doc_id.as_ref())
+		.fetch_all(&mut *tx)
+		.await
+		.db()?;
+		children.extend(orphans);
+	}
 
-		for (e_id, _) in &children {
-			files_deleted +=
-				sqlx::query("UPDATE entries SET status = 'D' WHERE tn_id = ? AND e_id = ?")
-					.bind(tn_id.0)
-					.bind(e_id)
-					.execute(&mut *tx)
-					.await
-					.db()?
-					.rows_affected();
-		}
-
-		entry_ids.extend(children.into_iter().map(|(_, entry_id)| entry_id));
+	let mut entry_ids: Vec<Box<str>> = vec![root_entry_id];
+	for (e_id, entry_id) in children {
+		files_deleted +=
+			sqlx::query("UPDATE entries SET status = 'D' WHERE tn_id = ? AND e_id = ?")
+				.bind(tn_id.0)
+				.bind(e_id)
+				.execute(&mut *tx)
+				.await
+				.db()?
+				.rows_affected();
+		entry_ids.push(entry_id);
 	}
 
 	let mut refs_removed = 0u64;
@@ -3924,6 +3998,159 @@ mod tests {
 		assert!(names(&s.db, &opts).await.is_empty());
 		opts.outdated = None;
 		assert!(names(&s.db, &opts).await.contains(&"current".to_string()));
+	}
+
+	#[tokio::test]
+	async fn kept_original() {
+		let s = seed().await;
+		for (id, kept_for) in [("doc", None), ("doc.original", Some("doc"))] {
+			let opts = CreateFile {
+				file_id: Some(id.into()),
+				content_type: "test/doc".into(),
+				file_name: id.into(),
+				file_tp: Some("CRDT".into()),
+				status: Some(FileStatus::Active),
+				kept_for: kept_for.map(Into::into),
+				..Default::default()
+			};
+			super::create(&s.db, TnId(1), opts).await.expect("create");
+			super::update_doc_schema(&s.db, TnId(1), id, Some(1)).await.expect("doc_schema");
+			if kept_for.is_some() {
+				super::update_kept_epoch(&s.db, TnId(1), id, Some("epoch-2"))
+					.await
+					.expect("epoch");
+			}
+		}
+		let outdated = ListFileOptions {
+			outdated: Some(true),
+			outdated_formats: vec![("test/doc".into(), 2)],
+			..Default::default()
+		};
+		let kept = ListFileOptions { kept: Some(true), ..Default::default() };
+
+		assert_eq!(names(&s.db, &outdated).await, ["doc"]);
+		assert_eq!(names(&s.db, &kept).await, ["doc.original"]);
+		let counts = super::count_doc_schemas(&s.db, TnId(1)).await.expect("count");
+		assert_eq!(counts, [("test/doc".into(), Some(1), 1)]);
+		let view = super::read(&s.db, TnId(1), "doc.original").await.expect("read").expect("file");
+		assert_eq!(view.kept_for.as_deref(), Some("doc"));
+		assert_eq!(view.kept_epoch.as_deref(), Some("epoch-2"));
+
+		for (id, want) in [("doc.original", Some("epoch-3")), ("doc", None), ("unknown", None)] {
+			super::update_kept_epoch(&s.db, TnId(1), id, Some("epoch-3"))
+				.await
+				.expect("epoch");
+			let view = super::read(&s.db, TnId(1), id).await.expect("read");
+			assert_eq!(view.and_then(|v| v.kept_epoch).as_deref(), want, "{id}");
+		}
+
+		// The discarded copy of a restore: still a kept file, but no original.
+		super::update_kept_epoch(&s.db, TnId(1), "doc.original", None)
+			.await
+			.expect("epoch");
+		let view = super::read(&s.db, TnId(1), "doc.original").await.expect("read").expect("file");
+		assert_eq!((view.kept_for.as_deref(), view.kept_epoch), (Some("doc"), None));
+		assert_eq!(names(&s.db, &outdated).await, ["doc"]);
+		assert!(names(&s.db, &kept).await.is_empty());
+		let counts = super::count_doc_schemas(&s.db, TnId(1)).await.expect("count");
+		assert_eq!(counts, [("test/doc".into(), Some(1), 1)]);
+
+		let has = async |id: &str| super::has_kept_files(&s.db, TnId(1), id).await.expect("has");
+		assert!(has("doc").await && !has("doc.original").await && !has("unknown").await);
+		assert!(!super::has_kept_files(&s.db, TnId(2), "doc").await.expect("has"));
+		trash(&s.db, &view.entry_id).await;
+		assert!(has("doc").await, "the trash counts");
+		super::delete(&s.db, TnId(1), "doc.original").await.expect("delete");
+		assert!(!has("doc").await, "a tombstone does not");
+	}
+
+	async fn trash(db: &SqlitePool, entry: &str) {
+		sqlx::query("UPDATE entries SET parent_id=? WHERE entry_id=?")
+			.bind(TRASH_PARENT_ID)
+			.bind(entry)
+			.execute(db)
+			.await
+			.expect("trash");
+	}
+
+	/// Create an active entry of a document tree: a CRDT document, a kept original of `kept_for`,
+	/// or a file embedded in `root`.
+	async fn make_doc(
+		db: &SqlitePool,
+		id: &str,
+		kept_for: Option<&str>,
+		root: Option<&str>,
+		channel: Option<&str>,
+	) -> Box<str> {
+		let opts = CreateFile {
+			file_id: Some(id.into()),
+			root_id: root.map(Into::into),
+			content_type: "test/doc".into(),
+			file_name: id.into(),
+			file_tp: Some((if root.is_some() { "BLOB" } else { "CRDT" }).into()),
+			channel: channel.map(Into::into),
+			status: Some(FileStatus::Active),
+			kept_for: kept_for.map(Into::into),
+			..Default::default()
+		};
+		super::create(db, TnId(1), opts).await.expect("create doc").entry_id
+	}
+
+	/// An entry's status; a purged one counts as deleted.
+	async fn status(db: &SqlitePool, entry: &str) -> String {
+		sqlx::query_scalar("SELECT status FROM entries WHERE entry_id=?")
+			.bind(entry)
+			.fetch_optional(db)
+			.await
+			.expect("status")
+			.unwrap_or_else(|| "D".into())
+	}
+
+	/// The files embedded in a document go with the last of the document and the files kept for
+	/// it, whatever the order, and one embedded later no less.
+	#[tokio::test]
+	async fn delete_keeps_files_of_kept_originals() {
+		const ROOM: Option<&str> = Some("@owner.test~room");
+		// `binned` is an original in the trash.
+		for order in [&["doc"][..], &["doc", "o1"], &["o1", "doc"], &["doc", "o1", "binned"]] {
+			let s = seed().await;
+			make_doc(&s.db, "doc", None, None, None).await;
+			let pic = make_doc(&s.db, "pic", None, Some("doc"), None).await;
+			for id in order.iter().filter(|id| **id != "doc") {
+				let kept = make_doc(&s.db, id, Some("doc"), None, None).await;
+				if *id == "binned" {
+					trash(&s.db, &kept).await;
+				}
+			}
+			let late = make_doc(&s.db, "late", None, Some("doc"), None).await;
+			let unrelated = make_doc(&s.db, "unrelated", None, Some("other-doc"), None).await;
+
+			for (i, id) in order.iter().enumerate() {
+				let last = i + 1 == order.len();
+				let deleted = super::delete(&s.db, TnId(1), id).await.expect("delete");
+				let what = format!("{order:?} after {id}");
+				for part in [&pic, &late] {
+					assert_eq!(status(&s.db, part).await, if last { "D" } else { "A" }, "{what}");
+					assert_eq!(deleted.entry_ids.contains(part), last, "{what}: reported");
+				}
+				assert_eq!(status(&s.db, &unrelated).await, "A", "{what}: another document's");
+				super::purge_tombstones(&s.db, TnId(1)).await.expect("purge");
+				if !last {
+					assert_eq!(status(&s.db, &pic).await, "A", "{what}: purged");
+				}
+			}
+		}
+
+		// The document moved to another drive before it went: the last kept file still takes its
+		// parts along.
+		let s = seed().await;
+		make_doc(&s.db, "doc", None, None, ROOM).await;
+		make_doc(&s.db, "o1", Some("doc"), None, None).await;
+		let pic = make_doc(&s.db, "pic", None, Some("doc"), ROOM).await;
+		super::delete(&s.db, TnId(1), "doc").await.expect("delete");
+		assert_eq!(status(&s.db, &pic).await, "A");
+		super::delete(&s.db, TnId(1), "o1").await.expect("delete");
+		assert_eq!(status(&s.db, &pic).await, "D");
 	}
 
 	#[tokio::test]
@@ -4422,7 +4649,7 @@ mod tests {
 		super::purge_tombstones(&db, TnId(1)).await.expect("purge");
 		assert_eq!(count(&db, "SELECT count(*) FROM entry_versions").await, 0);
 		let reaped = super::reap_orphan_files(&db, TnId(1), end).await.expect("reap");
-		assert!(reaped.iter().any(|id| &**id == "f1~old"), "reaped: {reaped:?}");
+		assert!(reaped.iter().any(|r| &*r.file_id == "f1~old"), "reaped: {reaped:?}");
 		let sql = format!("SELECT count(*) FROM files WHERE f_id={old}");
 		assert_eq!(count(&db, &sql).await, 0);
 	}

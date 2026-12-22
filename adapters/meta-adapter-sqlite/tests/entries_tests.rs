@@ -101,7 +101,8 @@ async fn dedup_into_two_folders_gives_two_entries_one_file() {
 	assert_eq!(variants.expect("variants").len(), 1, "content kept");
 }
 
-/// Content no entry references is reaped only once its window has passed, variants included.
+/// Content no entry references is reaped only once its window has passed, variants included, and
+/// its type is reported.
 #[tokio::test]
 async fn orphan_content_is_reaped_only_after_the_window() {
 	let (adapter, temp) = create_test_adapter().await;
@@ -113,11 +114,29 @@ async fn orphan_content_is_reaped_only_after_the_window() {
 		.await
 		.expect("hard delete");
 
+	let doc = CreateFile {
+		file_id: Some("zqm-doc".into()),
+		file_name: "doc".into(),
+		file_tp: Some("CRDT".into()),
+		status: Some(FileStatus::Active),
+		..Default::default()
+	};
+	let doc = adapter.create_file(TN, doc).await.expect("document").entry_id;
+	adapter
+		.hard_delete_file(TN, common::e_id_of_entry(&temp, &doc).await)
+		.await
+		.expect("hard delete");
+
 	let early = adapter.reap_orphan_files(TN, Timestamp(0)).await.expect("reap");
 	assert!(early.is_empty(), "inside the window: {early:?}");
 	let late = Timestamp(Timestamp::now().0 + 10);
 	let reaped = adapter.reap_orphan_files(TN, late).await.expect("reap");
-	assert_eq!(reaped, vec![Box::<str>::from("f1~orph")]);
+	let mut reaped: Vec<_> = reaped
+		.iter()
+		.map(|r| (&*r.file_id, r.file_tp.as_deref().expect("type")))
+		.collect();
+	reaped.sort_unstable();
+	assert_eq!(reaped, [("f1~orph", "BLOB"), ("zqm-doc", "CRDT")]);
 	let variants = adapter.list_file_variants(TN, FileId::FileId("f1~orph")).await;
 	assert!(variants.expect("variants").is_empty(), "variants go with the content");
 	// Placed content is never an orphan.
